@@ -1117,6 +1117,10 @@ fn build_cmake(project: &Project, bits: u32, dll: bool, rebuild: bool, log: &mut
     if !cache.is_file() {
         let mut configure = Command::new(cmake);
         configure.arg("-S").arg(&project.root).arg("-B").arg(dir).args(generator_args(&project.build.config));
+        if !project.build.dlls.is_empty() {
+            let dirs: Vec<String> = project.build.dlls.iter().map(|d| slashes(d)).collect();
+            configure.arg(format!("-DRA_DLL_DIRS={}", dirs.join(";")));
+        }
         run_checked(&mut configure, log, "cmake configure")?;
     } else if let Some(current) = single_config_type(&cache)
         && current != project.build.config

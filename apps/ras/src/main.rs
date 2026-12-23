@@ -3,6 +3,7 @@
 
 mod annotations;
 mod bisect;
+mod bootstrap;
 mod cards;
 mod case;
 mod diff;
@@ -467,6 +468,15 @@ enum Command {
         #[arg(long, conflicts_with_all = ["structure", "ir"])]
         sessions: bool,
     },
+    /// Fetches and builds what the `example.toml` of a directory names: an open source program at a
+    /// pinned commit, its reference binary and the `rhipper.json` of a project in `port`, which
+    /// `ras pipeline` then ports.
+    Bootstrap {
+        dir: PathBuf,
+        /// Fetch the sources and the data and build nothing.
+        #[arg(long)]
+        fetch: bool,
+    },
     /// The steps from the reference binary to a running port: unpack (of a packed reference),
     /// analyze, lift, emit, build and run, in the project whose `rhipper.json` is in `--project` (the current directory without it).
     Pipeline {
@@ -860,6 +870,7 @@ fn command() -> anyhow::Result<()> {
             let options = pipeline::Options { from: step(from)?, only: step(only)?, timeout, config, rebuild, stats };
             pipeline::run(&pipeline::project_dir(project.as_deref()), &options)
         }
+        Command::Bootstrap { dir, fetch } => bootstrap::bootstrap(&dir, fetch),
         Command::Plugins { project } => plugins::list(project.as_deref(), json),
         Command::Preflight { path } => preflight::preflight(&path, sigs, json),
         Command::Score { source: Some(source), .. } => score::score(&source, json),

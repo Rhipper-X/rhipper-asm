@@ -55,6 +55,9 @@
 //! port prints how many entries the engine ran and lists them in `build/residual.json`. The run
 //! step takes those entries into `build/facts.json`, so the next analysis has them as functions
 //! and the next port calls their lifted bodies instead.
+//! `build.dlls` lists directories whose DLLs the `CMake` build puts beside the port: the host's own
+//! builds of the libraries the reference imports that Windows does not have (`RA_DLL_DIRS` of the
+//! `CMakeLists.txt`, given when the build directory is configured).
 //! `run` is how the pipeline starts the port: `with`
 //! lists side processes that start before the port and stop after it, `timeout` in seconds stops
 //! a port that runs on, such as a game, and counts the run as alive, and `compare` runs the
@@ -95,6 +98,9 @@ pub(crate) struct Build {
     pub generator: Generator,
     /// The residual engine's static library the `CMake` port links, when the project names one.
     pub residual: Option<PathBuf>,
+    /// The directories of the host's builds of the DLLs the program imports, which the `CMake` port
+    /// has beside it.
+    pub dlls: Vec<PathBuf>,
 }
 
 /// The build system the pipeline writes the port's project for and drives.
@@ -216,6 +222,7 @@ impl Project {
             target: section_string("build", "target").unwrap_or_else(|| name.clone()),
             generator,
             residual: section_string("build", "residual").map(|r| resolve(&r)),
+            dlls: strings(section("build").and_then(|b| b.get("dlls"))).iter().map(|d| resolve(d)).collect(),
         };
         let run = section("run");
         let run = Run {

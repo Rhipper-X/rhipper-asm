@@ -2,6 +2,13 @@
 /var
 /out
 /site
+# Of an example only its bootstrap is kept: `ras bootstrap` fetches and builds the rest there.
+/examples/*
+!/examples/README.md
+!/examples/*/
+/examples/*/*
+!/examples/*/example.toml
+/examples/.vcpkg/
 /testdata/psp/*.elf
 /testdata/psp/*.o
 /testdata/ps2/hello.o

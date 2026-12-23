@@ -108,6 +108,9 @@ with defaults for all of them, the directory of the translation, its language, t
 to run the port. Each step logs to `build/pipeline/<step>.log`, the build writes a
 `CMakeLists.txt` for a project that has none, and a regeneration says which functions changed.
 
+`ras bootstrap` makes such a project from an `example.toml`: it fetches an open source program at a
+pinned commit and builds the reference. `examples/` has three.
+
 ## What the analysis and the raise know
 
 - **Names.** A PDB or a link map beside the image names every function and says which library

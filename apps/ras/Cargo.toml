@@ -46,6 +46,7 @@ ra-asm-wasm.workspace = true
 ra-asm-x86.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
 ra-asm-testing.workspace = true

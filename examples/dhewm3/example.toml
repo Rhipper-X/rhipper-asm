@@ -1,0 +1,46 @@
+about = "dhewm3 1.5.5, a Doom 3 source port (GPL-3.0), with the data of the Doom 3 demo"
+
+[[source]]
+git = "https://github.com/dhewm/dhewm3"
+rev = "455b88e8dff2be822f08eb498f51b383e851fa38" # 1.5.5
+into = "src"
+
+# The project's own builds of SDL2, OpenAL and curl, for both the reference and the port.
+[[source]]
+git = "https://github.com/dhewm/dhewm3-libs"
+rev = "57c565984c41356e8b1c4d31f182e763b6ea210a"
+into = "libs"
+
+# The demo for Linux, a shell script with the archive behind it: dhewm3.org names this file, and
+# the MD5 of its demo00.pk4, 70c2c63ef1190158f1ebd6c255b22d8e.
+[[data]]
+url = "https://files.holarse-linuxgaming.de/native/Spiele/Doom%203/Demo/doom3-linux-1.1.1286-demo.x86.run"
+sha256 = "b42260fd08feb13c2f035a3746f8c1e3472151f0f781b8a2d1da231dae818083"
+into = "data"
+skip = 8766
+
+[reference]
+source = "src/neo"
+arch = "Win32"
+config = "RelWithDebInfo"
+target = "dhewm3"
+dlls = ["{dir}/libs/i686-w64-mingw32/bin"]
+
+[reference.options]
+DHEWM3LIBS = "{dir}/libs/i686-w64-mingw32"
+# The game's code in the program: the port, a 64-bit program, cannot load the 32-bit game DLL.
+HARDLINK_GAME = "ON"
+D3XP = "OFF"
+REPRODUCIBLE_BUILD = "ON"
+# The linker's thunks of an incremental link stand between a call and its function.
+CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO = "/debug /INCREMENTAL:NO"
+
+[port]
+name = "Dhewm3"
+exe = "{dir}/reference/RelWithDebInfo/dhewm3.exe"
+
+[port.build]
+dlls = ["{dir}/libs/x86_64-w64-mingw32/bin"]
+
+[port.run]
+args = ["+set", "fs_basepath", "{dir}/data", "+set", "r_fullscreen", "0"]
