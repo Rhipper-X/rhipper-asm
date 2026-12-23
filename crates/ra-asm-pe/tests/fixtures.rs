@@ -546,7 +546,7 @@ fn ps2_hello() -> PathBuf {
 
 /// The ps2sdk fixture: an R5900 ELF (n32, MIPS III) linked at `0x00100000`, whose allocated
 /// sections, entry point and `gp` are those `llvm-readobj` prints: `Entry: 0x100B48`, per section
-/// `Name: .text (27)`, `Flags [ (0x6)`, `Address: 0x100000` and `Size: 122032`, and `GP: 0x1290F0`.
+/// `Name: .text (27)`, `Flags [ (0x6)`, `Address: 0x100000` and `Size: 121520`, and `GP: 0x128FF0`.
 #[test]
 fn the_ps2_hello_loads_at_the_ee_address_as_an_r5900_image() {
     use ra_asm_format::elf::MipsAbi;

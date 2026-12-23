@@ -12,7 +12,7 @@ fn root() -> PathBuf {
 
 /// The function the programs overwrite: `_svfprintf_r`, whose 14 KB the tests' code fits in and
 /// which nothing the run reaches calls.
-const AT: u64 = 0x10_6ff0;
+const AT: u64 = 0x10_6d38;
 /// `.text` starts the file at this offset, at `0x100000`.
 const TEXT_OFFSET: u64 = 0x80;
 const TEXT: u64 = 0x10_0000;
@@ -376,10 +376,10 @@ fn the_second_pipeline_multiplies_into_hi1_and_lo1() {
 /// ps2sdk's kernel stubs (`li $v1, n; syscall; jr $ra`) lift to calls on the EE kernel's
 /// functions by their names, and the console's runtime answers them: `FlushCache` returns, `KExit`
 /// ends the run, and `CreateThread` makes a thread. Only the stubs the program calls are functions of the analysis: the
-/// fixture's `ExitThread`, `iSignalSema` and `_iGetThreadId` are never reached.
+/// program is `rpc.elf`, since the hello of ps2sdk 2.0.0 never reaches the stubs of the link to the IOP.
 #[test]
 fn the_ee_kernel_calls_are_named() {
-    let image = ra_asm_pe::load(&root().join("testdata/ps2/hello.elf")).unwrap();
+    let image = ra_asm_pe::load(&root().join("testdata/ps2/rpc.elf")).unwrap();
     let analysis = ra_asm_analysis::analyze(&image);
     let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
     let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);

@@ -686,8 +686,8 @@ fn the_ps2_rpc_calls_reach_the_iop_module_functions() {
     assert_eq!(
         resolved[..2],
         [
-            (Some(0x12_1700), Some(0x4845_4c4f), Some(0), Some(LOAD + 0x40)),
-            (Some(0x12_1700), Some(0x4845_4c4f), Some(1), Some(LOAD + 0x13c))
+            (Some(0x12_1500), Some(0x4845_4c4f), Some(0), Some(LOAD + 0x40)),
+            (Some(0x12_1500), Some(0x4845_4c4f), Some(1), Some(LOAD + 0x13c))
         ],
         "{calls:x?}"
     );
