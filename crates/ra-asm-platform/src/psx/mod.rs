@@ -663,6 +663,7 @@ impl Platform for Psx {
                     let started = crate::profile::start();
                     let samples = std::mem::take(&mut self.spu.out);
                     self.host.audio.play(&samples, spu::RATE);
+                    self.host.video.video_memory(&self.gpu.vram);
                     if !self.host.video.present(&self.gpu.frame()) {
                         self.closed = true;
                     }

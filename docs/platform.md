@@ -266,6 +266,21 @@ C++) and run through `ras run` (`C:\rhipper\ref\run-tests.ps1`, a summary line p
 ends itself and prints through the development board's ports at `0x1f802082` and `0x1f802080`,
 which the PlayStation runtime answers.
 
+The ps1-tests suite (`var/ps1-tests`, built programs under `bin`, the console's own log and
+video memory under `src`) runs over the BIOS (`bios.bin` in the project's root) in
+`cargo test --profile suite -p ra-asm-lift --test ps1`; neither is tracked, and the test looks
+for both in the workspace and its ancestors, or at `RA_PS1_TESTS` and `RA_PS1_BIOS`. Each program
+runs in a process of its own, several at once, until its text has the reference's lines and its
+video memory has been still for some frames (or a cap in frames), and its row of
+`crates/ra-asm-lift/tests/ps1-board.txt` (lines matching, pixels differing, exact, fault, the
+timing tolerance) may only get better; `RA_PS1=write` rewrites it. The pictures compare at 15
+bits, five bits a channel; a 24-bit reference is the same picture of the words, its colours laid
+three bytes across one and a half words, so it compares the bytes and names them, never as
+colours (the mask bit is in no picture). `exact::<area>_<name>`,
+ignored, holds one program to the console and names its first differences; every run leaves its
+text, picture and differences under `out/ps1/<area>_<name>/`. The `suite` profile is release
+without its link-time optimization, for an interpreter at speed that links in seconds.
+
 ## What is open
 
 - The port: its run lifts the image again as it starts (a second, where the tables of the

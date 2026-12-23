@@ -48,6 +48,11 @@ pub trait Video {
     /// Shows `frame`; `false` once the person closed the picture, which ends the run.
     fn present(&mut self, frame: &Frame) -> bool;
 
+    /// The console's whole video memory as its graphics processor holds it (the PlayStation's
+    /// 1024 by 512 words), given just before each `present`, for a host that compares it with a
+    /// reference; a picture to show takes none.
+    fn video_memory(&mut self, _words: &[u16]) {}
+
     /// Called often between two frames, for a picture that has to answer the system meanwhile (a
     /// window's messages); `false` once the person closed it.
     fn idle(&mut self) -> bool {
@@ -146,6 +151,12 @@ pub struct Captured {
     pub live: bool,
     /// The input script: from the frame of each entry on, the pad of its port holds its state.
     pub script: Vec<(u64, usize, pad::State)>,
+    /// The video memory at the last frame, once [`Capture::keep_video_memory`] asked for it.
+    pub video_memory: Option<Vec<u16>>,
+    /// Ends the run at the frame it first says so, asked after each frame with what was kept: a
+    /// test's end, which knows what it waits for.
+    #[allow(clippy::type_complexity)]
+    pub until: Option<Box<dyn FnMut(&Captured) -> bool + Send>>,
 }
 
 impl Capture {
@@ -177,6 +188,20 @@ impl Capture {
         self.lock().script.push((frame, port, state));
         self
     }
+
+    /// Keeps the video memory of each frame, the last one's in `video_memory`.
+    #[must_use]
+    pub fn keep_video_memory(self) -> Self {
+        self.lock().video_memory = Some(Vec::new());
+        self
+    }
+
+    /// Ends the run at the first frame `until` says so of.
+    #[must_use]
+    pub fn until(self, until: impl FnMut(&Captured) -> bool + Send + 'static) -> Self {
+        self.lock().until = Some(Box::new(until));
+        self
+    }
 }
 
 impl Video for Capture {
@@ -192,7 +217,17 @@ impl Video for Capture {
             let _ = std::fs::write(dir.join(format!("frame-{number:05}.png")), crate::png::encode(frame));
         }
         kept.last.clone_from(frame);
-        kept.limit == 0 || number < kept.limit
+        let mut until = kept.until.take();
+        let done = until.as_mut().is_some_and(|until| until(&kept));
+        kept.until = until;
+        (kept.limit == 0 || number < kept.limit) && !done
+    }
+
+    fn video_memory(&mut self, words: &[u16]) {
+        if let Some(kept) = &mut self.lock().video_memory {
+            kept.clear();
+            kept.extend_from_slice(words);
+        }
     }
 }
 
