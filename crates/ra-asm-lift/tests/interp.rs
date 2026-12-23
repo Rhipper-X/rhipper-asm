@@ -848,7 +848,7 @@ fn dispatch32_runs_interpreted() {
 
 /// Where the PSP hello's `module_start` loads, and its length in words: a form's program stays
 /// inside it, so no other function's start splits it.
-const PSP_START: u64 = 0x0880_40ec;
+const PSP_START: u64 = 0x0880_4150;
 const PSP_START_WORDS: usize = 59;
 
 /// `$11` holds the word a case checks, `$12` the word its definition gives, `$13` their difference.

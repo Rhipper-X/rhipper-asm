@@ -214,15 +214,15 @@ fn ras_prints_the_psp_module_at_its_load_address() {
         "IoFileMgrForUser (9)",
         "LoadExecForUser (1)",
         "image base     0x08804000",
-        "entry point    0x088040ec",
-        "43 imports",
+        "entry point    0x08804150",
+        "47 imports",
     ] {
         assert!(info.contains(line), "no `{line}` in:\n{info}");
     }
     let json: serde_json::Value = serde_json::from_str(&ras_on(&path, &["--json", "info"])).unwrap();
     assert_eq!(json["elf"]["prx"]["name"], "hello");
     assert_eq!(json["elf"]["prx"]["load"], "0x08804000");
-    assert_eq!(json["elf"]["prx"]["relocations"], 3421);
+    assert_eq!(json["elf"]["prx"]["relocations"], 3835);
 
     // Every import by the name its NID stands for, none by the NID itself.
     let imports = ras_on(&path, &["imports"]);

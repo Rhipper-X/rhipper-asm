@@ -9,7 +9,7 @@
   .\check-env.ps1 -ReportOnly          # list the repairs, never ask
   .\check-env.ps1 -Offline             # do not look for releases or updates
 .NOTES
-  FAIL = blocks that group. WARN = optional or partial. Exit code: 0 no FAIL, 1 some FAIL, 2 bad arguments.
+  FAIL = blocks that group. WARN = optional, partial, or a newer version is out. Exit code: 0 no FAIL, 1 some FAIL, 2 bad arguments.
   Nothing is changed unless a repair is picked. Console SDKs are installed by tools/console-sdk.sh;
   sudo in WSL may ask for a password. An existing consoles.sh is never rewritten.
 #>
@@ -286,9 +286,9 @@ done 3< "$plan"
 $fixtureSdk = @{
     ps1 = 'v0.24'
     ps2 = 'v2.0.0'
-    psp = 'v20261101'
+    psp = 'v20261203'
     n64 = 'e356bf3f56f7afbf7e5246329562f145965cfdfc'
-    dc  = '38aeee7e9b4e9ad764c4f82a287edee8d228b355'
+    dc  = '06c34108e124cef903dc05419463dbcc386196e9'
 }
 function Get-FixtureVersion([string]$Sdk) { "$($fixtureSdk[$Sdk])" -replace '^([0-9a-f]{7})[0-9a-f]{33}$', '$1' }
 # Of libdragon only the commit is compared: its compiler package has no versions to choose from.
@@ -453,17 +453,6 @@ if ($Build) {
     Pop-Location
 }
 
-# ---------------------------------------------------------------- summary
-Section 'Summary'
-$script:results | Group-Object Group | ForEach-Object {
-    $f = @($_.Group | Where-Object Status -eq 'FAIL').Count
-    $w = @($_.Group | Where-Object Status -eq 'WARN').Count
-    $state = if ($f) { 'NOT READY' } elseif ($w) { 'ready, with warnings' } else { 'ready' }
-    $color = if ($f) { 'Red' } elseif ($w) { 'Yellow' } else { 'Green' }
-    Write-Host ('  {0,-8} {1,-22} {2} fail, {3} warn' -f $_.Name, $state, $f, $w) -ForegroundColor $color
-}
-$exitCode = if ($script:results | Where-Object Status -eq 'FAIL') { 1 } else { 0 }
-
 # ---------------------------------------------------------------- repairs
 # Every repair is collected first and listed; only the picked ones run, in the order of this list.
 $script:repairs = New-Object System.Collections.Generic.List[object]
@@ -577,20 +566,24 @@ foreach ($f in $script:results | Where-Object { $_.Status -ne 'OK' }) {
 
 if (-not $Offline -and ((Want 'host') -or (Want 'windows') -or (Want 'java'))) {
     Section 'Looking for updates: Windows tools'
-    if (Get-Command rustup -ErrorAction SilentlyContinue) {
+    if ((Want 'host') -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
         $m = [regex]::Match((rustup check 2>$null | Select-String '^stable' | Out-String), '(?i)update available\s*:\s*(.+?) -> (.+)')
         # rustup also says so when only a component changed; the versions are then the same.
         if ($m.Success -and $m.Groups[1].Value.Trim() -ne $m.Groups[2].Value.Trim()) {
+            Add-Result host 'rust release' WARN "$($m.Groups[1].Value.Trim()), newest is $($m.Groups[2].Value.Trim())" "the 'rust-update' repair"
             Add-Repair rust-update "Rust $($m.Groups[1].Value.Trim()) -> $($m.Groups[2].Value.Trim())" $run @('rustup', 'update', 'stable') -Update
         }
     }
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         # UPX is left out: the fixtures were packed with 5.3.0.
         $listed = @(winget list --upgrade-available --accept-source-agreements --disable-interactivity 2>$null)
-        foreach ($id in 'Git.Git','LLVM.LLVM','Kitware.CMake','Ninja-build.Ninja','mesonbuild.meson','EclipseAdoptium.Temurin.25.JDK') {
+        $tools = [ordered]@{ 'Git.Git' = 'host'; 'LLVM.LLVM' = 'windows'; 'Kitware.CMake' = 'windows'; 'Ninja-build.Ninja' = 'windows'; 'mesonbuild.meson' = 'windows'; 'EclipseAdoptium.Temurin.25.JDK' = 'java' }
+        foreach ($id in $tools.Keys | Where-Object { Want $tools[$_] }) {
             foreach ($line in $listed) {
                 if ($line -match "\s$([regex]::Escape($id))\s+(\S+)\s+(\S+)\s+winget") {
-                    Add-Repair "$(($id -split '\.')[1].ToLower())-update" "$id $($Matches[1]) -> $($Matches[2])" $winget @('upgrade', '--id', $id, '-e') -Update
+                    $name = ($id -split '\.')[1].ToLower()
+                    Add-Result $tools[$id] "$name release" WARN "$($Matches[1]), newest is $($Matches[2])" "the '$name-update' repair"
+                    Add-Repair "$name-update" "$id $($Matches[1]) -> $($Matches[2])" $winget @('upgrade', '--id', $id, '-e') -Update
                 }
             }
         }
@@ -619,11 +612,11 @@ if ($wslState) {
         foreach ($g in $wanted) {
             $missing = $wslState[$g].Value -ne 'present'
             $old = $wslState[$g].Version
-            # An SDK with fixtures is only ever moved to their version; a newer one is mentioned.
+            # An SDK with fixtures is only ever moved to their version; a newer one is a warning.
             $pinned = $fixtureSdk.ContainsKey($g)
             $settled = $pinned -and -not $missing -and (Test-FixtureVersion $g $old)
             $pin = if ($pinned -and -not $settled) { $fixtureSdk[$g] }
-            try { $new = Get-SdkRelease $g $pin } catch { Write-Host "  $g  could not look up a release: $($_.Exception.Message)" -ForegroundColor Yellow; continue }
+            try { $new = Get-SdkRelease $g $pin } catch { Add-Result $g "$g release" WARN "could not be looked up: $($_.Exception.Message)"; continue }
             if (-not $old) { $old = 'unknown version' }
             $a = @($g, $new.Version, $new.Url, $new.Sha, $new.Ref)
             # These go to folders of root, or (dc, x360) make theirs under one the first time.
@@ -632,10 +625,13 @@ if ($wslState) {
                 $how = if ($g -eq 'x360') { "$($new.How), compiles GCC: slow" } else { $new.How }
                 Write-Host "  $g  not installed, $(if ($pinned) { 'the fixtures use' } else { 'newest is' }) $($new.Version)"
                 Add-WslRepair $g "Install $($sdks[$g]) $($new.Version) ($how)" $install $a $needs -Sudo:$sudo
-            } elseif ($old -eq $new.Version) { Write-Host "  $g  $old is the newest" -ForegroundColor Green }
-            elseif ($settled) { Write-Host "  $g  $old, as the fixtures; newest is $($new.Version)" -ForegroundColor Green }
-            else {
-                Write-Host "  $g  $old, $(if ($pinned) { 'the fixtures use' } else { 'newest is' }) $($new.Version)"
+            } elseif ($old -eq $new.Version) { Add-Result $g "$g release" OK "$old is the newest" }
+            elseif ($settled) {
+                Add-Result $g "$g release" WARN "$old, as the fixtures; newest is $($new.Version)" "move `$fixtureSdk in check-env.ps1 to it, run the '$g' repair and rebuild the fixtures, all together"
+            } else {
+                # Not the fixtures' version is a warning already, from the check above.
+                if ($pinned) { Write-Host "  $g  $old, the fixtures use $($new.Version)" }
+                else { Add-Result $g "$g release" WARN "$old, newest is $($new.Version)" "the '$g' repair" }
                 Add-WslRepair $g "$($sdks[$g]) $old -> $($new.Version) ($($new.How))" $install $a $needs -Sudo:$sudo -Update:(-not $pinned)
             }
         }
@@ -660,6 +656,18 @@ function Select-Repair([string]$Text) {
     $ids += $script:repairs | Where-Object { $ids -contains $_.Id } | ForEach-Object { $_.Needs }
     , @($script:repairs | Where-Object { $ids -contains $_.Id })
 }
+
+# ---------------------------------------------------------------- summary
+# After the lookups, so a newer version counts as the warning it is.
+Section 'Summary'
+$script:results | Group-Object Group | ForEach-Object {
+    $f = @($_.Group | Where-Object Status -eq 'FAIL').Count
+    $w = @($_.Group | Where-Object Status -eq 'WARN').Count
+    $state = if ($f) { 'NOT READY' } elseif ($w) { 'ready, with warnings' } else { 'ready' }
+    $color = if ($f) { 'Red' } elseif ($w) { 'Yellow' } else { 'Green' }
+    Write-Host ('  {0,-8} {1,-22} {2} fail, {3} warn' -f $_.Name, $state, $f, $w) -ForegroundColor $color
+}
+$exitCode = if ($script:results | Where-Object Status -eq 'FAIL') { 1 } else { 0 }
 
 Section 'Repairs'
 if (-not $script:repairs.Count) { Write-Host '  nothing to repair or update that this script can do'; exit $exitCode }

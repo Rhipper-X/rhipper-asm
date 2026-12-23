@@ -3,6 +3,7 @@ testdata/bin/*.exe binary
 testdata/bin/*.dll binary
 testdata/bin/*_mipsel binary
 tools/console-sdk.sh eol=lf
+testdata/psp/nids.sh eol=lf
 testdata/src/freestanding/build.sh eol=lf
 testdata/src/psx/build.sh eol=lf
 testdata/ps2/hello.elf binary
