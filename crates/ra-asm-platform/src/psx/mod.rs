@@ -1156,6 +1156,7 @@ impl Platform for Psx {
                     self.cdrom.disc = self.host.storage.sector(16).is_some();
                     if self.cdrom.disc && self.cdrom.tracks.is_empty() {
                         (self.cdrom.tracks, self.cdrom.sectors) = self.host.storage.tracks();
+                        self.cdrom.subchannel = self.host.storage.subchannel();
                         // A disc that is a folder of its files has one track, of any length.
                         if self.cdrom.tracks.is_empty() {
                             self.cdrom.tracks.push(crate::disc::Track { number: 1, audio: false, start: 0 });

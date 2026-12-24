@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use crate::disc::{LEAD_OUT, PREGAP, RAW, Track, address, blank, msf};
+use crate::disc::{LEAD_OUT, PREGAP, RAW, Subchannel, Track, address, blank, msf};
 
 /// The cycles from a command to its first answer, from that to its second, and from one sector of
 /// a read to the next at single speed.
@@ -39,6 +39,10 @@ const SPIN: u64 = 33_868_800;
 /// or Backward sent again.
 const SEARCH_STEP: i32 = 4;
 const SEARCH_MAX: i32 = 12;
+/// The places in one minute of the disc a program seeks and asks GetlocP at, each right after
+/// its seek, before the drive takes it for a reading of the subchannel's changed sectors: a
+/// stream that asks as it plays asks after no seek, and a check of the subchannel visits many.
+const PROBES: usize = 8;
 
 /// The answers by their interrupt's number.
 const DATA_READY: u8 = 1;
@@ -117,6 +121,14 @@ pub(super) struct Cdrom {
     pub(super) disc: bool,
     pub(super) tracks: Vec<Track>,
     pub(super) sectors: u32,
+    /// The sectors whose subchannel Q is not their address, as the image's subchannel file says.
+    pub(super) subchannel: Subchannel,
+    /// Whether the head went where a `Setloc` said since the last GetlocP; the places GetlocP
+    /// was asked at right after such a seek, in one minute of the disc; and whether the drive
+    /// said the image has no subchannel to answer them from.
+    sought: bool,
+    probes: Vec<u32>,
+    told: bool,
     /// The sound the drive read and the sound unit has not taken yet, at 44100 samples a
     /// second; the last two samples of each side of a data track's sound, which the next
     /// sector's go on from; and how far the next sample is into the mixer's.
@@ -269,8 +281,30 @@ impl Cdrom {
     fn seek(&mut self) -> u64 {
         let Some(target) = self.target.take() else { return 0 };
         let distance = u64::from(self.position.abs_diff(target));
-        self.position = target;
+        (self.position, self.sought) = (target, true);
         SETTLE + distance * SWEEP / DISC
+    }
+
+    /// A GetlocP at `at` right after a seek there. A program that asks so at many places of one
+    /// minute reads the subchannel's changed sectors; when the image has no subchannel to answer
+    /// from, the run says so once, with the files it looked for.
+    fn probe(&mut self, at: u32) {
+        if self.told || self.subchannel.missing.is_empty() {
+            return;
+        }
+        self.probes.retain(|p| p / 4500 == at / 4500);
+        if !self.probes.contains(&at) {
+            self.probes.push(at);
+        }
+        if self.probes.len() >= PROBES {
+            self.told = true;
+            let looked: Vec<String> = self.subchannel.missing.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "ra: the program reads the disc's subchannel with GetlocP, and the image has no subchannel data (looked for {}); \
+                 every sector answers its own address",
+                looked.join(" and ")
+            );
+        }
     }
 
     /// Where the lead-out starts and where the disc's surface ends, in sectors from 00:00:00.
@@ -465,9 +499,18 @@ impl Cdrom {
             // GetlocP: the track, its index, and the head's place in the track and on the disc.
             // Before the program area it is the first track's pregap, index 00, whose time counts
             // down to 00:00:00 at its last sector (`cdrom/getloc`); past it the lead-out, track
-            // AAh, index 01, its time counting up from its start (psx-spx).
+            // AAh, index 01, its time counting up from its start (psx-spx). The place is that of
+            // the last sector whose subchannel Q had a right checksum, and that sector's Q where
+            // the image's subchannel file says it is not its address.
             0x11 => {
-                let at = self.position;
+                if std::mem::take(&mut self.sought) {
+                    self.probe(self.position);
+                }
+                let (at, q) = self.subchannel.position(self.position);
+                if let Some(q) = q {
+                    self.answer(ack, ACKNOWLEDGE, vec![q[1], q[2], q[3], q[4], q[5], q[7], q[8], q[9]]);
+                    return;
+                }
                 let (number, index, within) = if at < PREGAP {
                     (to_bcd(self.tracks.first().map_or(1, |t| t.number).into()), 0, PREGAP - 1 - at)
                 } else if at >= self.lead_out() {
@@ -981,6 +1024,79 @@ mod tests {
         assert_eq!(cd.parameters, [0x01, 0x02], "left to the next command");
         assert_eq!(ask(&mut cd, 0x0e, &[]), (ACKNOWLEDGE, vec![MOTOR]));
         assert_eq!(cd.mode, 0x01, "Setmode took the first");
+    }
+
+    /// The Q of the sector at `at` from 00:00:00 as a `.sub` keeps it, with its checksum: data
+    /// track 1, index 1, its place in the track and on the disc.
+    fn q(at: u32) -> [u8; 12] {
+        let mut q = [0u8; 12];
+        q[..3].copy_from_slice(&[0x41, 0x01, 0x01]);
+        q[3..6].copy_from_slice(&msf(at - PREGAP));
+        q[7..10].copy_from_slice(&msf(at));
+        let sum = crate::disc::q_checksum(&q[..10]);
+        q[10..].copy_from_slice(&sum);
+        q
+    }
+
+    /// GetlocP's answer at 00:04:74, a regular sector before those the tests change.
+    const BEFORE: [u8; 8] = [0x01, 0x01, 0x00, 0x02, 0x74, 0x00, 0x04, 0x74];
+
+    #[test]
+    fn getlocp_keeps_the_answer_before_a_sector_an_sbi_lists() {
+        let mut cd = drive();
+        // 00:05:00, whose Q the dump says was changed, here its relative address (format 2).
+        cd.subchannel = Subchannel::sbi(&[&b"SBI\0"[..], &[0x00, 0x05, 0x00, 2, 0x00, 0x03, 0x01]].concat()).unwrap();
+        seek_to(&mut cd, [0x00, 0x04, 0x74]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, BEFORE);
+        seek_to(&mut cd, [0x00, 0x05, 0x00]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, BEFORE, "a changed sector leaves the answer of the one before");
+        seek_to(&mut cd, [0x00, 0x05, 0x01]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x03, 0x01, 0x00, 0x05, 0x01], "a regular one answers its own address");
+    }
+
+    #[test]
+    fn getlocp_answers_a_q_a_sub_keeps_and_keeps_it_over_a_wrong_checksum() {
+        let mut cd = drive();
+        // The image's first sectors: 00:04:74 as it should be, 00:05:00 saying it is 00:05:10,
+        // 00:05:01 with a wrong checksum; the rest were not read.
+        let mut sub = vec![0u8; 96 * 230];
+        let mut put = |at: u32, q: [u8; 12]| {
+            let from = (at - PREGAP) as usize * 96 + 12;
+            sub[from..from + 12].copy_from_slice(&q);
+        };
+        put(374, q(374));
+        let mut moved = q(375);
+        moved[9] = 0x10;
+        let sum = crate::disc::q_checksum(&moved[..10]);
+        moved[10..].copy_from_slice(&sum);
+        put(375, moved);
+        let mut wrong = q(376);
+        wrong[11] ^= 0x80;
+        put(376, wrong);
+        cd.subchannel = Subchannel::sub(&sub);
+        seek_to(&mut cd, [0x00, 0x04, 0x74]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, BEFORE);
+        let kept = [0x01, 0x01, 0x00, 0x03, 0x00, 0x00, 0x05, 0x10];
+        seek_to(&mut cd, [0x00, 0x05, 0x00]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, kept, "the Q of a right checksum, as it is");
+        seek_to(&mut cd, [0x00, 0x05, 0x01]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, kept, "a wrong checksum leaves the answer before");
+        seek_to(&mut cd, [0x00, 0x05, 0x02]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x03, 0x02, 0x00, 0x05, 0x02]);
+    }
+
+    #[test]
+    fn without_a_subchannel_file_getlocp_answers_as_before_and_the_drive_says_so_once() {
+        let mut cd = drive();
+        cd.subchannel.missing = vec!["disc.sbi".into(), "disc.sub".into()];
+        for frame in 0..u8::try_from(PROBES).unwrap() {
+            seek_to(&mut cd, [0x00, 0x05, frame]);
+            assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x03, frame, 0x00, 0x05, frame]);
+            assert_eq!(cd.told, usize::from(frame) + 1 == PROBES, "after {} seeks", frame + 1);
+        }
+        // A GetlocP after no seek is no probe; the drive said it once.
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x03, 0x07, 0x00, 0x05, 0x07]);
+        assert!(cd.told && cd.probes.len() == PROBES);
     }
 
     #[test]

@@ -107,6 +107,10 @@ pub trait Storage {
     fn tracks(&mut self) -> (Vec<crate::disc::Track>, u32) {
         (Vec::new(), 0)
     }
+    /// What the disc image's subchannel file says of the sectors' Q; nothing without one.
+    fn subchannel(&mut self) -> crate::disc::Subchannel {
+        crate::disc::Subchannel::default()
+    }
     /// Whether the drive's lid is open now.
     fn shell_open(&mut self) -> bool {
         false
@@ -550,6 +554,10 @@ impl Storage for Directory {
             let disc = image.disc();
             (disc.tracks().to_vec(), disc.sectors())
         })
+    }
+
+    fn subchannel(&mut self) -> crate::disc::Subchannel {
+        self.image().map(|image| image.disc().subchannel().clone()).unwrap_or_default()
     }
 }
 

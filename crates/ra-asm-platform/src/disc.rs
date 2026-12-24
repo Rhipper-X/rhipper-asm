@@ -10,10 +10,14 @@
 //!
 //! A sector kept as its user data is given back whole, as a mode 2 form 1 sector with its
 //! address: what a program that asks the drive for whole sectors reads.
+//!
+//! The subchannel a dump kept beside the image, under its name (`.sbi`, redump's sectors whose Q
+//! is wrong; `.sub`, CloneCD's 96 bytes a sector), says which sectors' Q is not their address.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::chd::Chd;
 
@@ -55,6 +59,111 @@ pub struct Disc {
     tracks: Vec<Track>,
     /// The sectors of the program area: where the lead-out starts.
     sectors: u32,
+    subchannel: Subchannel,
+}
+
+/// The sectors whose subchannel Q is not their regular position, as the dump of a disc's
+/// subchannel says; none for an image without one.
+#[derive(Debug, Clone, Default)]
+pub struct Subchannel {
+    /// By the sector, from 00:00:00: its Q's ten bytes when their checksum is right, none when
+    /// it is wrong (psx-spx, `SBI`: every sector an `.sbi` lists has a wrong one).
+    changed: BTreeMap<u32, Option<[u8; 10]>>,
+    /// The files looked for beside an image that has none of them.
+    pub missing: Vec<PathBuf>,
+}
+
+/// The checksum of a Q's ten bytes, as its last two keep it: CRC-16-CCITT, inverted, high byte
+/// first.
+pub(crate) fn q_checksum(q: &[u8]) -> [u8; 2] {
+    let mut crc = 0u16;
+    for &byte in q {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    (!crc).to_be_bytes()
+}
+
+impl Subchannel {
+    /// The subchannel kept beside the image at `image`: its `.sbi`, else its `.sub`. A file that
+    /// cannot be read is said on stderr, and the disc's Q is then regular.
+    pub fn beside(image: &Path) -> Self {
+        let (sbi, sub) = (image.with_extension("sbi"), image.with_extension("sub"));
+        let read = |path: &Path| std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+        let kept = if sbi.is_file() {
+            read(&sbi).and_then(|bytes| Self::sbi(&bytes).map_err(|why| format!("{}: {why}", sbi.display())))
+        } else if sub.is_file() {
+            read(&sub).map(|bytes| Self::sub(&bytes))
+        } else {
+            return Self { missing: vec![sbi, sub], ..Self::default() };
+        };
+        kept.unwrap_or_else(|why| {
+            eprintln!("ra: {why}; the disc's subchannel is read as regular");
+            Self::default()
+        })
+    }
+
+    /// An `.sbi`: `SBI\0`, then a sector's absolute address in BCD, a format, and the Q bytes it
+    /// says (1: all ten; 2: the relative address; 3: the absolute one). Its checksums are not
+    /// kept, and the sectors are there for theirs being wrong: their Q is never answered.
+    pub fn sbi(bytes: &[u8]) -> Result<Self, String> {
+        let entries = bytes.strip_prefix(b"SBI\0").ok_or("not an SBI file")?;
+        let mut changed = BTreeMap::new();
+        let mut at = 0;
+        while at < entries.len() {
+            let entry = entries.get(at..at + 4).ok_or("an entry cut short")?;
+            let bcd = |v: u8| u32::from(v >> 4) * 10 + u32::from(v & 0xf);
+            let sector = (bcd(entry[0]) * 60 + bcd(entry[1])) * 75 + bcd(entry[2]);
+            let kept = match entry[3] {
+                1 => 10,
+                2 | 3 => 3,
+                format => return Err(format!("sector {sector} has format {format}, which SBI has not")),
+            };
+            if entries.len() < at + 4 + kept {
+                return Err("an entry cut short".into());
+            }
+            changed.insert(sector, None);
+            at += 4 + kept;
+        }
+        Ok(Self { changed, missing: Vec::new() })
+    }
+
+    /// A `.sub`: 96 bytes a sector of the image from its first, the subchannels P to W of 12
+    /// each. A sector is kept whose Q's checksum is wrong, or whose absolute address is not the
+    /// sector's own; a Q of zeros is one the dump did not read.
+    pub fn sub(bytes: &[u8]) -> Self {
+        let mut changed = BTreeMap::new();
+        let (chunks, _) = bytes.as_chunks::<96>();
+        for (lba, sector) in (0u32..).zip(chunks) {
+            let q = &sector[12..24];
+            if q.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let at = lba + PREGAP;
+            if q[10..] != q_checksum(&q[..10]) {
+                changed.insert(at, None);
+            } else if q[7..10] != msf(at) {
+                changed.insert(at, Some(q[..10].try_into().expect("ten bytes")));
+            }
+        }
+        Self { changed, missing: Vec::new() }
+    }
+
+    /// What GetlocP answers from with the head at `at`, from 00:00:00: the last sector up to it
+    /// whose Q's checksum is right, the drive keeping that one's past those with a wrong one
+    /// (psx-spx, `LibCrypt`); and that sector's Q, when it is not the sector's regular position.
+    pub fn position(&self, at: u32) -> (u32, Option<[u8; 10]>) {
+        let mut at = at;
+        loop {
+            match self.changed.get(&at) {
+                Some(None) if at > 0 => at -= 1,
+                Some(Some(q)) => return (at, Some(*q)),
+                _ => return (at, None),
+            }
+        }
+    }
 }
 
 /// `mm:ss:ff` as sectors.
@@ -109,13 +218,15 @@ impl Disc {
     /// The disc the file at `path` is, or is the cue sheet of.
     pub fn open(path: &Path) -> Result<Self, String> {
         let is = |kind: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind));
-        if is("cue") {
+        let mut disc = if is("cue") {
             Self::cue(path)
         } else if is("chd") {
             Self::chd(path)
         } else {
             Self::image(path)
-        }
+        }?;
+        disc.subchannel = Subchannel::beside(path);
+        Ok(disc)
     }
 
     /// A CHD: the tracks its metadata lists, each a run of its frames.
@@ -127,7 +238,7 @@ impl Disc {
             .collect();
         let sectors = spans.iter().map(|s| s.start + s.sectors).max().unwrap_or(0);
         let tracks = pieces.iter().map(|p| p.track).collect();
-        Ok(Self { files: Vec::new(), chd: Some(chd), spans, tracks, sectors })
+        Ok(Self { files: Vec::new(), chd: Some(chd), spans, tracks, sectors, subchannel: Subchannel::default() })
     }
 
     /// A bare image: one data track.
@@ -143,14 +254,15 @@ impl Disc {
         }
         let span = Span { start: 0, sectors, file: 0, offset: 0, stride, swap: false };
         let track = Track { number: 1, audio: false, start: 0 };
-        Ok(Self { files: vec![file], chd: None, spans: vec![span], tracks: vec![track], sectors })
+        Ok(Self { files: vec![file], chd: None, spans: vec![span], tracks: vec![track], sectors, subchannel: Subchannel::default() })
     }
 
     /// A cue sheet: the files it names, beside it, and the tracks in them.
     fn cue(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let folder = path.parent().unwrap_or(Path::new("."));
-        let mut disc = Self { files: Vec::new(), chd: None, spans: Vec::new(), tracks: Vec::new(), sectors: 0 };
+        let mut disc =
+            Self { files: Vec::new(), chd: None, spans: Vec::new(), tracks: Vec::new(), sectors: 0, subchannel: Subchannel::default() };
         // The file being read: its length in bytes, and where its first sector is on the disc.
         let mut current: Option<(usize, u64, u32)> = None;
         // The track being read: its number, the bytes a sector takes in the file, whether it is
@@ -248,6 +360,11 @@ impl Disc {
     /// The sectors of the program area: where the lead-out starts.
     pub fn sectors(&self) -> u32 {
         self.sectors
+    }
+
+    /// What the subchannel kept beside the image says of the sectors' Q.
+    pub fn subchannel(&self) -> &Subchannel {
+        &self.subchannel
     }
 
     /// The track the sector `lba` is in.
@@ -403,6 +520,41 @@ mod tests {
         let mut two = Disc::open(&dir.join("two.cue")).unwrap();
         assert_eq!(two.tracks()[1], Track { number: 2, audio: true, start: 3 });
         assert_eq!((two.sectors(), two.data(1).unwrap()[5], two.raw(4).unwrap()[0]), (5, 9, 5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_disc_reads_the_subchannel_kept_beside_its_image() {
+        assert_eq!(q_checksum(b"123456789"), [0xce, 0x3c], "CRC-16-CCITT of the check string, inverted");
+        let dir = folder("subchannel");
+        let image = [sector(0, 1), sector(1, 2)].concat();
+        for name in ["plain.bin", "listed.bin", "kept.bin", "cut.bin"] {
+            std::fs::write(dir.join(name), &image).unwrap();
+        }
+        // Without a file every sector is its own, and the files looked for are named.
+        let plain = Disc::open(&dir.join("plain.bin")).unwrap();
+        assert_eq!(plain.subchannel().position(PREGAP + 1), (PREGAP + 1, None));
+        assert_eq!(plain.subchannel().missing, [dir.join("plain.sbi"), dir.join("plain.sub")]);
+        // An .sbi's sector has a wrong checksum: the place stays the sector's before it.
+        std::fs::write(dir.join("listed.sbi"), [&b"SBI\0"[..], &[0x00, 0x02, 0x01, 3, 0x00, 0x02, 0x11]].concat()).unwrap();
+        let listed = Disc::open(&dir.join("listed.bin")).unwrap();
+        assert!(listed.subchannel().missing.is_empty());
+        assert_eq!(listed.subchannel().position(PREGAP + 1), (PREGAP, None));
+        assert_eq!(listed.subchannel().position(PREGAP), (PREGAP, None), "a regular sector is its own");
+        // A .sub's Q with a right checksum and another address is answered as it is.
+        let mut q = [0x41, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x09, 0, 0];
+        let sum = q_checksum(&q[..10]);
+        q[10..].copy_from_slice(&sum);
+        let mut sub = vec![0u8; 96 * 2];
+        sub[96 + 12..96 + 24].copy_from_slice(&q);
+        std::fs::write(dir.join("kept.sub"), sub).unwrap();
+        let kept = Disc::open(&dir.join("kept.bin")).unwrap();
+        assert_eq!(kept.subchannel().position(PREGAP + 1), (PREGAP + 1, Some(q[..10].try_into().unwrap())));
+        assert_eq!(kept.subchannel().position(PREGAP), (PREGAP, None), "a Q of zeros is one the dump did not read");
+        // An .sbi cut short is read as regular.
+        std::fs::write(dir.join("cut.sbi"), [&b"SBI\0"[..], &[0x00, 0x02, 0x01, 1, 0x00]].concat()).unwrap();
+        let cut = Disc::open(&dir.join("cut.bin")).unwrap();
+        assert_eq!((cut.subchannel().position(PREGAP + 1), cut.subchannel().missing.len()), ((PREGAP + 1, None), 0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
