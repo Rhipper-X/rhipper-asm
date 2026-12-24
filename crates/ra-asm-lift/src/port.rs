@@ -572,3 +572,6 @@ int main(int argc, char **argv) {
     return ra_port_main(&port, argc, argv);
 }
 "#;
+
+#[cfg(test)]
+mod tests;

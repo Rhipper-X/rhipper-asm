@@ -3,7 +3,7 @@
 use crate::{DISPLACED, LiftOptions, Loaded, RaiseLevel, Whole};
 
 /// Where both programs of [`a_displaced_program_is_the_one_while_its_bytes_are_in_ram`] run.
-const AT: u32 = 0x8003_0000;
+pub(crate) const AT: u32 = 0x8003_0000;
 
 /// Writes `words` into `bytes` from `from`.
 fn put(bytes: &mut [u8], from: usize, words: &[u32]) {
@@ -14,7 +14,7 @@ fn put(bytes: &mut [u8], from: usize, words: &[u32]) {
 
 /// The text of a program at [`AT`]: its entry calls the function at `callee` past it, which
 /// returns `value`, and then waits.
-fn program(callee: u32, value: u16) -> Vec<u8> {
+pub(crate) fn program(callee: u32, value: u16) -> Vec<u8> {
     let mut text = vec![0u8; 0x100];
     // jal; nop; b .; nop.
     put(&mut text, 0, &[0x0c00_0000 | (((AT + callee) & 0x0fff_ffff) >> 2), 0, 0x1000_ffff, 0]);
@@ -26,7 +26,7 @@ fn program(callee: u32, value: u16) -> Vec<u8> {
 /// A BIOS ROM that copies `shell` from its offset 0x10000 to [`AT`] and calls it: its reset code
 /// sets the memory control's address first, as a ROM does; then the copy's arguments `lui a0,
 /// 0xbfc1; lui a1, 0x8003; ori a2, zero, 0x100`; then `lui t0, 0x8003; jalr t0; nop`, and it waits.
-fn rom(shell: &[u8]) -> Vec<u8> {
+pub(crate) fn rom(shell: &[u8]) -> Vec<u8> {
     let mut rom = vec![0u8; 0x8_0000];
     put(&mut rom, 0, &[0x3c01_1f80, 0x3c04_bfc1, 0x3c05_8003, 0x3406_0100, 0x3c08_8003, 0x0100_f809, 0, 0x1000_ffff, 0]);
     rom[0x1_0000..0x1_0000 + shell.len()].copy_from_slice(shell);
@@ -34,7 +34,7 @@ fn rom(shell: &[u8]) -> Vec<u8> {
 }
 
 /// A PS-X EXE of `text` at [`AT`], entered at its first word.
-fn exe(text: &[u8]) -> Vec<u8> {
+pub(crate) fn exe(text: &[u8]) -> Vec<u8> {
     let mut exe = vec![0u8; 0x800];
     exe[..8].copy_from_slice(b"PS-X EXE");
     put(&mut exe, 0x10, &[AT]);
@@ -152,30 +152,4 @@ fn loaded_programs_at_one_address_each_run_while_their_bytes_are_in_ram() {
             assert_eq!(function(theirs), Ok(None), "{what} in RAM: the function of {other} at {theirs:#x}");
         }
     }
-}
-
-/// The tables a port holds give its run the lift the port was made with, the ROM's shell, a
-/// loaded program and a record among its programs in RAM: the functions, the entry, each
-/// program in RAM with its tag and its functions' ranges, the windows and the module. Reading
-/// them back lifts nothing, and they write again as they were.
-#[test]
-fn port_tables_read_back_as_the_lift_without_lifting() {
-    let image = ra_asm_pe::Image::parse(rom(&program(0x10, 1))).expect("the ROM parses");
-    let game = Loaded::new(exe(&program(0x20, 2)), "program.exe", &[], &[]).expect("the program loads");
-    let record = Loaded::recorded(AT, &program(0x30, 3), "loaded-1.exe", &[u64::from(AT)], &[]).expect("the record loads");
-    let whole = Whole::lift_with(&image, &[game, record], LiftOptions::default(), RaiseLevel::Machine).expect("the lift");
-    let lifted = &whole.lifted;
-    let tables = crate::port::tables(lifted);
-    let lifts = crate::LIFTS.with(std::cell::Cell::get);
-    assert!(lifts > 0, "the lift was not counted");
-    let started = crate::port::start(&tables).expect("the tables read back");
-    assert_eq!(crate::LIFTS.with(std::cell::Cell::get), lifts, "the port's start lifted");
-    assert_eq!(started.functions, lifted.functions);
-    assert_eq!(started.entry, lifted.entry);
-    assert!(lifted.resident.len() >= 3, "the shell, the program and the record are code in RAM: {}", lifted.resident.len());
-    assert_eq!(started.resident, lifted.resident);
-    assert_eq!(started.windows, lifted.windows);
-    assert_eq!((started.bits, started.isa, started.standalone), (lifted.bits, lifted.isa, lifted.standalone));
-    assert_eq!(started.module.to_ll(), lifted.module.to_ll(), "the module differs");
-    assert_eq!(crate::port::tables(&started), tables, "the tables write again otherwise");
 }
