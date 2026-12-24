@@ -521,6 +521,7 @@ dependencies = [
  "ra-asm-lift",
  "ra-asm-msp430",
  "ra-asm-pe",
+ "ra-asm-platform",
  "ra-asm-ppc",
  "ra-asm-riscv",
  "ra-asm-sh",

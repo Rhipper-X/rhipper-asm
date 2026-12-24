@@ -65,7 +65,12 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
     }
     let mut loaded = Vec::new();
     for (n, path) in options.with.iter().enumerate() {
-        let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        // A disc image given to `--with` is its boot executable, read off the disc.
+        let bytes = if crate::disc_boot::is_disc(path) {
+            crate::disc_boot::boot_exe(path)?.1
+        } else {
+            std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?
+        };
         loaded.push(ra_asm_lift::Loaded::new(bytes, &format!("loaded-{n}.exe"), &entries, &continuations)?);
     }
     let mut whole = ra_asm_lift::Whole::lift_with(image, &loaded, lift, level)?;

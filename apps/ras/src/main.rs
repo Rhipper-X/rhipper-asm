@@ -8,6 +8,7 @@ mod cards;
 mod case;
 mod diff;
 mod disasm;
+mod disc_boot;
 mod doctor;
 mod emit;
 mod functions;
@@ -57,7 +58,13 @@ struct Options {
 
 /// Loads `pe` and applies the `--signatures` to it.
 fn load(pe: &Path, signatures: &[PathBuf]) -> anyhow::Result<ra_asm_pe::Image> {
-    let mut image = ra_asm_pe::load(pe)?;
+    // A disc image is the program its `SYSTEM.CNF` boots: the executable is read off the disc.
+    let mut image = if disc_boot::is_disc(pe) {
+        let (name, bytes) = disc_boot::boot_exe(pe)?;
+        ra_asm_pe::Image::parse(bytes).with_context(|| format!("{name} on {} is not an executable this loader reads", pe.display()))?
+    } else {
+        ra_asm_pe::load(pe)?
+    };
     if !signatures.is_empty() {
         signatures::apply_files(&mut image, signatures)?;
     }
@@ -838,6 +845,8 @@ fn command() -> anyhow::Result<()> {
                 image.rom_boots = true;
             }
             let headless = headless || frames.is_some() || frame_dir.is_some() || wav.is_some();
+            // A disc image given as the program is also the disc in the drive.
+            let disc = disc.or_else(|| disc_boot::is_disc(&pe).then(|| pe.clone()));
             let console = run::console(&image, headless, frames, frame_dir, &pad, disc, files)?;
             let limit = limit.unwrap_or(if console.is_some() { 0 } else { 2_000_000_000 });
             let code = run::run(&image, &run::Options { level, x87, trace, limit, args, quiet, facts, record, console, wav })?;

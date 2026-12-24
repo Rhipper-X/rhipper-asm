@@ -41,6 +41,7 @@ ra-asm-msp430.workspace = true
 ra-asm-sh.workspace = true
 ra-asm-lift.workspace = true
 ra-asm-pe.workspace = true
+ra-asm-platform.workspace = true
 ra-asm-verify.workspace = true
 ra-asm-wasm.workspace = true
 ra-asm-x86.workspace = true
