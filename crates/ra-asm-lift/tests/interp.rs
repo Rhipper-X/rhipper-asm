@@ -1783,6 +1783,8 @@ fn psx_loop_cost_of_a_load_after_a_store_waits_for_the_store() {
 /// a `break` in `s5` and returns past it. The `break` is in code the program copies to the RAM,
 /// which the processor runs; the handler keeps the last exception's code beside the count. A
 /// function whose first instruction is its loop's too waits for a blank as any other code does.
+/// The handler steps over a GTE command an interrupt came at, as the console's kernel does, and
+/// the command has run all the same.
 #[test]
 fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     use ra_asm_lift::run::{Console, Options};
@@ -1805,6 +1807,8 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     let mfc0 = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
     let mtc0 = |rt: u32, rd: u32| 0x4080_0000 | (rt << 16) | (rd << 11);
 
+    let mtc2 = |rt: u32, rd: u32| 0x4880_0000 | (rt << 16) | (rd << 11);
+
     // At the vector: `lui k0, 0x8018; jr k0`, to the handler at 0x80180000.
     let vector = [i_type(0x0f, 0, K0, 0x8018), r_type(K0, 0, 0, 0, 8), 0, 0];
     // The handler: the cause's code to 4(k1); an interrupt one more at 0(k1), acknowledged in
@@ -1814,7 +1818,7 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
         mfc0(K0, 13),
         0,
         i_type(0x0c, K0, K0, 0x7c),
-        i_type(5, K0, 0, 11),
+        i_type(5, K0, 0, 20),
         i_type(0x2b, K1, K0, 4),
         i_type(0x23, K1, K0, 0),
         0,
@@ -1822,8 +1826,18 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
         i_type(0x2b, K1, K0, 0),
         i_type(0x0f, 0, K0, 0x1f80),
         i_type(0x2b, K0, 0, 0x1070),
+        // Past the word at the instruction when its top seven bits are a command's.
         mfc0(K0, 14),
         0,
+        i_type(0x23, K0, K0, 0),
+        0,
+        r_type(0, K0, K0, 25, 2),
+        i_type(0x0e, K0, K0, 0x25),
+        i_type(0x0b, K0, K0, 1),
+        r_type(0, K0, K0, 2, 0),
+        mfc0(K1, 14),
+        0,
+        r_type(K0, K1, K0, 0, 0x21),
         r_type(K0, 0, 0, 0, 8),
         RFE,
         i_type(9, S5, S5, 1),
@@ -1866,6 +1880,37 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
             vec![i_type(0x23, S1, T0, 0), 0, call, 0, r_type(GOT, T0, GOT, 0, 0x23)],
             1,
         ),
+        // Fourteen commands that each double a sum, over and over until forty more blanks came:
+        // one of them lost halves it.
+        (
+            "a command an interrupt came at has run",
+            [
+                i_type(0x0f, 0, T2, 0x4000),
+                i_type(0x0d, T2, T2, 0x401),
+                mtc0(T2, 12),
+                i_type(0x0d, 0, T0, 0x1000),
+                mtc2(T0, 8),
+                i_type(0x23, S1, T0, 0),
+                r_type(0, 0, T1, 0, 0x25),
+                i_type(9, T0, T0, 40),
+                i_type(0x0d, 0, T2, 1),
+                mtc2(T2, 9),
+                mtc2(T2, 25),
+            ]
+            .into_iter()
+            .chain([0x4a08_003e; 14])
+            .chain([
+                0x4800_0000 | (T2 << 16) | (25 << 11),
+                i_type(0x23, S1, GOT, 0),
+                i_type(0x0e, T2, T2, 1 << 14),
+                r_type(T1, T2, T1, 0, 0x25),
+                i_type(5, GOT, T0, 0xffea),
+                0,
+                r_type(T1, 0, GOT, 0, 0x25),
+            ])
+            .collect(),
+            0,
+        ),
         ("the interrupt's code", vec![mtc0(0, 12), i_type(0x23, S1, GOT, 4)], 0),
         (
             "a break returns past it",
@@ -1873,7 +1918,7 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
             1,
         ),
         ("the break's code", vec![i_type(0x23, S1, GOT, 4)], 9 << 2),
-        ("the vertical blanks taken", vec![i_type(0x23, S1, GOT, 0)], 2),
+        ("the vertical blanks taken", vec![i_type(0x23, S1, GOT, 0)], 42),
     ];
     let program = vfpu_program(&setup, &cases);
     let bytes: Vec<u8> = waits.iter().chain(&program).flat_map(|w| w.to_le_bytes()).collect();

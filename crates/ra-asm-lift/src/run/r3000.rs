@@ -535,6 +535,11 @@ impl Cpu {
     }
 }
 
+/// Whether the word at `at` is a command of the GTE's.
+fn is_gte_command(vm: &mut Vm<'_>, at: u32) -> bool {
+    fetch(vm, at).is_ok_and(|word| word >> 25 == 0x25)
+}
+
 /// Whether `word` is a branch or a jump: an instruction with a delay slot.
 fn is_branch(word: u32) -> bool {
     match word >> 26 {
@@ -1026,8 +1031,10 @@ impl Runtime<'_> {
                     self.r3000_load(vm, state, &mut cpu)?;
                     cpu.load = in_flight;
                 }
-                // The processor looks at its interrupts before each instruction.
-                if vm.boundary && self.psx_interrupt_due(vm)? {
+                // The processor looks at its interrupts before each instruction, but for a
+                // command of the GTE's, which it has started by then: a kernel steps over the one
+                // an interrupt came at, so the command runs first and the next instruction waits.
+                if vm.boundary && !is_gte_command(vm, cpu.pc) && self.psx_interrupt_due(vm)? {
                     self.r3000_flush(vm, state, &mut cpu)?;
                     let target = self.psx_exception(vm, state, INTERRUPT, cpu.pc, false, [Some(cpu.pc), Some(cpu.pc)])?;
                     self.r3000_load(vm, state, &mut cpu)?;
@@ -1457,8 +1464,11 @@ impl Runtime<'_> {
         if !start && from != Some(to.wrapping_sub(4)) && branch(vm, to)? {
             return Ok(());
         }
+        // A kernel returns past a command of the GTE's, which the processor has started by the
+        // time it takes the interrupt: it is run where the code goes on, so either return is to it.
+        let past = is_gte_command(vm, to as u32).then(|| (to as u32).wrapping_add(4));
         stats::cross(true);
-        self.psx_exception(vm, state, INTERRUPT, to as u32, false, [Some(to as u32), None]).map(|_| ())
+        self.psx_exception(vm, state, INTERRUPT, to as u32, false, [Some(to as u32), past]).map(|_| ())
     }
 
     /// The status register was written: when the write cuts the data cache off from the memory
