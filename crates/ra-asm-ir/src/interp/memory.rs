@@ -120,6 +120,8 @@ pub struct Memory {
     devices: Vec<Mapped>,
     /// A device register was written since [`Memory::take_device_write`] last asked.
     device_written: bool,
+    /// The ranges [`Memory::protect`] named, each its start and its length.
+    roms: Vec<(u64, u64)>,
     /// The writes so far to the range [`Memory::count_stores`] named, its start and its length.
     stores: u64,
     loads: u64,
@@ -162,6 +164,12 @@ impl Memory {
     /// the memory's, and is not logged.
     pub fn add_device(&mut self, start: u64, len: u64, device: Box<dyn Device>) {
         self.devices.push(Mapped { start, len, device });
+    }
+
+    /// Makes the `len` bytes from `start` a ROM, as the address it stands for: a write there is
+    /// dropped, as the chip ignores it, and the bytes stay what they were.
+    pub fn protect(&mut self, start: u64, len: u64) {
+        self.roms.push((start, len));
     }
 
     /// Makes the `len` bytes from `start` the bytes from `target` seen again: the byte at an
@@ -335,6 +343,9 @@ impl Memory {
         if let Some(mapped) = self.device(address, bytes.len() as u64) {
             mapped.device.write(address, bytes);
             self.device_written = true;
+            return Ok(());
+        }
+        if self.roms.iter().any(|&(start, len)| address.wrapping_sub(start) < len) {
             return Ok(());
         }
         if address.wrapping_sub(self.counted.0) < self.counted.1 {

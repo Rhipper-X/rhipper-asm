@@ -355,9 +355,9 @@ fn sext(word: u32) -> u64 {
 
 /// The instruction word at `pc`: from the RAM where the run mapped it, whatever segment the
 /// address names it through, or from the memory as a load reads it.
-fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
+pub(super) fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
     let physical = pc & 0x1fff_ffff;
-    if pc & 3 == 0 && physical < 0x80_0000 && matches!(pc >> 29, 0 | 4 | 5) {
+    if pc.trailing_zeros() >= 2 && physical < 0x80_0000 && matches!(pc >> 29, 0 | 4 | 5) {
         let at = super::PSX_RAM + u64::from(physical & 0x1f_ffff);
         // SAFETY: the run mapped and committed the console's RAM at `PSX_RAM`, and the address
         // is a word inside it.
@@ -1432,8 +1432,14 @@ impl Runtime<'_> {
                 let value = u32::from(bus!(vm.memory.read_u16(at)));
                 cpu.delay(rt, value);
             }
-            40 => bus!(vm.memory.write_u8(at, t as u8)),
-            41 => bus!(vm.memory.write_u16(at, t as u16)),
+            40 => {
+                self.psx_drive(at, t);
+                bus!(vm.memory.write_u8(at, t as u8));
+            }
+            41 => {
+                self.psx_drive(at, t);
+                bus!(vm.memory.write_u16(at, t as u16));
+            }
             42 | 46 => {
                 let memory = bus!(vm.memory.read_u32(at & !3));
                 let value = match (op, address & 3) {

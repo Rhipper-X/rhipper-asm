@@ -92,7 +92,10 @@ pub(super) struct Machine {
     sites: [u64; 8],
     stores: u64,
     loads: u64,
-    /// A PlayStation's processor, for the code of its program the lift has no function for.
+    /// The register the processor's last byte or halfword store to a device drove onto the bus,
+    /// until the look that takes the store.
+    driven: Option<u32>,
+    /// A `PlayStation`'s processor, for the code of its program the lift has no function for.
     pub(super) r3000: Option<super::r3000::Processor>,
 }
 
@@ -178,7 +181,18 @@ fn stop(stop: ra_asm_platform::Stop) -> Stop {
     }
 }
 
-/// A command of the PlayStation's GTE: the sixty-four registers of the state's field at the
+/// The register the R3000 store at the site stores, `sb` or `sh`, as the machine state at
+/// `state` holds it: a lifted store's register, which the look right after it still finds there.
+fn stored_register(vm: &mut Vm<'_>, state: Option<u64>) -> Option<u32> {
+    let (site, state) = (vm.site?, state?);
+    let word = super::r3000::fetch(vm, site as u32).ok()?;
+    if !matches!(word >> 26, 40 | 41) {
+        return None;
+    }
+    vm.memory.read_u64(state + 8 * u64::from(word >> 16 & 31)).ok().map(|value| value as u32)
+}
+
+/// A command of the `PlayStation`'s GTE: the sixty-four registers of the state's field at the
 /// first argument, through the command the second is the word of, and back.
 pub(super) fn gte(vm: &mut Vm<'_>, args: &[Value]) -> Result<Value, Stop> {
     let (at, command) = (args.first().map_or(0, Value::as_u64), args.get(1).map_or(0, Value::as_u64));
@@ -301,6 +315,8 @@ impl Machine {
                 for start in [0x1fc0_0000, 0x9fc0_0000u64] {
                     vm.memory.add_alias(start, len, u64::MAX, at);
                 }
+                // A store to the ROM changes nothing.
+                vm.memory.protect(at, len);
             }
             // The first expansion region, where a kernel looks for a cartridge: none is in.
             for segment in [0x0000_0000, 0x8000_0000, 0xa000_0000u64] {
@@ -329,6 +345,7 @@ impl Machine {
             sites: [0; 8],
             stores: 0,
             loads: 0,
+            driven: None,
         })
     }
 }
@@ -405,6 +422,12 @@ impl Runtime<'_> {
         machine.repeats = if polled && near && loaded && !stored && familiar { machine.repeats + 1 } else { 0 };
         // A loop of nothing waits for an interrupt, whatever the polls found.
         let waiting = machine.repeats >= WAITING_POLLS || idles;
+        // A PlayStation's byte or halfword store drives its whole register onto the bus, and the
+        // devices take all of it: the processor's run says what it drove, and a lifted store's is
+        // the register its instruction stores, which the state still holds.
+        let driven = machine.driven.take();
+        let narrow = machine.r3000.is_some() && writes.iter().any(|(_, bytes)| bytes.len() < 4);
+        let driven = if narrow { driven.or_else(|| stored_register(vm, interrupted)) } else { None };
         {
             let mut platform = platform.borrow_mut();
             let mut guest = Guest { memory: &mut vm.memory, image };
@@ -417,7 +440,13 @@ impl Runtime<'_> {
             for (address, bytes) in writes {
                 let Some(register) = platform.fold(address) else { continue };
                 let len = bytes.len().min(8);
-                platform.write(&mut guest, register, len as u32 * 8, order.get(&bytes));
+                let value = order.get(&bytes);
+                // The register is the store's when its low bytes are the ones written.
+                let value = match driven {
+                    Some(word) if len < 4 && u64::from(word) & ((1 << (8 * len)) - 1) == value => u64::from(word),
+                    _ => value,
+                };
+                platform.write(&mut guest, register, len as u32 * 8, value);
             }
             platform.advance(&mut guest, cycles).map_err(stop)?;
         }
@@ -590,6 +619,16 @@ impl Runtime<'_> {
         // What the function raised is due before the program goes on.
         self.deliveries(vm)?;
         Ok(Value::Int(u128::from(value)))
+    }
+
+    /// The R3000's byte or halfword store of `register` at `address`: when a device takes it,
+    /// the whole register is what the look hands the device.
+    pub(super) fn psx_drive(&mut self, address: u64, register: u32) {
+        if let Some(machine) = &mut self.machine
+            && machine.platform.borrow().fold(address).is_some()
+        {
+            machine.driven = Some(register);
+        }
     }
 
     /// An access of a device register the raise made a call: the runtime's, at once.

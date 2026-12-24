@@ -42,6 +42,8 @@ pub struct Mdec {
     format: u32,
     /// The words of the command's data still to come, and those that came.
     remaining: u32,
+    /// No word came since power-on, when the status's count reads zero rather than none.
+    fresh: bool,
     data: Vec<u8>,
     /// The quantization tables of the brightness and of the colour, and the transform's.
     luma: [u8; 64],
@@ -65,6 +67,7 @@ impl Default for Mdec {
             command: Command::None,
             format: 0,
             remaining: 0,
+            fresh: true,
             data: Vec::new(),
             luma: [0; 64],
             chroma: [0; 64],
@@ -90,7 +93,7 @@ impl Mdec {
         status |= u32::from(self.control & 1 != 0 && !self.out.is_empty()) << 27;
         // The block the decoder is at: the first of brightness between two macroblocks.
         status |= 4 << 16;
-        status | (self.remaining.wrapping_sub(1) & 0xffff)
+        if self.fresh { status } else { status | (self.remaining.wrapping_sub(1) & 0xffff) }
     }
 
     /// A write of the control register: a reset, or the two request enables.
@@ -105,6 +108,7 @@ impl Mdec {
 
     /// A word to the decoder: a command, or the next word of the data of the one at work.
     pub fn write(&mut self, word: u32) {
+        self.fresh = false;
         if self.command == Command::None {
             self.format = (word >> 25) & 0xf;
             (self.command, self.remaining) = match word >> 29 {

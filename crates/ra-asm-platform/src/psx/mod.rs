@@ -25,6 +25,9 @@ pub const PORTS: u64 = 0x1f80_1000;
 pub const PORTS_LEN: u64 = 0x2000;
 /// The cache control register, which is in no mirror.
 pub const CACHE_CONTROL: u64 = 0xfffe_0130;
+/// The third expansion region, at its physical address: nothing is on it in a retail console.
+pub const EXPANSION3: u64 = 0x1fa0_0000;
+pub const EXPANSION3_LEN: u64 = 0x20_0000;
 
 /// The processor's cycles in a second, and in a frame and a scanline of each television system.
 pub const CLOCK: u64 = 33_868_800;
@@ -73,6 +76,9 @@ struct Timer {
     value: u32,
     mode: u32,
     target: u32,
+    /// The upper half of the word last written to the target, which no counting reads and a
+    /// read of the whole word gives back.
+    above_target: u32,
     /// The cycles counted toward the next tick of a divided clock.
     fraction: u64,
     /// A one-shot timer raised its interrupt.
@@ -84,6 +90,12 @@ struct Timer {
 enum Addressed {
     Pad,
     Card,
+}
+
+/// The state of a memory card slot: tried but failed, or loaded.
+enum CardSlot {
+    Failed,
+    Loaded(Box<dyn crate::host::File>),
 }
 
 #[derive(Default)]
@@ -118,8 +130,12 @@ pub struct Psx {
     dicr: u32,
     timers: [Timer; 3],
     joy: Joy,
-    /// The image of the card in each slot, once the slot was spoken to; `None` in an empty one.
-    cards: [Option<Option<Box<dyn crate::host::File>>>; 2],
+    /// The serial port's mode, control, misc and baud registers, a halfword each.
+    sio: [u16; 4],
+    /// The sixteen data lines of the third expansion region as the last access left them.
+    floating: u16,
+    /// The image of the card in each slot, once the slot was spoken to; `NotAccessed` before first access.
+    cards: [Option<CardSlot>; 2],
     /// The memory control registers and the others that only keep what is written.
     kept: std::collections::BTreeMap<u64, u32>,
     frames: u64,
@@ -154,6 +170,8 @@ impl Psx {
             dicr: 0,
             timers: [Timer::default(); 3],
             joy: Joy::default(),
+            sio: [0; 4],
+            floating: 0,
             cards: [None, None],
             kept: std::collections::BTreeMap::new(),
             frames: 0,
@@ -242,7 +260,7 @@ impl Psx {
                 timer.mode &= !(3 << 11);
                 mode
             }
-            _ => timer.target,
+            _ => timer.target | timer.above_target,
         }
     }
 
@@ -255,7 +273,7 @@ impl Psx {
                 timer.value = 0;
                 timer.fired = false;
             }
-            _ => timer.target = value & 0xffff,
+            _ => (timer.target, timer.above_target) = (value & 0xffff, value & 0xffff_0000),
         }
     }
 
@@ -284,10 +302,14 @@ impl Psx {
             Addressed::Card => {
                 // The card in the slot is a file of the host's, looked for when first spoken to.
                 let storage = &mut self.host.storage;
-                let image = self.cards[port].get_or_insert_with(|| storage.open(&format!("mc{port}:card{port}.mcd"), true).map(card::open));
+                let image = self.cards[port].get_or_insert_with(|| {
+                    storage
+                        .open(&format!("mc{port}:card{port}.mcd"), true)
+                        .map_or(CardSlot::Failed, |file| CardSlot::Loaded(card::open(file)))
+                });
                 match image {
-                    Some(file) => self.joy.slots[port].exchange(Some(file.as_mut()), byte),
-                    None => self.joy.slots[port].exchange(None, byte),
+                    CardSlot::Loaded(file) => self.joy.slots[port].exchange(Some(file.as_mut()), byte),
+                    _ => self.joy.slots[port].exchange(None, byte),
                 }
             }
         };
@@ -475,6 +497,8 @@ impl Psx {
             0x04c => u32::from(self.joy.baud) << 16,
             // The serial port: ready to send, nothing received.
             0x054 => 0x05,
+            0x058 => u32::from(self.sio[0]) | u32::from(self.sio[1]) << 16,
+            0x05c => u32::from(self.sio[2]) | u32::from(self.sio[3]) << 16,
             0x070 => self.i_stat,
             0x074 => self.i_mask,
             0x0f0 => self.dpcr,
@@ -489,20 +513,36 @@ impl Psx {
         }
     }
 
-    fn port_write(&mut self, memory: &mut dyn Memory, register: u64, bits: u32, value: u32) {
+    /// A read of the third expansion region, where nothing drives the bus: each halfword is the
+    /// data lines as the last access left them, and once read their upper byte floats to ones.
+    fn floating_read(&mut self, bits: u32) -> u32 {
+        let mut value = 0;
+        for half in 0..bits.min(32).div_ceil(16) {
+            value |= u32::from(self.floating) << (16 * half);
+            self.floating |= 0xff00;
+        }
+        if bits >= 32 { value } else { value & ((1 << bits) - 1) }
+    }
+
+    /// `value` is the processor's whole register whatever the store's width: the devices on the
+    /// 32-bit bus take all of it, and those of sixteen bits the halfword the store addresses, a
+    /// word's upper half reaching none.
+    fn port_write(&mut self, memory: &mut dyn Memory, register: u64, value: u32) {
         let offset = register - PORTS;
         match offset {
             0x040 => self.joy_send(value as u8),
-            0x048 => {
-                self.joy.mode = value as u16;
-                if bits == 32 {
-                    self.joy_control((value >> 16) as u16);
-                }
-            }
+            0x048 => self.joy.mode = value as u16 & 0x13f,
             0x04a => self.joy_control(value as u16),
             0x04e => self.joy.baud = value as u16,
+            0x058 => self.sio[0] = value as u16 & 0xff,
+            // The reset bit clears the port's registers; it and the acknowledge read as zero.
+            0x05a if value & 0x40 != 0 => self.sio = [0; 4],
+            0x05a => self.sio[1] = value as u16 & !0x50,
+            0x05c => self.sio[2] = value as u16,
+            0x05e => self.sio[3] = value as u16,
             0x070 => self.i_stat &= value,
-            0x074 => self.i_mask = value & 0x7ff,
+            // The upper half holds what was written, and no line reads it.
+            0x074 => self.i_mask = value & 0xffff_07ff,
             0x080..=0x0f7 => self.dma_write(memory, (offset - 0x80) & !3, value),
             0x100..=0x12b => self.timer_write(offset - 0x100, value),
             0x810 => {
@@ -533,11 +573,15 @@ impl Platform for Psx {
     fn map(&self) -> crate::Map {
         // The ports through the three segments, and the cache control, which is in none. The
         // 2 MiB of RAM answer through the 8 MiB the memory control maps, in every segment.
-        const PORTS_AT: [Block; 4] = [
+        // The third expansion region is answered as the ports are: its bus is the console's.
+        const PORTS_AT: [Block; 7] = [
             Block::new("ports", PORTS, PORTS_LEN),
             Block::new("ports", 0x8000_0000 | PORTS, PORTS_LEN),
             Block::new("ports", 0xa000_0000 | PORTS, PORTS_LEN),
             Block::new("cache", CACHE_CONTROL, 4),
+            Block::new("expansion 3", EXPANSION3, EXPANSION3_LEN),
+            Block::new("expansion 3", 0x8000_0000 | EXPANSION3, EXPANSION3_LEN),
+            Block::new("expansion 3", 0xa000_0000 | EXPANSION3, EXPANSION3_LEN),
         ];
         const SCRATCHPAD: [crate::Extra; 1] =
             [crate::Extra { name: "scratchpad", start: 0x1f80_0000, len: 0x400, mirrors: &[0x9f80_0000] }];
@@ -550,17 +594,23 @@ impl Platform for Psx {
             return Some(CACHE_CONTROL);
         }
         let physical = u64::from(address & 0x1fff_ffff);
-        (matches!(address >> 29, 0 | 4 | 5) && (PORTS..PORTS + PORTS_LEN + 0x1000).contains(&physical)).then_some(physical)
+        let reached =
+            (PORTS..PORTS + PORTS_LEN + 0x1000).contains(&physical) || (EXPANSION3..EXPANSION3 + EXPANSION3_LEN).contains(&physical);
+        (matches!(address >> 29, 0 | 4 | 5) && reached).then_some(physical)
     }
 
     fn read(&mut self, _memory: &mut dyn Memory, register: u64, bits: u32) -> u64 {
         if register == CACHE_CONTROL {
             return u64::from(self.kept.get(&register).copied().unwrap_or(0));
         }
+        if register >= EXPANSION3 {
+            return u64::from(self.floating_read(bits));
+        }
         let offset = register - PORTS;
         let value = match offset {
-            // The CD-ROM controller's registers are a byte each.
-            0x800..=0x803 => (0..u64::from(bits / 8)).fold(0, |word, i| word | u32::from(self.cdrom.read(offset + i)) << (8 * i)),
+            // The CD-ROM controller's registers are a byte each: a wider read reads the one it
+            // addresses again for each byte.
+            0x800..=0x803 => (0..bits.min(32) / 8).fold(0, |word, i| word | u32::from(self.cdrom.read(offset)) << (8 * i)),
             // The SPU's are sixteen bits each.
             0xc00..=0xfff => {
                 let low = u32::from(self.spu.read((offset - 0xc00) as usize));
@@ -568,6 +618,8 @@ impl Platform for Psx {
             }
             // The debug ports' identifier, which a test program reads before it uses them.
             0x1080..=0x1083 => 0x5853_4350 >> (8 * (offset & 3)),
+            // The rest of the second expansion region has nothing on it, and reads as ones.
+            0x1000..=0x1fff => u32::MAX,
             _ => self.port_read(register) >> (8 * (register & 3)),
         };
         let value = if bits >= 32 { value } else { value & ((1 << bits) - 1) };
@@ -582,6 +634,11 @@ impl Platform for Psx {
         let value = value as u32;
         if register == CACHE_CONTROL {
             self.kept.insert(register, value);
+            return;
+        }
+        if register >= EXPANSION3 {
+            // A word goes out as two halfwords, its upper one last.
+            self.floating = if bits >= 32 { (value >> 16) as u16 } else { value as u16 };
             return;
         }
         let offset = register - PORTS;
@@ -602,7 +659,10 @@ impl Platform for Psx {
                         }
                     }
                 }
-                self.cdrom.write(offset, value as u8);
+                // A wider store writes the register it addresses once for each byte, lowest first.
+                for i in 0..bits.min(32).div_ceil(8) {
+                    self.cdrom.write(offset, (value >> (8 * i)) as u8);
+                }
             }
             0xc00..=0xfff => {
                 self.spu.write((offset - 0xc00) as usize, value as u16);
@@ -614,7 +674,7 @@ impl Platform for Psx {
             // test program ends itself and prints through: a character, and the exit code.
             0x1080 if bits == 8 => self.host.console.write(&[value as u8]),
             0x1082 if bits == 16 => self.ended = Some(i32::from(value as u16 as i16)),
-            _ => self.port_write(memory, register, bits, value),
+            _ => self.port_write(memory, register, value),
         }
     }
 
@@ -772,6 +832,34 @@ mod tests {
         assert_eq!(psx.fold(0xfffe_0130), Some(CACHE_CONTROL));
         assert_eq!(psx.fold(0x8001_0000), None);
         assert_eq!(psx.fold(0x1f80_0000), None, "the scratchpad is memory");
+        assert_eq!(psx.fold(0xbfa0_0000), Some(EXPANSION3));
+    }
+
+    /// The registers after a store of the whole register `0x12345678` at each width, as the
+    /// console reads them back as words.
+    #[test]
+    fn a_narrow_store_writes_the_whole_register_where_the_device_takes_it() {
+        const WORD: u64 = 0x1234_5678;
+        let (mut psx, mut ram, _) = machine();
+        let mut stored = |register: u64, bits: u32| {
+            psx.write(&mut ram, register, 32, 0);
+            psx.write(&mut ram, register, bits, WORD);
+            psx.read(&mut ram, register, 32)
+        };
+        for bits in [8, 16, 32] {
+            assert_eq!(stored(0x1f80_1080, bits), 0x34_5678, "D0_MADR at {bits}");
+            assert_eq!(stored(0x1f80_10f0, bits), WORD, "DPCR at {bits}");
+            assert_eq!(stored(0x1f80_10f4, bits), 0x34_0038, "DICR at {bits}");
+            assert_eq!(stored(0x1f80_1048, bits), 0x38, "JOY_MODE at {bits}");
+            assert_eq!(stored(0x1f80_1058, bits), 0x78, "SIO_MODE at {bits}");
+            assert_eq!(stored(0x1f80_1074, bits), 0x1234_0678, "I_MASK at {bits}");
+            assert_eq!(stored(0x1f80_2000, bits), 0xffff_ffff, "expansion 2 at {bits}");
+        }
+        assert_eq!(stored(0x1f80_1108, 16), WORD, "T0_TARGET");
+        assert_eq!(stored(0x1f80_1800, 8), 0x1818_1818, "CD-ROM status, index 0");
+        assert_eq!(stored(0x1f80_1800, 16), 0x1a1a_1a1a, "CD-ROM status, index 2 from the upper byte");
+        assert_eq!(stored(EXPANSION3, 8), 0xff78_5678, "expansion 3 after a byte");
+        assert_eq!(stored(EXPANSION3, 32), 0xff34_1234, "expansion 3 after a word");
     }
 
     #[test]
