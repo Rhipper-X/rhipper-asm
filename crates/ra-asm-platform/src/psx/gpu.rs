@@ -331,24 +331,35 @@ impl Gpu {
         status |= u32::from(self.display_off) << 23;
         status |= u32::from(self.interrupt) << 24;
         // Ready for a command: not drawing, and no command or image load waiting for its words.
-        // Ready for a block by DMA: nothing waiting in the FIFO, and no polygon or line taking its
-        // vertices, which clear the bit from their first word on.
         let command = self.fifo.first().map(|word| (word >> 24) as u8);
-        let vertices = self.polyline.is_some() || matches!(command, Some(0x20..=0x5f));
         let idle = self.busy == 0 && command.is_none() && self.polyline.is_none() && self.load.is_none();
         status |= u32::from(idle) << 26;
         status |= u32::from(self.store.is_some()) << 27;
-        status |= u32::from(self.queued == 0 && !vertices) << 28;
+        status |= u32::from(self.block_ready()) << 28;
         status |= self.dma_direction << 29;
-        let request = match self.dma_direction {
-            1 => 1,
-            2 => (status >> 28) & 1,
-            3 => (status >> 27) & 1,
-            _ => 0,
-        };
-        status |= request << 25;
+        status |= u32::from(self.requests()) << 25;
         status |= u32::from(odd && !in_blank) << 31;
         status
+    }
+
+    /// Ready for a block by DMA: nothing waiting in the FIFO, and no polygon or line taking its
+    /// vertices, which clear the bit from their first word on.
+    fn block_ready(&self) -> bool {
+        let command = self.fifo.first().map(|word| (word >> 24) as u8);
+        let vertices = self.polyline.is_some() || matches!(command, Some(0x20..=0x5f));
+        self.queued == 0 && !vertices
+    }
+
+    /// Whether the GPU asks the DMA for its words, bit 25 of the status register: always in the
+    /// FIFO direction of `GP1(04h)`, as it is ready for a block in the direction to it, and as it
+    /// has the video memory's words to give in the direction from it.
+    pub fn requests(&self) -> bool {
+        match self.dma_direction {
+            1 => true,
+            2 => self.block_ready(),
+            3 => self.store.is_some(),
+            _ => false,
+        }
     }
 
     /// A word written to `GP1`.

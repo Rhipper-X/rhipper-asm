@@ -273,6 +273,9 @@ pub struct Psx {
     dma: [[u32; 3]; 7],
     /// Each channel's transfer while it still has slices to come.
     transfers: [Option<Transfer>; 7],
+    /// The channels started in the burst mode before their device asked, a bit each: each starts
+    /// when its device does.
+    waiting: u8,
     dpcr: u32,
     dicr: u32,
     timers: [Timer; 3],
@@ -314,6 +317,7 @@ impl Psx {
             // The ordering table's step is fixed backwards from power on.
             dma: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 2]],
             transfers: Default::default(),
+            waiting: 0,
             dpcr: 0x0765_4321,
             dicr: 0,
             timers: [Timer::default(); 3],
@@ -757,6 +761,25 @@ impl Psx {
         }
     }
 
+    /// Whether `channel`'s device asks the DMA for a transfer.
+    fn asks(&self, channel: usize) -> bool {
+        match channel {
+            2 => self.gpu.requests(),
+            4 => self.spu.requests(),
+            _ => false,
+        }
+    }
+
+    /// Starts the channels started before their device asked, once it does.
+    fn dma_asked(&mut self, memory: &mut dyn Memory) {
+        for channel in [2, 4] {
+            if self.waiting & (1 << channel) != 0 && self.asks(channel) {
+                self.waiting &= !(1 << channel);
+                self.dma_start(memory, channel);
+            }
+        }
+    }
+
     fn dma_write(&mut self, memory: &mut dyn Memory, offset: u64, value: u32) {
         match offset {
             0x70 => self.dpcr = value,
@@ -780,18 +803,23 @@ impl Psx {
                     _ => value,
                 };
                 // A channel runs when it is started and enabled; the burst mode waits for its
-                // trigger too, or for its device to ask, as the sound unit does in its DMA modes.
+                // trigger too, or for its device to ask: the sound unit in its DMA modes, the GPU
+                // by the direction `GP1(04h)` set.
                 let control = self.dma[channel][2];
                 let enabled = self.dpcr >> (channel * 4 + 3) & 1 != 0;
-                let asked = channel == 4 && self.spu.requests();
-                let triggered = (control >> 9) & 3 != 0 || control & (1 << 28) != 0 || asked;
+                let triggered = (control >> 9) & 3 != 0 || control & (1 << 28) != 0 || self.asks(channel);
                 if register == 2 {
                     // A write of the control ends what the channel had under way, and one that
-                    // starts it starts it anew.
+                    // starts it starts it anew, or once its device asks.
                     self.transfers[channel] = None;
                     self.clock.cancel(|event| *event == Event::Dma(channel as u8));
-                    if enabled && control & (1 << 24) != 0 && triggered {
-                        self.dma_start(memory, channel);
+                    self.waiting &= !(1 << channel);
+                    if enabled && control & (1 << 24) != 0 {
+                        if triggered {
+                            self.dma_start(memory, channel);
+                        } else if matches!(channel, 2 | 4) {
+                            self.waiting |= 1 << channel;
+                        }
                     }
                 }
             }
@@ -920,8 +948,12 @@ impl Psx {
                 if self.gpu.take_interrupt() {
                     self.raise(irq::GPU);
                 }
+                self.dma_asked(memory);
             }
-            0x814 => self.gpu.gp1(value),
+            0x814 => {
+                self.gpu.gp1(value);
+                self.dma_asked(memory);
+            }
             0x820 => self.mdec.write(value),
             0x824 => self.mdec.control(value),
             _ => {
@@ -1056,6 +1088,7 @@ impl Platform for Psx {
                 if bits == 32 {
                     self.spu.write((offset - 0xc00) as usize + 2, (value >> 16) as u16);
                 }
+                self.dma_asked(memory);
             }
             // The debug ports a development board has in the second expansion region, which a
             // test program ends itself and prints through: a character, and the exit code.
@@ -1073,7 +1106,7 @@ impl Platform for Psx {
         self.event_came()
     }
 
-    fn advance(&mut self, _memory: &mut dyn Memory, cycles: u64) -> Result<(), Stop> {
+    fn advance(&mut self, memory: &mut dyn Memory, cycles: u64) -> Result<(), Stop> {
         if let Some(code) = self.ended {
             return Err(Stop::Exit(code));
         }
@@ -1087,6 +1120,8 @@ impl Platform for Psx {
         let started = crate::profile::start();
         self.spu.advance(cycles);
         crate::profile::end(crate::profile::Part::Sound, started);
+        // The GPU that drew what it waited on is ready for the block a channel holds for it.
+        self.dma_asked(memory);
         let storage = &mut self.host.storage;
         // A sector as the drive reads it; of a disc the host has only the user data of, the
         // sector around the data.
@@ -1489,6 +1524,32 @@ mod tests {
         psx.advance(&mut ram, 50).unwrap();
         assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0);
         assert_eq!(psx.clock.now(), 50 + 17);
+    }
+
+    /// A burst to the GPU without its trigger starts as the GPU asks for it, by the direction
+    /// `GP1(04h)` set: at once in the direction to the GPU, and in none once that is set.
+    #[test]
+    fn a_burst_to_the_gpu_starts_when_the_gpu_asks_for_it() {
+        let (mut psx, mut ram, _) = machine();
+        psx.write(&mut ram, PORTS + 0x0f0, 32, 0x0000_0800);
+        psx.write(&mut ram, PORTS + 0x814, 32, 0x0400_0002);
+        assert_ne!(psx.read(&mut ram, PORTS + 0x814, 32) & (1 << 25), 0, "the GPU asks for its words");
+        psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_1000);
+        psx.write(&mut ram, PORTS + 0x0a4, 32, 16);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0001);
+        psx.advance(&mut ram, 1).unwrap();
+        assert_eq!(psx.clock.now(), 1 + 17, "the burst held the processor for its sixteen words");
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "the channel is done");
+        // With no direction the GPU asks for nothing: the channel waits until it does.
+        psx.write(&mut ram, PORTS + 0x814, 32, 0x0400_0000);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0001);
+        psx.advance(&mut ram, 100).unwrap();
+        assert_eq!(psx.clock.now(), 18 + 100, "a channel that waits holds nothing");
+        assert_ne!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "and stays busy");
+        psx.write(&mut ram, PORTS + 0x814, 32, 0x0400_0002);
+        psx.advance(&mut ram, 1).unwrap();
+        assert_eq!(psx.clock.now(), 118 + 1 + 17);
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "the channel is done");
     }
 
     /// The ordering table's control keeps its start, trigger and bit 30 and reads its step as
