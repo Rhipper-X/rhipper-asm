@@ -31,11 +31,15 @@ pub(crate) struct Options {
     pub loaded: Option<PathBuf>,
 }
 
-/// Where the run's library is: beside this executable, where the same build of the workspace
-/// puts it.
+/// Where the run's library is: the directory `RA_PORT_LIBRARY` names, else beside this
+/// executable, where the same build of the workspace puts it.
 fn library_dir() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("cannot tell where ras is")?;
-    let dir = exe.parent().context("ras has no directory")?.to_path_buf();
+    let dir = if let Some(dir) = std::env::var_os("RA_PORT_LIBRARY") {
+        PathBuf::from(dir)
+    } else {
+        let exe = std::env::current_exe().context("cannot tell where ras is")?;
+        exe.parent().context("ras has no directory")?.to_path_buf()
+    };
     if !dir.join(LIBRARY).is_file() || !dir.join(IMPORT_LIBRARY).is_file() {
         bail!(
             "{LIBRARY} and {IMPORT_LIBRARY} are not beside ras in {}: build them with `cargo build --release -p ra-asm-port`",

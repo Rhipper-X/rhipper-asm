@@ -24,7 +24,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
-use ra_asm_ir::{CallConv, Callee, Cast, Declaration, FnType, Function, Inst, Instruction, Module, Operand, Type, ValueId};
+use ra_asm_ir::{CallConv, Callee, Cast, Const, Declaration, FnType, Function, Inst, Instruction, Module, Operand, Type, ValueId};
 
 use crate::Lifted;
 
@@ -49,10 +49,17 @@ fn bits_of(ty: &Type) -> Option<u16> {
     }
 }
 
+/// What starts the symbol of each function of the compiled module: no C name has a dot, so a
+/// function the program names as a system library does (a `PlayStation` library's
+/// `EnterCriticalSection`, a `main`) is no symbol the port's own C runtime links.
+pub const SYMBOL: &str = "ra.";
+
 /// Rewrites the machine-level `module` for a compiler: every access to the program's memory a
-/// call of its accessor, and a look at the machine where each block of the program starts.
-/// The functions keep their names, their types and what they compute.
+/// call of its accessor, a look at the machine where each block of the program starts, and each
+/// function under its name after [`SYMBOL`]. The functions keep their types and what they
+/// compute.
 pub fn nativize(module: &mut Module) {
+    symbols(module);
     for bits in [8u16, 16, 32, 64] {
         let ty = Type::Int(bits);
         module.declare(Declaration {
@@ -73,6 +80,54 @@ pub fn nativize(module: &mut Module) {
     for function in &mut module.functions {
         accesses(function);
         ticks(function);
+    }
+}
+
+/// Gives each function defined in `module` its name after [`SYMBOL`], in its definition and
+/// wherever the module names it: a call, an operand, a global's initializer.
+fn symbols(module: &mut Module) {
+    fn operand(operand: &mut Operand, rename: &impl Fn(&mut String)) {
+        if let Operand::Global(name) | Operand::Address { global: name, .. } = operand {
+            rename(name);
+        }
+    }
+    fn constant(value: &mut Const, rename: &impl Fn(&mut String)) {
+        match value {
+            Const::Global(name) | Const::Address { global: name, .. } => rename(name),
+            Const::Array(items) | Const::Struct(items) => {
+                for item in items {
+                    constant(item, rename);
+                }
+            }
+            _ => {}
+        }
+    }
+    let defined: BTreeSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
+    let rename = |name: &mut String| {
+        if defined.contains(name.as_str()) {
+            *name = format!("{SYMBOL}{name}");
+        }
+    };
+    for function in &mut module.functions {
+        rename(&mut function.name);
+        for block in &mut function.blocks {
+            for instruction in &mut block.instrs {
+                if let Inst::Call { callee: Callee::Direct(name), .. } = &mut instruction.inst {
+                    rename(name);
+                }
+                for o in instruction.inst.operands_mut() {
+                    operand(o, &rename);
+                }
+            }
+            for o in block.terminator.operands_mut() {
+                operand(o, &rename);
+            }
+        }
+    }
+    for global in &mut module.globals {
+        if let Some(init) = &mut global.init {
+            constant(init, &rename);
+        }
     }
 }
 
@@ -355,7 +410,8 @@ pub fn source(lifted: &Lifted) -> String {
     let _ = writeln!(out, "//   clang -O2 -std=c23 program.ll port.c ra_asm_port.dll.lib -o <name>.exe");
     out.push_str(PRELUDE);
     // The runtime's functions the module names, each through the run's one entry by its number.
-    let defined: BTreeSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    let lifted_name = |symbol: &str| symbol.strip_prefix(SYMBOL).unwrap_or(symbol).to_owned();
+    let defined: BTreeSet<String> = module.functions.iter().map(|f| lifted_name(&f.name)).collect();
     let own = |name: &str| name == TICK || name == STEP || name.starts_with("ra_ld") || name.starts_with("ra_st");
     let imports: Vec<&Declaration> = module
         .declarations
@@ -376,8 +432,11 @@ pub fn source(lifted: &Lifted) -> String {
     let _ = writeln!(out, "    0\n}};");
     // The functions, by the addresses the program has them at.
     let by_name: HashMap<&str, u64> = lifted.functions.iter().map(|(address, name)| (name.as_str(), *address)).collect();
-    let functions: Vec<(u64, &str)> =
-        module.functions.iter().filter_map(|f| by_name.get(f.name.as_str()).map(|address| (*address, f.name.as_str()))).collect();
+    let functions: Vec<(u64, &str)> = module
+        .functions
+        .iter()
+        .filter_map(|f| by_name.get(lifted_name(&f.name).as_str()).map(|address| (*address, f.name.as_str())))
+        .collect();
     // A function's name in the module may be none of C's: each is declared by its address,
     // under the symbol the module gives it.
     for (address, name) in &functions {

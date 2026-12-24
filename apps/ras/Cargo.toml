@@ -23,6 +23,11 @@ oracle = []
 name = "smoke"
 required-features = ["oracle"]
 
+[[test]]
+name = "psx_port"
+path = "tests/psx_port.rs"
+required-features = ["oracle"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
