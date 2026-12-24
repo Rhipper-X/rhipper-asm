@@ -34,11 +34,17 @@ const DISC: u64 = 72 * 60 * 75;
 /// says it still turns at the first Getstat after an open and not yet at the first after a close
 /// (`cdrom/disc-swap`).
 const SPIN: u64 = 33_868_800;
+/// A search's pace: the sectors the head skips at each sector's time, more each time the program
+/// asks again, to a limit. psx-spx says only that the pace is fixed and grows with each Forward
+/// or Backward sent again.
+const SEARCH_STEP: i32 = 4;
+const SEARCH_MAX: i32 = 12;
 
 /// The answers by their interrupt's number.
 const DATA_READY: u8 = 1;
 const COMPLETE: u8 = 2;
 const ACKNOWLEDGE: u8 = 3;
+const DATA_END: u8 = 4;
 const ERROR: u8 = 5;
 
 /// The drive's status byte: the motor runs, the lid is open (no disc), a read is going, sound
@@ -100,6 +106,9 @@ pub(super) struct Cdrom {
     target: Option<u32>,
     reading: bool,
     playing: bool,
+    /// The sectors a play skips ahead (or back, below zero) at each sector's time while a
+    /// Forward or a Backward searches it; none while it plays.
+    search: i32,
     mode: u8,
     /// The file and the channel of the sound sectors that play, when the mode filters them.
     filter: (u8, u8),
@@ -231,8 +240,28 @@ impl Cdrom {
 
     /// Ends a read or a play, with the sectors still to come.
     fn halt(&mut self) {
-        (self.reading, self.playing) = (false, false);
+        (self.reading, self.playing, self.search) = (false, false, 0);
         self.next = None;
+    }
+
+    /// A sector's time of a search: the head skips with nothing to hear. A search back plays on
+    /// from the start of the first track once it gets there; one ahead stops the motor at the end
+    /// of the last, with a data end (psx-spx, `Forward`).
+    fn skip(&mut self) -> bool {
+        let first = PREGAP + self.tracks.first().map_or(0, |t| t.start);
+        let at = self.position.saturating_add_signed(self.search);
+        if self.search < 0 && at <= first {
+            (self.position, self.search) = (first, 0);
+            return false;
+        }
+        if at >= self.lead_out() {
+            self.position = self.lead_out();
+            self.halt();
+            self.stopped = true;
+            return self.raise(DATA_END, vec![self.stat()]);
+        }
+        self.position = at;
+        false
     }
 
     /// The head goes where the last `Setloc` said, when one did since the last read or seek: the
@@ -286,7 +315,7 @@ impl Cdrom {
         if crate::tracing() {
             eprintln!("cdrom: command {command:#04x} {parameters:02x?}");
         }
-        let needs_disc = matches!(command, 0x02 | 0x03 | 0x06 | 0x09 | 0x13 | 0x14 | 0x15 | 0x16 | 0x1b | 0x1e);
+        let needs_disc = matches!(command, 0x02..=0x06 | 0x09 | 0x12..=0x16 | 0x1b | 0x1e);
         let ack = self.acknowledge_time(command);
         if needs_disc && (!self.disc || self.lid_open) {
             self.answer(ack, ERROR, vec![stat | 1, 0x80]);
@@ -326,6 +355,40 @@ impl Cdrom {
                 self.answer(ack, ACKNOWLEDGE, vec![self.stat()]);
                 self.next = Some(ack + SECTOR);
             }
+            // Forward, Backward: a play searches ahead or back, faster each time it is asked
+            // again, until a Play goes on from where it got; without a play there is nothing to
+            // search (psx-spx: INT5(stat+1, 80h)).
+            0x04 | 0x05 if self.playing => {
+                let step = if command == 0x04 { SEARCH_STEP } else { -SEARCH_STEP };
+                if self.search.signum() != step.signum() {
+                    self.search = 0;
+                }
+                self.search = (self.search + step).clamp(-SEARCH_MAX, SEARCH_MAX);
+                self.answer(ack, ACKNOWLEDGE, vec![stat]);
+            }
+            0x04 | 0x05 => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
+            // SetSession: the head goes to the session's start. A disc of one session has its
+            // first alone: session 0 is a wrong parameter, and a later one a seek error twice
+            // over, after which the motor stops and the drive answers no position until an Init;
+            // a read or a play cannot be interrupted (psx-spx).
+            0x12 => match parameters.first().copied().unwrap_or(0) {
+                _ if self.reading || self.playing => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
+                0 => self.answer(ack, ERROR, vec![stat | 1, 0x10]),
+                1 => {
+                    self.target = Some(PREGAP + self.tracks.first().map_or(0, |t| t.start));
+                    let seek = self.seek();
+                    self.answer(ack, ACKNOWLEDGE, vec![stat]);
+                    self.answer(if seek > 0 { seek } else { SECOND }, COMPLETE, vec![self.stat()]);
+                    self.seeking = ack + seek;
+                }
+                _ => {
+                    self.answer(ack, ACKNOWLEDGE, vec![stat]);
+                    for _ in 0..2 {
+                        self.answer(SECOND, ERROR, vec![stat | SEEK_ERROR, 0x40]);
+                    }
+                    self.lost = true;
+                }
+            },
             // ReadN, ReadS: an acknowledge, then after the seek a sector an interrupt until a
             // pause.
             0x06 | 0x1b => {
@@ -457,6 +520,13 @@ impl Cdrom {
                     self.answer(ack, ERROR, vec![0x11, 0x80]);
                 }
             }
+            // GetQ, VideoCD and the unlocks: this controller, version C0, has none of them, and
+            // answers as to an invalid command but leaves the parameters to the next (psx-spx).
+            0x1d | 0x1f | 0x50..=0x57 => {
+                self.parameters = parameters;
+                self.answer(ack, ERROR, vec![stat | 1, 0x40]);
+            }
+            // An invalid command: the error bit and 40h.
             _ => self.answer(ack, ERROR, vec![stat | 1, 0x40]),
         }
     }
@@ -494,6 +564,10 @@ impl Cdrom {
         }
         if self.next != Some(0) {
             return false;
+        }
+        if self.search != 0 {
+            self.next = Some(self.rate());
+            return self.skip();
         }
         let Some(raw) = self.sector_at(self.position, &mut sector).filter(|raw| raw.len() >= RAW) else {
             self.halt();
@@ -830,6 +904,83 @@ mod tests {
         assert!(cd.advance(SECOND, |_| None));
         assert_eq!(take(&mut cd), (COMPLETE, vec![MOTOR]));
         assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00]);
+    }
+
+    fn made(lba: u32) -> Option<Vec<u8>> {
+        Some(crate::disc::made(lba))
+    }
+
+    #[test]
+    fn forward_and_backward_search_a_play_and_fail_without_one() {
+        let mut cd = drive();
+        assert_eq!(ask(&mut cd, 0x04, &[]), (ERROR, vec![MOTOR | 1, 0x80]), "no play to search");
+        assert_eq!(ask(&mut cd, 0x05, &[]), (ERROR, vec![MOTOR | 1, 0x80]));
+        assert_eq!(ask(&mut cd, 0x03, &[]), (ACKNOWLEDGE, vec![MOTOR | PLAYING]));
+        // Asked twice, the search goes twice the pace.
+        assert_eq!(ask(&mut cd, 0x04, &[]), (ACKNOWLEDGE, vec![MOTOR | PLAYING]));
+        assert_eq!(ask(&mut cd, 0x04, &[]), (ACKNOWLEDGE, vec![MOTOR | PLAYING]));
+        assert!(!cd.advance(SECTOR, made));
+        assert_eq!(cd.position, PREGAP + 2 * SEARCH_STEP.unsigned_abs());
+        // Back, it stops at the start of the first track and plays on from there.
+        assert_eq!(ask(&mut cd, 0x05, &[]), (ACKNOWLEDGE, vec![MOTOR | PLAYING]));
+        assert!(!cd.advance(SECTOR, made));
+        assert_eq!(cd.position, PREGAP + SEARCH_STEP.unsigned_abs());
+        assert!(!cd.advance(SECTOR, made));
+        assert_eq!((cd.position, cd.search, cd.stat()), (PREGAP, 0, MOTOR | PLAYING));
+        assert!(!cd.advance(SECTOR, made));
+        assert_eq!(cd.position, PREGAP + 1, "a sector played");
+        // Ahead, it stops the motor at the end of the last track with a data end.
+        for _ in 0..3 {
+            assert_eq!(ask(&mut cd, 0x04, &[]).0, ACKNOWLEDGE);
+        }
+        assert_eq!(cd.search, SEARCH_MAX);
+        let ended = (0..100).any(|_| cd.advance(SECTOR, made));
+        assert!(ended, "the search reaches the lead-out");
+        assert_eq!(take(&mut cd), (DATA_END, vec![0]));
+        assert_eq!(cd.position, cd.lead_out());
+        // A Play ends a search where it got.
+        let mut cd = drive();
+        assert_eq!(ask(&mut cd, 0x03, &[]).0, ACKNOWLEDGE);
+        assert_eq!(ask(&mut cd, 0x04, &[]).0, ACKNOWLEDGE);
+        assert!(!cd.advance(SECTOR, made));
+        assert_eq!(ask(&mut cd, 0x03, &[]), (ACKNOWLEDGE, vec![MOTOR | PLAYING]));
+        assert_eq!((cd.position, cd.search), (PREGAP + SEARCH_STEP.unsigned_abs(), 0));
+    }
+
+    #[test]
+    fn setsession_goes_to_the_first_session_and_fails_past_it() {
+        let mut cd = drive();
+        assert_eq!(ask(&mut cd, 0x12, &[0x00]), (ERROR, vec![MOTOR | 1, 0x10]), "no session 0");
+        seek_to(&mut cd, [0x00, 0x05, 0x00]);
+        assert_eq!(ask(&mut cd, 0x12, &[0x01]), (ACKNOWLEDGE, vec![MOTOR]));
+        assert_eq!(cd.stat(), MOTOR | SEEKING, "the head goes back");
+        assert!(cd.advance(SWEEP, made));
+        assert_eq!(take(&mut cd), (COMPLETE, vec![MOTOR]));
+        assert_eq!(cd.position, PREGAP);
+        // A disc of one session has no second: a seek error twice, and the drive is lost.
+        assert_eq!(ask(&mut cd, 0x12, &[0x02]), (ACKNOWLEDGE, vec![MOTOR]));
+        for _ in 0..2 {
+            assert!(cd.advance(SECOND, |_| None));
+            assert_eq!(take(&mut cd), (ERROR, vec![MOTOR | SEEK_ERROR, 0x40]));
+        }
+        assert_eq!(ask(&mut cd, 0x13, &[]), (ERROR, vec![SEEK_ERROR | 1, 0x80]));
+        // Not during a play.
+        let mut cd = drive();
+        assert_eq!(ask(&mut cd, 0x03, &[]).0, ACKNOWLEDGE);
+        assert_eq!(ask(&mut cd, 0x12, &[0x01]), (ERROR, vec![MOTOR | PLAYING | 1, 0x80]));
+    }
+
+    #[test]
+    fn an_invalid_command_answers_40h_and_getq_leaves_its_parameters() {
+        let mut cd = drive();
+        for command in [0x00, 0x17, 0x20, 0x60] {
+            assert_eq!(ask(&mut cd, command, &[0x01]), (ERROR, vec![MOTOR | 1, 0x40]), "command {command:#04x}");
+            assert!(cd.parameters.is_empty());
+        }
+        assert_eq!(ask(&mut cd, 0x1d, &[0x01, 0x02]), (ERROR, vec![MOTOR | 1, 0x40]), "version C0 has no GetQ");
+        assert_eq!(cd.parameters, [0x01, 0x02], "left to the next command");
+        assert_eq!(ask(&mut cd, 0x0e, &[]), (ACKNOWLEDGE, vec![MOTOR]));
+        assert_eq!(cd.mode, 0x01, "Setmode took the first");
     }
 
     #[test]
