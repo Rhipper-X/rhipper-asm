@@ -639,9 +639,10 @@ impl Runtime<'_> {
             machine.hide(vm);
         }
         // A kernel takes its interrupts itself, as the processor raises them between two of the
-        // program's instructions; an answered one has the machine call the program's handlers;
+        // program's instructions, and so does a program's own handler at the vector over an
+        // answered kernel; else an answered one has the machine call the program's handlers;
         // and a console without a kernel raises its processor's exception in the program.
-        if kernel {
+        if kernel || self.psx_own_vector(vm) {
             self.psx_line(vm)
         } else if image.n64.is_some() {
             self.vr4300_line(vm, interrupted)

@@ -300,9 +300,10 @@ without its link-time optimization, for an interpreter at speed that links in se
   and not heard; a CHD image is not read (its hunks are LZMA, deflate and FLAC). A program
   loaded from a disc is the processor's, not lifted, and the kernel's lifted functions are left
   once a program patches the kernel in RAM: a game runs at about half the console's speed.
-- PlayStation: a program's own exception handlers over the answered kernel (a program that
-  writes the vector at `0x80000080` is never entered there; over a ROM's kernel, with `--bios`,
-  it is). The devices answer at once: the reference tests of the bus's, the GPU's and the
+- PlayStation: over the answered kernel, a program that writes its own code at the vector
+  `0x80000080` takes its interrupts and the processor's exceptions there, but a `break` or an
+  overflow of lifted code still stops the run (the lift makes them exceptions over a kernel
+  alone). The devices answer at once: the reference tests of the bus's, the GPU's and the
   CD-ROM's timing fail on it. The MDEC takes a command's data whole before it decodes it.
 - PlayStation 2: ps2sdk's start routine stops at its first `mfc0`/`di` (the R5900's rows have no
   coprocessor 0), so a program runs from `main`, as the fixture does. The IOP and its modules,

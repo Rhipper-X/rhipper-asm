@@ -62,6 +62,10 @@ const OVERFLOW: u32 = 12;
 const UNIT: u32 = 0x3000_0000;
 /// The bits of an exception code that are the code itself.
 const CODE: u32 = 0x1f;
+/// The RAM's exception vector, and the words of it a kernel puts there: a jump to its handler
+/// built in a register, and the jump's slot.
+const VECTOR: u32 = 0x8000_0080;
+const VECTOR_WORDS: usize = 4;
 
 /// What a run keeps of the processor beside the `%State`.
 pub(super) struct Processor {
@@ -91,6 +95,9 @@ pub(super) struct Processor {
     cop0: u64,
     gp: Option<u64>,
     gte: u64,
+    /// The words at the RAM's vector as the run began, which the answered kernel leaves there:
+    /// a program that writes others there has its own handler at the vector.
+    vector: [u32; VECTOR_WORDS],
 }
 
 impl Processor {
@@ -99,6 +106,7 @@ impl Processor {
         // The processor's identity, as a program reads it.
         vm.memory.write_u64(cop0 + 15 * 8, 2).ok()?;
         let gte = vm.symbol(PSX_GTE)?;
+        let vector = std::array::from_fn(|n| fetch(vm, VECTOR + 4 * n as u32).unwrap_or(0));
         Some(Self {
             kernel,
             exceptions: Vec::new(),
@@ -111,6 +119,7 @@ impl Processor {
             cop0,
             gp: vm.symbol(PSX_GP),
             gte,
+            vector,
         })
     }
 }
@@ -387,6 +396,18 @@ impl Runtime<'_> {
 
     fn processor(&mut self) -> Result<&mut Processor, Stop> {
         self.machine.as_mut().and_then(|machine| machine.r3000.as_mut()).ok_or_else(|| Stop::fault("the run has no R3000"))
+    }
+
+    /// Whether a program over the answered kernel has put code of its own at the RAM's vector,
+    /// as one does that takes the processor's exceptions itself: they come there then, as over
+    /// the console's kernel, and the runtime calls none of the program's handlers.
+    pub(super) fn psx_own_vector(&mut self, vm: &mut Vm<'_>) -> bool {
+        let Ok(processor) = self.processor() else { return false };
+        if processor.kernel {
+            return false;
+        }
+        let left = processor.vector;
+        (0u32..).zip(left).any(|(n, word)| fetch(vm, VECTOR + 4 * n).is_ok_and(|now| now != word))
     }
 
     /// Whether a jump to `target` is the return of the exception being handled.
@@ -935,9 +956,10 @@ impl Runtime<'_> {
 
     /// The exception `code` at the instruction at `current`, from the code this module runs: a
     /// kernel takes it at its vector and control goes where its handler returns; a program whose
-    /// kernel is answered has only the `syscall` the kernel answers.
+    /// kernel is answered has only the `syscall` the kernel answers, until it puts a handler of
+    /// its own at the vector, which then takes it as a kernel's does.
     fn r3000_raise(&mut self, vm: &mut Vm<'_>, state: u64, cpu: &mut Cpu, code: u32, current: u32, in_slot: bool) -> Result<(), Stop> {
-        if !self.processor()?.kernel {
+        if !self.processor()?.kernel && !self.psx_own_vector(vm) {
             if code == SYSCALL {
                 let call = psx_syscall();
                 self.r3000_flush(vm, state, cpu)?;
@@ -1013,7 +1035,7 @@ impl Runtime<'_> {
         vm.memory.write_u64(cop0 + 8 * EPC, sext(address))?;
         vm.memory.write_u64(cop0 + 8 * SR, sext((status & !0x3f) | ((status << 2) & 0x3f)))?;
         // The vectors of a kernel that has not set up the RAM's yet are the ROM's.
-        let vector = if status & (1 << 22) == 0 { 0x8000_0080 } else { 0xbfc0_0180 };
+        let vector = if status & (1 << 22) == 0 { VECTOR } else { 0xbfc0_0180 };
         if ra_asm_platform::tracing() && code != INTERRUPT {
             eprintln!("psx: exception {code} at {address:#x}");
         }
@@ -1088,12 +1110,14 @@ impl Runtime<'_> {
         })
     }
 
-    /// Whether the status register lets an interrupt the cause register holds through.
+    /// Whether the status register lets an interrupt the cause register holds through, to a
+    /// handler at the vector: a kernel's, or over the answered kernel a program's own.
     fn psx_interrupt_due(&mut self, vm: &mut Vm<'_>) -> Result<bool, Stop> {
-        let cop0 = self.processor()?.cop0;
+        let processor = self.processor()?;
+        let (cop0, kernel) = (processor.cop0, processor.kernel);
         let status = vm.memory.read_u64(cop0 + 8 * SR)? as u32;
         let cause = vm.memory.read_u64(cop0 + 8 * CAUSE)? as u32;
-        Ok(status & 1 != 0 && status & cause & 0xff00 != 0)
+        Ok(status & 1 != 0 && status & cause & 0xff00 != 0 && (kernel || self.psx_own_vector(vm)))
     }
 
     /// Before the instruction at `to` of lifted code, after the one at `from`: the processor
