@@ -1532,3 +1532,84 @@ fn vfpu_nop_sync_flush() {
     let cases = [("vnop, vsync, vflush", vec![0xffff_0000, 0xffff_0320, 0xffff_040d, mfv(C010)], bits(10.0))];
     run_vfpu("vnop, vsync and vflush", &[viim(C010, 10)], &cases);
 }
+
+/// The R3000's address error over a kernel: a lifted `sw` or `sh` to an address that is no
+/// multiple of its width, or an `lw`, `lh` or `lhu` from one, raises `AdES` or `AdEL` with the
+/// address in `BadVaddr` and makes no access, and the code goes on after it where the handler
+/// returns. Each access is a function of its own, as a program's own `asm_write_32` is, so each
+/// is the lift's and not the processor's; the program's handler at the RAM's vector counts them.
+/// An access on a constant address the lift sees is aligned is lifted with no check.
+#[test]
+fn psx_unaligned_access_raises_the_address_error() {
+    use ra_asm_lift::run::{Console, Options};
+    const A0: u32 = 4;
+    const A1: u32 = 5;
+    const T0: u32 = 8;
+    const S0: u32 = 16;
+    const S5: u32 = 21;
+    const K0: u32 = 26;
+    let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
+    image.loaded = true;
+    assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
+    let base = image.image_base();
+    // The accesses at `a0`, each with `jr $ra` and its slot: `sw a1`, `sh a1`, `lw $11`, `lh $11`, `lhu $11`.
+    let access = |op: u32, rt: u32| [i_type(op, A0, rt, 0), r_type(31, 0, 0, 0, 8), 0];
+    let helpers = [access(0x2b, A1), access(0x29, A1), access(0x23, GOT), access(0x21, GOT), access(0x25, GOT)];
+    let [store_w, store_h, load_w, load_h, load_hu] = std::array::from_fn(|k| base + 12 * k as u64);
+    let main = base + 12 * helpers.len() as u64;
+    // `ori a0, s0, offset`, then `jal` and its slot.
+    let call = |target: u64, offset: u16| vec![i_type(0x0d, S0, A0, offset), 0x0c00_0000 | ((target as u32 >> 2) & 0x03ff_ffff), 0];
+    let mfc0 = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
+    // The cause's code, as the case's word.
+    let code = || vec![mfc0(GOT, 13), i_type(0x0c, GOT, GOT, 0x7c)];
+    let preset = i_type(0x0d, 0, GOT, 0x77);
+
+    // The handler at the RAM's vector: one more in `s5`, and back after the instruction.
+    let handler = [mfc0(K0, 14), i_type(9, S5, S5, 1), i_type(9, K0, K0, 4), r_type(K0, 0, 0, 0, 8), 0x4200_0010];
+    let mut setup = vec![r_type(0, 0, S5, 0, 0x25), i_type(0x0f, 0, T0, 0x8000)];
+    for (k, word) in (0u16..).zip(handler) {
+        setup.extend(want(word));
+        setup.push(i_type(0x2b, T0, WANT, 0x80 + 4 * k));
+    }
+    // `s0` the word the accesses fall in, cleared; `a1` the word a store writes.
+    setup.extend([i_type(0x0f, 0, S0, 0x8010), i_type(0x2b, S0, 0, 0), i_type(0x0f, 0, A1, 0x1234), i_type(0x0d, A1, A1, 0x5678)]);
+    let checked = setup.len() + 1;
+    let cases: Vec<Case> = vec![
+        ("sw to a word's middle stores nothing", [call(store_w, 2), vec![i_type(0x23, S0, GOT, 0)]].concat(), 0),
+        ("sw's BadVaddr", vec![mfc0(GOT, 8)], 0x8010_0002),
+        ("sw's code is AdES", code(), 5 << 2),
+        ("sh to an odd address", [call(store_h, 1), code()].concat(), 5 << 2),
+        ("lw from a word's middle leaves its register", [vec![preset], call(load_w, 2)].concat(), 0x77),
+        ("lw's code is AdEL", code(), 4 << 2),
+        ("lh from an odd address", [vec![preset], call(load_h, 3)].concat(), 0x77),
+        ("lhu from an odd address", [vec![preset], call(load_hu, 1)].concat(), 0x77),
+        ("lhu's BadVaddr", vec![mfc0(GOT, 8)], 0x8010_0001),
+        ("an aligned sh stores", [call(store_h, 2), vec![i_type(0x23, S0, GOT, 0)]].concat(), 0x5678_0000),
+        ("an aligned lw loads", call(load_w, 0), 0x5678_0000),
+        ("the exceptions taken", vec![r_type(S5, 0, GOT, 0, 0x25)], 5),
+    ];
+    let program = vfpu_program(&setup, &cases);
+    let bytes: Vec<u8> = helpers.iter().flatten().chain(&program).flat_map(|w| w.to_le_bytes()).collect();
+    image.write(base, &bytes).unwrap();
+    image.headers.optional.entry_point = (main - base) as u32;
+    assert_eq!(image.entry_point(), Some(main), "the program is entered past its accesses");
+
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let ll = lifted.module.to_ll();
+    for at in [store_w, store_h, load_w, load_h, load_hu] {
+        assert!(ll.contains(&format!("unaligned_{at:x}")), "the access at {at:#x} is lifted with no check of its address");
+    }
+    let unchecked = (0..checked as u64).map(|k| main + 4 * k).filter(|at| ll.contains(&format!("unaligned_{at:x}"))).collect::<Vec<_>>();
+    assert!(unchecked.is_empty(), "accesses on constant addresses the lift sees are aligned are checked: {unchecked:x?}");
+
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    lifted.entry = Some(main);
+    let options = Options { console: Some(Console::default()), ..Options::default() };
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options).unwrap();
+    assert_eq!(outcome.stop, None, "the run stopped ({} steps)", outcome.steps);
+    let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
+    assert!(wrong.is_empty(), "the unaligned accesses differ from the R3000's on {wrong:?}");
+}

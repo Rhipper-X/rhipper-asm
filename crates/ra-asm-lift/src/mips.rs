@@ -78,6 +78,8 @@ const SP: u8 = 29;
 const COUNT: u8 = 9;
 /// Coprocessor 0's status register.
 const STATUS: u8 = 12;
+/// Coprocessor 0's register of the address an address error was taken for.
+const BAD_VADDR: u8 = 8;
 /// The ticks of `Count` between two reads of it: a loop that polls it runs some eight
 /// instructions, a cycle each, and `Count` ticks every other cycle.
 const COUNT_STEP: i64 = 4;
@@ -123,6 +125,7 @@ pub fn lift_function(image: &Image, lifted: &mut Lifted, f: &Function) -> ra_asm
         upper: HashSet::new(),
         uppers: held_uppers(image, f),
         base: None,
+        base_value: None,
         indexed: HashMap::new(),
         base_index: None,
         ends: HashMap::new(),
@@ -327,6 +330,9 @@ struct Lifter<'a, 'b> {
     /// The constant the base register of the word being lifted held before the word, when it is
     /// built on a `lui`.
     base: Option<u32>,
+    /// The constant the base register of the word being lifted held before the word, however it
+    /// was built: an access on it whose address is aligned needs no check of it.
+    base_value: Option<u32>,
     /// The registers the block set by an `addu` of an upper half and an index, as a table's
     /// element is reached: the half and the index's value.
     indexed: HashMap<u8, (u32, ValueId)>,
@@ -1113,6 +1119,7 @@ impl Lifter<'_, '_> {
     fn lift_instr(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
         let (rs, rt) = (w.rs(), w.rt());
         self.base = self.upper_value(rs);
+        self.base_value = if rs == 0 { Some(0) } else { self.consts.get(&rs).or(self.uppers.get(&rs)).copied() };
         self.base_index = self.indexed.get(&rs).copied();
         let sum = self.upper_sum(block, w);
         self.track(w);
@@ -1196,7 +1203,7 @@ impl Lifter<'_, '_> {
             }
             15 => self.set64(block, rt, i64::from(((w.0 & 0xffff) << 16) as i32)),
             17 => return self.cop1(block, w, ip),
-            32..=39 | 48 | 52 | 55 => self.load(block, w),
+            32..=39 | 48 | 52 | 55 => return self.load(block, w, ip),
             40 | 41 | 43 | 56 | 60 | 63 => {
                 let ty = match w.op() {
                     40 => Type::I8,
@@ -1205,6 +1212,7 @@ impl Lifter<'_, '_> {
                     _ => Type::I64,
                 };
                 let addr = self.address(block, w);
+                let block = self.aligned(block, w, addr, &ty, true, ip);
                 let v = self.reg64(block, rt);
                 let v = self.m.trunc(block, Type::I64, v, ty.clone(), "st");
                 self.guest_store(block, ty, v, addr);
@@ -1212,6 +1220,7 @@ impl Lifter<'_, '_> {
                 if matches!(w.op(), 56 | 60) {
                     self.set64(block, rt, 1i64);
                 }
+                return block;
             }
             42 | 46 => {
                 let addr = self.address(block, w);
@@ -1296,7 +1305,7 @@ impl Lifter<'_, '_> {
         self.m.b.cast(block, Cast::IntToPtr, Type::I64, at, Type::Ptr, "p.cop0")
     }
 
-    fn load(&mut self, block: BlockId, w: Word) {
+    fn load(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
         let rt = w.rt();
         let addr = self.address(block, w);
         let (ty, signed) = match w.op() {
@@ -1307,11 +1316,43 @@ impl Lifter<'_, '_> {
             35 | 48 => (Type::I32, true),
             39 => (Type::I32, false),
             52 | 55 => (Type::I64, true),
-            op => return self.unaligned_load(block, addr, rt, op == 34, &Type::I32),
+            op => {
+                self.unaligned_load(block, addr, rt, op == 34, &Type::I32);
+                return block;
+            }
         };
+        let block = self.aligned(block, w, addr, &ty, false, ip);
         let v = self.guest_load(block, ty.clone(), addr, "ld");
         let r = if signed { self.m.sext(block, ty, v, Type::I64, "ld.x") } else { self.m.zext(block, ty, v, Type::I64, "ld.x") };
         self.set64(block, rt, r);
+        block
+    }
+
+    /// Over a kernel, the R3000's check of a load's or a store's address (`w`'s, `addr`) for a
+    /// `ty` wide access: one that is no multiple of the width raises the address error, `AdES`
+    /// for a store and `AdEL` for a load, with the address in `BadVaddr`, the access is not
+    /// made, and the rest of the function is the processor's from the next instruction. An
+    /// address the lift knows the constant of and finds aligned takes no check. The result is
+    /// the block where the access is made.
+    fn aligned(&mut self, block: BlockId, w: Word, addr: ValueId, ty: &Type, store: bool, ip: u64) -> BlockId {
+        let mask = match ty {
+            Type::Int(bits) if *bits > 8 => i64::from(*bits / 8) - 1,
+            _ => return block,
+        };
+        if !self.kernel || self.base_value.is_some_and(|base| i64::from(base.wrapping_add(w.simm() as u32)) & mask == 0) {
+            return block;
+        }
+        let low = self.m.b.bin(block, BinOp::And, Type::I32, addr, mask, "addr.low");
+        let off = self.m.b.icmp(block, ICond::Ne, Type::I32, low, 0i64, "unaligned");
+        let bad = self.m.b.block(&format!("unaligned_{ip:x}"));
+        let ok = self.m.b.block(&format!("aligned_{ip:x}"));
+        self.m.b.terminate(block, Terminator::CondBr { cond: off.into(), then: bad, els: ok });
+        let at = self.m.sext(bad, Type::I32, addr, Type::I64, "badvaddr");
+        let p = self.cop0_ptr(bad, BAD_VADDR);
+        self.m.b.store(bad, Type::I64, at, p);
+        self.exception(bad, if store { 5 } else { 4 }, ip);
+        self.give_up(bad, ip.wrapping_add(4));
+        ok
     }
 
     /// The offset of `addr` in its aligned word (`ty` wide) as a shift of `ty`, in bits, and the
@@ -2048,13 +2089,17 @@ impl Lifter<'_, '_> {
             }
             (50, _) => {
                 let addr = self.address(block, w);
+                let block = self.aligned(block, w, addr, &Type::I32, false, ip);
                 let v = self.guest_load(block, Type::I32, addr, "ld");
                 self.set_gte_data(block, rt, v);
+                return block;
             }
             (58, _) => {
                 let addr = self.address(block, w);
+                let block = self.aligned(block, w, addr, &Type::I32, true, ip);
                 let v = self.gte_data(block, rt);
                 self.guest_store(block, Type::I32, v, addr);
+                return block;
             }
             _ => return self.unsupported(block, w, ip),
         }
