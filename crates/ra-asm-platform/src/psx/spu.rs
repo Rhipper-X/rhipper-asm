@@ -116,6 +116,12 @@ impl Spu {
         }
     }
 
+    /// Whether the unit asks the DMA for its data: its control's transfer mode is one of the
+    /// DMA's, a write or a read.
+    pub fn requests(&self) -> bool {
+        (self.regs[CONTROL / 2] >> 4) & 3 >= 2
+    }
+
     pub fn write(&mut self, offset: usize, value: u16) {
         let offset = offset & 0x3fe;
         self.regs[offset / 2] = value;

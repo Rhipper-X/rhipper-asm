@@ -83,6 +83,7 @@ const CLEARED: &[(&str, (u32, u32), u16, &str)] = &[(
 const UNRECORDED: &[(&str, &[&str])] = &[
     ("dma_otc_test", &["pass - testOtcBigTransfer", "pass - testOtcControlBitsAfterTransferWithChopping"]),
     ("gte_test_all", &["Total tests: 1150"]),
+    ("spu_memory_transfer", &["pass - testDMAWriteToRamSyncMode0", "pass - testDMAReadToRamSyncMode0"]),
 ];
 /// The programs that stay short of the console for a reason no change of the runtime can reach,
 /// with the reason: what the console's run held that no program sets, or what no public source

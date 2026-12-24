@@ -75,6 +75,63 @@ enum Event {
     /// The byte sent to the controller port is out, and the device's answer is in.
     JoyByte,
     JoyAck,
+    /// The last slice of the channel's transfer is off the bus: its busy bit clears.
+    Dma(u8),
+}
+
+/// A word the DMA moves between the RAM and a device, in sixteenths of a cycle: one cycle, and
+/// once every sixteen words the RAM's next row (psx-spx's 110h cycles for 100h words).
+const DMA_WORD: u64 = 17;
+/// The cycles from a block of the block mode or a node of a list to the next, as the device asks
+/// for it again: the console's ten a block of `dma/chopping` past its words.
+const DMA_REQUEST: u64 = 10;
+/// The cycles a node of a list holds the bus past its words, its header read and the next node's
+/// address taken: a list that points at itself has `dma/chain-looping`'s work of 16040 cycles
+/// take 25632.
+const DMA_NODE: u64 = 5;
+/// The cycles each window of a chopped transfer gives the bus over in, past the processor's own
+/// (`dma/chopping`: a window takes its processor's cycles and six).
+const DMA_CHOP: u64 = 6;
+
+/// A channel's transfer under way. Its data moved as it started; its time is the bus's, slice by
+/// slice: each holds the processor off the bus for its words, and the processor runs in the gap
+/// before the next. A burst is one slice, a chopped burst one a window, the block mode one a
+/// block, a list one a node.
+#[derive(Debug, Clone)]
+struct Transfer {
+    /// The words of each slice; a list that comes back to a node it passed goes on from `again`
+    /// after its last, without end.
+    slices: Vec<u32>,
+    again: Option<usize>,
+    next: usize,
+    /// The cycle the next slice takes the bus at.
+    due: u64,
+    /// A word's time in sixteenths of a cycle, and the cycles a slice holds the bus past its words.
+    word: u64,
+    overhead: u64,
+    /// The cycles from a slice to the next, and of them those for each word of the slice.
+    gap: u64,
+    gap_word: u64,
+    /// The sixteenths of a cycle the slices so far left over.
+    fraction: u64,
+}
+
+impl Transfer {
+    /// Takes the next slice: the cycles it holds the bus, the gap after it, and whether it was
+    /// the last.
+    fn take(&mut self) -> (u64, u64, bool) {
+        let words = self.slices.get(self.next).map_or(0, |&words| u64::from(words));
+        self.fraction += words * self.word;
+        let hold = self.fraction / 16 + self.overhead;
+        self.fraction %= 16;
+        self.next += 1;
+        if self.next >= self.slices.len()
+            && let Some(again) = self.again
+        {
+            self.next = again;
+        }
+        (hold, self.gap + words * self.gap_word, self.next >= self.slices.len())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -211,6 +268,8 @@ pub struct Psx {
     cdrom: cdrom::Cdrom,
     /// The DMA channels' three registers each, then the control and the interrupt registers.
     dma: [[u32; 3]; 7],
+    /// Each channel's transfer while it still has slices to come.
+    transfers: [Option<Transfer>; 7],
     dpcr: u32,
     dicr: u32,
     timers: [Timer; 3],
@@ -251,6 +310,7 @@ impl Psx {
             cdrom: cdrom::Cdrom::default(),
             // The ordering table's step is fixed backwards from power on.
             dma: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 2]],
+            transfers: Default::default(),
             dpcr: 0x0765_4321,
             dicr: 0,
             timers: [Timer::default(); 3],
@@ -479,18 +539,71 @@ impl Psx {
         (self.dicr & 0x7fff_ffff) | u32::from(master) << 31
     }
 
-    /// Runs the transfer of `channel` to its end, as the program started it.
-    fn dma_run(&mut self, memory: &mut dyn Memory, channel: usize) {
-        let [base, block, control] = self.dma[channel];
-        let from_ram = control & 1 != 0;
-        let step = if control & 2 != 0 { 4u32.wrapping_neg() } else { 4 };
-        let words = match (control >> 9) & 3 {
+    /// Starts the transfer of `channel` as the program set it: its data moves now, and its time
+    /// is the bus's from here on, a [`Transfer`] the clock runs ([`Self::dma_hold`]).
+    fn dma_start(&mut self, memory: &mut dyn Memory, channel: usize) {
+        let [_, block, control] = self.dma[channel];
+        let mode = (control >> 9) & 3;
+        let words = match mode {
             0 => {
                 let n = block & 0xffff;
                 if n == 0 { 0x1_0000 } else { n }
             }
             _ => (block & 0xffff) * (block >> 16).max(1),
         };
+        let nodes = self.dma_move(memory, channel, words);
+        let word = match channel {
+            // The CD-ROM controller's and the expansion's buses at the BIOS's delays, the sound
+            // unit's at psx-spx's 420h cycles for 100h words.
+            3 => 24 * 16,
+            4 => 66,
+            5 => 20 * 16,
+            _ => DMA_WORD,
+        };
+        let mut transfer = Transfer {
+            slices: Vec::new(),
+            again: None,
+            next: 0,
+            due: self.clock.now(),
+            word,
+            overhead: 0,
+            gap: DMA_REQUEST,
+            gap_word: 0,
+            fraction: 0,
+        };
+        if let Some((nodes, again)) = nodes {
+            (transfer.slices, transfer.again, transfer.overhead) = (nodes, again, DMA_NODE);
+        } else if mode == 0 && control & (1 << 8) != 0 {
+            // Chopped: a window of the channel's words, then one of the processor's cycles, which
+            // the console holds to two after a window of more than one word and to thirty-two a
+            // word of the window (`dma/chopping`).
+            let window = 1u32 << ((control >> 16) & 7);
+            let cycles = 1u64 << ((control >> 20) & 7);
+            let least = if window > 1 { 2 } else { 1 };
+            transfer.gap = cycles.max(least).min(32 * u64::from(window)) + DMA_CHOP;
+            transfer.slices = vec![window; (words / window) as usize];
+            if words % window != 0 {
+                transfer.slices.push(words % window);
+            }
+        } else if mode == 0 {
+            transfer.slices = vec![words];
+        } else {
+            transfer.slices = vec![block & 0xffff; (block >> 16).max(1) as usize];
+            // The sound unit asks for its next block once it has the last in its memory, a
+            // halfword at a time over its bus.
+            if channel == 4 {
+                (transfer.gap, transfer.gap_word) = (0, 2 * self.load_time(PORTS + 0xc00, 16));
+            }
+        }
+        self.transfers[channel] = Some(transfer);
+    }
+
+    /// Moves the `words` of `channel`'s transfer between the RAM and its device; a list's nodes
+    /// with their words, header and all, and the node a list that loops comes back to.
+    fn dma_move(&mut self, memory: &mut dyn Memory, channel: usize, words: u32) -> Option<(Vec<u32>, Option<usize>)> {
+        let [base, _, control] = self.dma[channel];
+        let from_ram = control & 1 != 0;
+        let step = if control & 2 != 0 { 4u32.wrapping_neg() } else { 4 };
         let mut address = base;
         match channel {
             // The macroblock decoder's two: its commands and their data in, its pixels out.
@@ -507,12 +620,20 @@ impl Psx {
             // The GPU: a list of packets, each a header of its length and the next one's address,
             // or a block of words to or from it.
             2 if (control >> 9) & 3 == 2 => {
-                // A list that loops would never end: none is longer than the memory.
+                // A list that comes back to a node it passed never ends: its packets go to the GPU
+                // once, and its time goes round from that node for as long as the channel runs.
+                let (mut nodes, mut seen) = (Vec::new(), std::collections::HashMap::new());
+                // None is longer than the memory.
                 for _ in 0..0x8_0000 {
+                    if let Some(&again) = seen.get(&address) {
+                        return Some((nodes, Some(again)));
+                    }
+                    seen.insert(address, nodes.len());
                     let header = memory.u32(Self::ram(address));
                     if crate::tracing() && std::env::var_os("RA_GPU_TRACE").is_some() {
                         eprintln!("dma: list at {address:08x}, header {header:08x}");
                     }
+                    nodes.push(1 + (header >> 24));
                     for i in 1..=(header >> 24) {
                         let word = memory.u32(Self::ram(address.wrapping_add(4 * i)));
                         self.gpu.gp0(word);
@@ -522,6 +643,7 @@ impl Psx {
                     }
                     address = header & 0xff_ffff;
                 }
+                return Some((nodes, None));
             }
             2 => {
                 for _ in 0..words {
@@ -561,6 +683,40 @@ impl Psx {
             }
             _ => {}
         }
+        None
+    }
+
+    /// The cycles the transfers under way hold the processor off the bus while it runs `cycles`
+    /// of its own from now: each slice due in that time takes the bus for its words, the
+    /// processor's cycles going on after it, and a transfer's last slice schedules its end. Of two
+    /// due at once the higher channel goes first.
+    fn dma_hold(&mut self, cycles: u64) -> u64 {
+        let start = self.clock.now();
+        let (mut at, mut left, mut held) = (start, cycles, 0);
+        loop {
+            let next = self.transfers.iter().enumerate().rev().filter_map(|(n, t)| t.as_ref().map(|t| (t.due, n)));
+            let Some((due, channel)) = next.min_by_key(|&(due, _)| due) else { break };
+            let due = due.max(at);
+            if due - at >= left {
+                break;
+            }
+            left -= due - at;
+            let Some(transfer) = self.transfers[channel].as_mut() else { break };
+            let (hold, gap, last) = transfer.take();
+            at = due + hold;
+            held += hold;
+            transfer.due = at + gap;
+            if last {
+                self.transfers[channel] = None;
+                self.clock.after(at - start, Event::Dma(channel as u8));
+            }
+        }
+        held
+    }
+
+    /// The end of `channel`'s transfer: its start and trigger bits clear, and it raises its
+    /// interrupt as the interrupt register lets it.
+    fn dma_end(&mut self, channel: usize) {
         self.dma[channel][2] &= !((1 << 24) | (1 << 28));
         if self.dicr & (1 << (16 + channel)) != 0 {
             let before = self.dicr() >> 31;
@@ -596,13 +752,20 @@ impl Psx {
                     (_, 2) => value & 0x7177_0703,
                     _ => value,
                 };
-                // A channel runs when it is started and enabled; the manual mode waits for its
-                // trigger too.
+                // A channel runs when it is started and enabled; the burst mode waits for its
+                // trigger too, or for its device to ask, as the sound unit does in its DMA modes.
                 let control = self.dma[channel][2];
                 let enabled = self.dpcr >> (channel * 4 + 3) & 1 != 0;
-                let triggered = (control >> 9) & 3 != 0 || control & (1 << 28) != 0;
-                if register == 2 && enabled && control & (1 << 24) != 0 && triggered {
-                    self.dma_run(memory, channel);
+                let asked = channel == 4 && self.spu.requests();
+                let triggered = (control >> 9) & 3 != 0 || control & (1 << 28) != 0 || asked;
+                if register == 2 {
+                    // A write of the control ends what the channel had under way, and one that
+                    // starts it starts it anew.
+                    self.transfers[channel] = None;
+                    self.clock.cancel(|event| *event == Event::Dma(channel as u8));
+                    if enabled && control & (1 << 24) != 0 && triggered {
+                        self.dma_start(memory, channel);
+                    }
                 }
             }
         }
@@ -881,6 +1044,8 @@ impl Platform for Psx {
         if self.closed || !self.host.video.idle() {
             return Err(Stop::Exit(0));
         }
+        // The processor's cycles and those a transfer held it off the bus in.
+        let cycles = cycles + self.dma_hold(cycles);
         self.timers(cycles);
         let started = crate::profile::start();
         self.spu.advance(cycles);
@@ -948,13 +1113,20 @@ impl Platform for Psx {
                         self.raise(irq::CONTROLLER);
                     }
                 }
+                Event::Dma(channel) => self.dma_end(usize::from(channel)),
             }
         }
         if self.closed { Err(Stop::Exit(0)) } else { Ok(()) }
     }
 
     fn idle(&self) -> u64 {
-        self.clock.until_next().unwrap_or(0)
+        // A transfer's next slice too: a program that waits on its channel sees each come.
+        let now = self.clock.now();
+        let slice = self.transfers.iter().flatten().map(|transfer| transfer.due.saturating_sub(now)).min();
+        match (self.clock.until_next(), slice) {
+            (Some(event), Some(slice)) => event.min(slice),
+            (event, slice) => event.or(slice).unwrap_or(0),
+        }
     }
 
     fn stacks(&self) -> Option<crate::Stacks> {
@@ -1215,6 +1387,9 @@ mod tests {
         psx.write(&mut ram, PORTS + 0x0f0, 32, 0x0800_0800);
         psx.write(&mut ram, PORTS + 0x0e8, 32, 0x1100_0002);
         assert_eq!([0x1000u64, 0x1004, 0x1008, 0x100c].map(|at| ram.u32(RAM + at)), [0x00ff_ffff, 0x0000_1000, 0x0000_1004, 0x0000_1008]);
+        assert_ne!(psx.read(&mut ram, PORTS + 0x0e8, 32) & (1 << 24), 0, "the channel has the bus yet");
+        psx.advance(&mut ram, 1).unwrap();
+        assert_eq!(psx.clock.now(), 5, "the burst held the processor for its four words");
         assert_eq!(psx.read(&mut ram, PORTS + 0x0e8, 32) & (1 << 24), 0, "the channel is done");
         // A fill hung on the last entry: three words after its header.
         ram.set_u32(RAM + 0x2000, 0x0300_1008);
@@ -1225,6 +1400,59 @@ mod tests {
         psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_100c);
         psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0401);
         assert_eq!(psx.gpu.vram[0], 0x7fff);
+    }
+
+    /// Blocks of one word to the GPU: each holds the processor off the bus for its word, the
+    /// processor runs ten cycles between two, and the channel is busy until the last is off.
+    #[test]
+    fn a_transfer_in_blocks_takes_the_bus_a_block_at_a_time() {
+        let (mut psx, mut ram, _) = machine();
+        psx.write(&mut ram, PORTS + 0x0f0, 32, 0x0000_0800);
+        psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_1000);
+        psx.write(&mut ram, PORTS + 0x0a4, 32, 0x0004_0001);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0201);
+        psx.advance(&mut ram, 30).unwrap();
+        assert_eq!(psx.clock.now(), 33, "three blocks of a cycle each in the processor's thirty");
+        assert_ne!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "the last block is to come");
+        psx.advance(&mut ram, 5).unwrap();
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "the channel is done");
+        assert_eq!(psx.clock.now(), 39);
+    }
+
+    /// A list whose node points at itself never ends: the processor gets the bus between its
+    /// nodes, ten cycles for every six the list holds it, until the program stops the channel.
+    #[test]
+    fn a_list_that_loops_holds_the_bus_until_it_is_stopped() {
+        let (mut psx, mut ram, _) = machine();
+        ram.set_u32(RAM + 0x1000, 0x0000_1000);
+        psx.write(&mut ram, PORTS + 0x0f0, 32, 0x0000_0800);
+        psx.write(&mut ram, PORTS + 0x0f4, 32, 0x0084_0000);
+        psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_1000);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0401);
+        psx.advance(&mut ram, 10_000).unwrap();
+        assert!((15_900..16_200).contains(&psx.clock.now()), "{} cycles for the processor's 10000", psx.clock.now());
+        assert_ne!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "the list is not done");
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0f4, 32) & (1 << 26), 0, "and raised nothing");
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0);
+        let stopped = psx.clock.now();
+        psx.advance(&mut ram, 10_000).unwrap();
+        assert_eq!(psx.clock.now(), stopped + 10_000, "a stopped channel holds nothing");
+    }
+
+    /// A chopped burst gives the processor its window between two of the channel's: a window of
+    /// four words and one of eight cycles take the four words' time, eight and six.
+    #[test]
+    fn a_chopped_burst_takes_its_windows_in_turn() {
+        let (mut psx, mut ram, _) = machine();
+        psx.write(&mut ram, PORTS + 0x0f0, 32, 0x0000_0800);
+        psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_1000);
+        psx.write(&mut ram, PORTS + 0x0a4, 32, 16);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x1132_0101);
+        // Four windows, 4 + 14 + 4 + 14 + 4 + 14 + 5 with the sixteenth word's row, the
+        // processor's cycles in the gaps.
+        psx.advance(&mut ram, 50).unwrap();
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0);
+        assert_eq!(psx.clock.now(), 50 + 17);
     }
 
     /// The ordering table's control keeps its start, trigger and bit 30 and reads its step as
