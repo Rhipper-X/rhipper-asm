@@ -188,7 +188,7 @@ casts per thousand lines of the C. `cargo run -p ras -- score --write testdata/b
 
 ## Release
 
-A tag `v<version>` that matches the workspace version in `Cargo.toml` runs
+Merging a pull request labelled `milestone` or `release`, or a tag `v<version>` of its commit, runs
 `.github/workflows/release.yml`: the tests on Windows and Linux, a release build of `ras` for each
 host, and a GitHub release with `version.txt` and `ras-<version>-<host>.zip` (the binary with the
 runtime files) with its `.sha256` for `windows-x64`, `linux-x64`, `macos-x64` and `macos-arm64`.
