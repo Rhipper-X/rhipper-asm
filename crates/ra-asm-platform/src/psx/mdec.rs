@@ -117,6 +117,18 @@ fn dequantize(ci: i32, q: i32, first: bool) -> i32 {
     value.clamp(-0x4000, 0x3fff)
 }
 
+/// A pixel's red, green and blue as signed bytes, from its brightness `y` and colour differences
+/// `cb` and `cr`: each difference weighed in 256ths and rounded to the nearest unit, green's two
+/// products with their low bits cut first, as the console's sums come out; each channel cut to
+/// nine bits and held to a signed byte.
+fn rgb(y: i32, cb: i32, cr: i32) -> [i32; 3] {
+    let held = |value: i32| ((value << 23) >> 23).clamp(-128, 127);
+    let red = (359 * cr + 0x80) >> 8;
+    let green = (((-88 * cb) & !0x1f) + ((-183 * cr) & !0x07) + 0x80) >> 8;
+    let blue = (454 * cb + 0x80) >> 8;
+    [held(y + red), held(y + green), held(y + blue)]
+}
+
 impl Mdec {
     /// The status register: nothing to read, a command at work, the requests the control
     /// register enabled, the format, the block the decoder is at, and the count of the data
@@ -309,14 +321,16 @@ impl Mdec {
                     for row in 0..8 {
                         for column in 0..8 {
                             let (x, line) = (left + column, top + row);
-                            let (r, b) = (i32::from(self.cr[x / 2 + line / 2 * 8]), i32::from(self.cb[x / 2 + line / 2 * 8]));
-                            let brightness = i32::from(block[column + row * 8]);
-                            let channel = |difference: i32| ((brightness + difference).clamp(-128, 127) as u8) ^ flip;
-                            let [r, g, b] = [channel((359 * r) >> 8), channel((-88 * b - 183 * r) >> 8), channel((454 * b) >> 8)];
+                            let (cr, cb) = (i32::from(self.cr[x / 2 + line / 2 * 8]), i32::from(self.cb[x / 2 + line / 2 * 8]));
+                            let [r, g, b] = rgb(i32::from(block[column + row * 8]), cb, cr);
                             if depth == 2 {
-                                self.out.extend([r, g, b]);
+                                self.out.extend([r, g, b].map(|channel| (channel as u8) ^ flip));
                             } else {
-                                let pixel = u16::from(r >> 3) | u16::from(g >> 3) << 5 | u16::from(b >> 3) << 10 | u16::from(mask) << 15;
+                                // Five bits are the unsigned byte rounded to eighths, the sign
+                                // their top bit turned over.
+                                let sign = if signed { 0x10 } else { 0 };
+                                let five = |channel: i32| ((u16::from((channel as u8) ^ 0x80) + 4) >> 3).min(31) ^ sign;
+                                let pixel = five(r) | five(g) << 5 | five(b) << 10 | u16::from(mask) << 15;
                                 self.out.extend(pixel.to_le_bytes());
                             }
                         }
@@ -377,6 +391,14 @@ mod tests {
         // The transform takes an eighth of the first coefficient to every sample.
         assert_eq!(pixels, [8; 64]);
         assert_eq!(mdec.status() >> 31, 1);
+    }
+
+    #[test]
+    fn a_colour_rounds_its_differences_and_wraps_past_nine_bits() {
+        assert_eq!(rgb(0, 0, -1), [-1, 1, 0], "red's -1.4 rounds to -1, green's 183 cut to 176 rounds up");
+        assert_eq!(rgb(0, 1, 0), [0, 0, 2], "green's -88 cut to -96 rounds to 0");
+        assert_eq!(rgb(100, 0, 20)[0], 127);
+        assert_eq!(rgb(127, 127, 0)[2], -128, "127 and 225 are 352, -160 in nine bits");
     }
 
     #[test]

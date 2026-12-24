@@ -785,6 +785,95 @@ fn exact(id: &str) {
     );
 }
 
+/// The part of the video memory a decoded picture is displayed from: 320 by 240 at its origin.
+const DISPLAYED: (usize, usize) = (320, 240);
+/// How far a channel of a decoded picture may lie from the console's and be close: a step of 31
+/// at fifteen bits, 4 of 255 a byte at twenty-four. No public source has the decoder's transform
+/// exact, so its pictures are held to these, not to every pixel as `exact::` holds them.
+const NEAR_STEP: u16 = 1;
+const NEAR_BYTE: u8 = 4;
+/// The percent of a decoded picture's pixels that must be close.
+const NEAR_PERCENT: usize = 99;
+
+/// The three bytes of the twenty-four-bit pixel (`x`, `y`) of the video memory's words `width` a
+/// row.
+fn bytes(words: &[u16], width: usize, (x, y): (usize, usize)) -> [u8; 3] {
+    [0, 1, 2].map(|k| words[y * width + (x * 3 + k) / 2].to_le_bytes()[(x * 3 + k) & 1])
+}
+
+/// The pixels of the displayed picture, those close to the console's, and where the others lie,
+/// over the video memory's words `width` a row. At fifteen bits a pixel is a word and each channel
+/// is close within [`NEAR_STEP`]; at twenty-four it is three bytes laid over one and a half words,
+/// each close within [`NEAR_BYTE`], and the odd bytes, whose top bit is the mask bit neither
+/// picture keeps, compare in their seven bits, around.
+fn closeness(ours: &[u16], theirs: &[u16], width: usize, wide: bool) -> (usize, usize, Vec<String>) {
+    let (columns, rows) = DISPLAYED;
+    let (mut near, mut far, mut stripes) = (0, Vec::new(), [0usize; DISPLAYED.0 / 16]);
+    for y in 0..rows {
+        for x in 0..columns {
+            let close = if wide {
+                (0..3).all(|k| {
+                    let (now, console) = (bytes(ours, width, (x, y))[k], bytes(theirs, width, (x, y))[k]);
+                    if (x * 3 + k) & 1 == 0 {
+                        now.abs_diff(console) <= NEAR_BYTE
+                    } else {
+                        let apart = now.wrapping_sub(console) & 0x7f;
+                        apart.min(0x80 - apart) <= NEAR_BYTE
+                    }
+                })
+            } else {
+                let (now, console) = (ours[y * width + x], theirs[y * width + x]);
+                (0..3).all(|c| ((now >> (5 * c)) & 31).abs_diff((console >> (5 * c)) & 31) <= NEAR_STEP)
+            };
+            if close {
+                near += 1;
+                continue;
+            }
+            stripes[x / 16] += 1;
+            if far.len() < SHOWN {
+                far.push(if wide {
+                    format!(
+                        "pixel ({x}, {y}): bytes {:02x?}, the console {:02x?}",
+                        bytes(ours, width, (x, y)),
+                        bytes(theirs, width, (x, y))
+                    )
+                } else {
+                    let channels = |word: u16| [word & 31, (word >> 5) & 31, (word >> 10) & 31];
+                    format!("pixel ({x}, {y}): {:?}, the console {:?}", channels(ours[y * width + x]), channels(theirs[y * width + x]))
+                });
+            }
+        }
+    }
+    far.push(format!("the pixels not close in each stripe of 16 columns, from the left: {stripes:?}"));
+    (near, columns * rows, far)
+}
+
+/// Holds the program `id`'s displayed picture close to the console's: [`NEAR_PERCENT`] of its
+/// pixels within a step, and no fault.
+fn close(id: &str) {
+    let suite = Suite::find().unwrap_or_else(|why| panic!("ps1: {why}"));
+    let program = suite.program(id);
+    let measured = measure(&program, tolerance(id));
+    assert!(!measured.row.fault, "ps1: {id} stopped:\n{}", measured.differences.join("\n"));
+    let reference = program.picture.as_ref().unwrap_or_else(|| panic!("ps1: {id} has no picture of the console's"));
+    let words = |path: &Path| {
+        let png = std::fs::read(path).unwrap_or_else(|e| panic!("ps1: {} is read: {e}", path.display()));
+        let frame = ra_asm_platform::png::decode(&png).unwrap_or_else(|| panic!("ps1: {} is a picture", path.display()));
+        (frame.width as usize, frame.pixels.iter().map(|pixel| word(*pixel)).collect::<Vec<u16>>())
+    };
+    let ((width, ours), (console_width, theirs)) = (words(&out(id).join("vram.png")), words(reference));
+    assert_eq!(width, console_width, "ps1: {id}'s picture is as wide as the console's");
+    let wide = reference.file_name().is_some_and(|name| name.to_string_lossy().contains("24bit"));
+    let (near, total, far) = closeness(&ours, &theirs, width, wide);
+    assert!(
+        near * 100 >= total * NEAR_PERCENT,
+        "ps1: {id} has {near} of {total} pixels ({}.{:02}%) close to the console's, short of {NEAR_PERCENT}%; the first that are not:\n{}",
+        near * 100 / total,
+        near * 10_000 / total % 100,
+        far.join("\n")
+    );
+}
+
 /// The board's own rules, which need no suite.
 mod rules {
     use super::{
@@ -992,5 +1081,29 @@ mod exact {
         mdec_movie_24bit mdec_step_by_step_log
         spu_memory_transfer spu_ram_sandbox spu_stereo spu_test spu_toolbox
         timer_dump timers
+    }
+}
+
+/// One test a program that shows a decoded picture, ignored: its displayed picture close to the
+/// console's, as no public source has the decoder exact. `cargo test --profile suite -p ra-asm-lift
+/// --test ps1 -- --ignored close::mdec_frame_15bit_dma`.
+///
+/// Only the builds that read the decoder by DMA are here. The suite has one reference a depth for
+/// both builds, and the ones that read by hand cannot come to it: at 24 bits their library leaves
+/// the blocks in the decoder's order ("not implemented" in its log), and at either depth its loop
+/// waits after the last word for output that never comes, so the last stripe is never copied.
+mod close {
+    macro_rules! programs {
+        ($($id:ident)*) => {$(
+            #[test]
+            #[ignore = "runs a program of the ps1-tests suite over the BIOS, neither of which the repository holds"]
+            fn $id() {
+                super::close(stringify!($id));
+            }
+        )*};
+    }
+
+    programs! {
+        mdec_frame_15bit_dma mdec_frame_24bit_dma
     }
 }
