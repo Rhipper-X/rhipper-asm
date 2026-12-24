@@ -260,7 +260,7 @@ impl App {
     }
 
     fn pick(&mut self, ctx: &egui::Context) {
-        let titles = ["exe", "dll", "bin", "cue", "iso", "img", "elf", "prx", "z64", "n64", "rom", "xbe"];
+        let titles = ["exe", "dll", "bin", "cue", "chd", "iso", "img", "elf", "prx", "z64", "n64", "rom", "xbe"];
         let dialog = rfd::FileDialog::new().set_title("Open a title").add_filter("Programs, BIOS ROMs and discs", &titles);
         if let Some(path) = dialog.add_filter("Every file", &["*"]).pick_file() {
             self.open(ctx, &path);

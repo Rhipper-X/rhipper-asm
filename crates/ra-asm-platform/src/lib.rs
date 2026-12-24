@@ -137,6 +137,7 @@ pub mod profile {
     }
 }
 
+mod chd;
 pub mod disc;
 pub mod dreamcast;
 pub mod host;

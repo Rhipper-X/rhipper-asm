@@ -403,7 +403,7 @@ impl DiscLabel {
     fn read(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
         // The extensions a disc goes by; a `.bin` may be a ROM, which holds no file system.
-        if !["cue", "bin", "img", "iso"].contains(&extension.as_str()) {
+        if !["cue", "chd", "bin", "img", "iso"].contains(&extension.as_str()) {
             return None;
         }
         let disc = Disc::open(path).ok()?;

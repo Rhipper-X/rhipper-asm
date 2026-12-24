@@ -12,10 +12,10 @@ use ra_asm_platform::iso::Iso;
 /// The twelve bytes that open every raw 2352-byte sector.
 const SYNC: [u8; 12] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
 
-/// Whether the file at `path` is a disc image: a cue sheet, a raw image (it opens with a sector's
-/// sync pattern) or a cooked ISO (its sixteenth sector is a primary volume descriptor).
+/// Whether the file at `path` is a disc image: a cue sheet, a CHD, a raw image (it opens with a
+/// sector's sync pattern) or a cooked ISO (its sixteenth sector is a primary volume descriptor).
 pub(crate) fn is_disc(path: &Path) -> bool {
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue") || e.eq_ignore_ascii_case("chd")) {
         return true;
     }
     let Ok(mut file) = File::open(path) else { return false };

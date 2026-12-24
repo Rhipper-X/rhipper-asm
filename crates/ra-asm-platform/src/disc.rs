@@ -6,6 +6,7 @@
 //!   alone (`MODE1/2048`), and audio tracks.
 //! - A bare image (`.bin`, `.img`, `.iso`) is one data track: whole sectors when it starts with
 //!   a sector's sync pattern, the user data of each otherwise.
+//! - A CHD (`.chd`, version 5) keeps the tracks and their sectors compressed (`crate::chd`).
 //!
 //! A sector kept as its user data is given back whole, as a mode 2 form 1 sector with its
 //! address: what a program that asks the drive for whole sectors reads.
@@ -14,11 +15,13 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::chd::Chd;
+
 /// The bytes of a sector as the drive reads it, and of the user data in a data sector.
 pub const RAW: usize = 2352;
 pub const DATA: usize = 2048;
 /// What starts a data sector.
-const SYNC: [u8; 12] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
+pub(crate) const SYNC: [u8; 12] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
 
 /// A track of the disc: its number, whether it is sound, and where it starts, in sectors from
 /// the start of the program area.
@@ -36,13 +39,18 @@ struct Span {
     start: u32,
     sectors: u32,
     file: usize,
-    /// Where the run starts in the file, and the bytes the file keeps of each sector.
+    /// Where the run starts in the file (in a CHD, its first frame), and the bytes the file
+    /// keeps of each sector.
     offset: u64,
     stride: u64,
+    /// The samples are big-endian, as a CHD keeps a sound track's.
+    swap: bool,
 }
 
 pub struct Disc {
     files: Vec<File>,
+    /// The CHD the sectors are read from, for a disc that is one.
+    chd: Option<Chd>,
     spans: Vec<Span>,
     tracks: Vec<Track>,
     /// The sectors of the program area: where the lead-out starts.
@@ -100,8 +108,26 @@ pub fn made(lba: u32) -> Vec<u8> {
 impl Disc {
     /// The disc the file at `path` is, or is the cue sheet of.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let is_cue = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue"));
-        if is_cue { Self::cue(path) } else { Self::image(path) }
+        let is = |kind: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind));
+        if is("cue") {
+            Self::cue(path)
+        } else if is("chd") {
+            Self::chd(path)
+        } else {
+            Self::image(path)
+        }
+    }
+
+    /// A CHD: the tracks its metadata lists, each a run of its frames.
+    fn chd(path: &Path) -> Result<Self, String> {
+        let (chd, pieces) = Chd::open(path)?;
+        let spans: Vec<Span> = pieces
+            .iter()
+            .map(|p| Span { start: p.start, sectors: p.sectors, file: 0, offset: p.frame, stride: p.kept, swap: p.track.audio })
+            .collect();
+        let sectors = spans.iter().map(|s| s.start + s.sectors).max().unwrap_or(0);
+        let tracks = pieces.iter().map(|p| p.track).collect();
+        Ok(Self { files: Vec::new(), chd: Some(chd), spans, tracks, sectors })
     }
 
     /// A bare image: one data track.
@@ -115,15 +141,16 @@ impl Disc {
         if sectors == 0 {
             return Err(format!("{} holds no sector", path.display()));
         }
-        let span = Span { start: 0, sectors, file: 0, offset: 0, stride };
-        Ok(Self { files: vec![file], spans: vec![span], tracks: vec![Track { number: 1, audio: false, start: 0 }], sectors })
+        let span = Span { start: 0, sectors, file: 0, offset: 0, stride, swap: false };
+        let track = Track { number: 1, audio: false, start: 0 };
+        Ok(Self { files: vec![file], chd: None, spans: vec![span], tracks: vec![track], sectors })
     }
 
     /// A cue sheet: the files it names, beside it, and the tracks in them.
     fn cue(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let folder = path.parent().unwrap_or(Path::new("."));
-        let mut disc = Self { files: Vec::new(), spans: Vec::new(), tracks: Vec::new(), sectors: 0 };
+        let mut disc = Self { files: Vec::new(), chd: None, spans: Vec::new(), tracks: Vec::new(), sectors: 0 };
         // The file being read: its length in bytes, and where its first sector is on the disc.
         let mut current: Option<(usize, u64, u32)> = None;
         // The track being read: its number, the bytes a sector takes in the file, whether it is
@@ -139,7 +166,14 @@ impl Disc {
                 let end = until.unwrap_or((len / stride) as u32);
                 if end > first {
                     let _ = audio;
-                    disc.spans.push(Span { start: base + first, sectors: end - first, file, offset: u64::from(first) * stride, stride });
+                    disc.spans.push(Span {
+                        start: base + first,
+                        sectors: end - first,
+                        file,
+                        offset: u64::from(first) * stride,
+                        stride,
+                        swap: false,
+                    });
                 }
             };
         for line in text.lines() {
@@ -221,25 +255,43 @@ impl Disc {
         self.tracks.iter().rev().find(|t| t.start <= lba).or(self.tracks.first()).copied()
     }
 
-    /// The sector `lba` as the drive reads it; `None` past the disc's end. A sector no file
-    /// holds (a gap the cue sheet only declares) is silence.
+    /// The sector `lba` as the drive reads it; `None` past the disc's end, or where its file
+    /// cannot be read. A sector no file holds (a gap the cue sheet only declares) is silence.
     pub fn raw(&mut self, lba: u32) -> Option<Vec<u8>> {
         if lba >= self.sectors {
             return None;
         }
-        let mut out = vec![0u8; RAW];
-        let Some(span) = self.spans.iter().find(|s| lba.wrapping_sub(s.start) < s.sectors).copied() else { return Some(out) };
-        let file = &mut self.files[span.file];
-        file.seek(SeekFrom::Start(span.offset + u64::from(lba - span.start) * span.stride)).ok()?;
-        if span.stride == RAW as u64 {
-            file.read_exact(&mut out).ok()?;
+        let Some(span) = self.spans.iter().find(|s| lba.wrapping_sub(s.start) < s.sectors).copied() else { return Some(vec![0u8; RAW]) };
+        let at = u64::from(lba - span.start);
+        let mut kept = vec![0u8; span.stride as usize];
+        if let Some(chd) = &mut self.chd {
+            // A frame keeps the bytes of its sector the track keeps from its start.
+            let frame = chd.frame(span.offset + at).ok()?;
+            kept.copy_from_slice(&frame[..span.stride as usize]);
         } else {
+            let file = &mut self.files[span.file];
+            file.seek(SeekFrom::Start(span.offset + at * span.stride)).ok()?;
+            file.read_exact(&mut kept).ok()?;
+        }
+        if span.swap {
+            for sample in kept.as_chunks_mut::<2>().0 {
+                sample.swap(0, 1);
+            }
+        }
+        if kept.len() == RAW {
+            return Some(kept);
+        }
+        let mut out = vec![0u8; RAW];
+        out[..12].copy_from_slice(&SYNC);
+        out[12..15].copy_from_slice(&address(lba));
+        out[15] = 2;
+        if kept.len() == DATA {
             // The user data alone: the sector around it, as mode 2 form 1 has it.
-            out[..12].copy_from_slice(&SYNC);
-            out[12..15].copy_from_slice(&address(lba));
-            out[15] = 2;
             out[16..24].copy_from_slice(&[0, 0, 8, 0, 0, 0, 8, 0]);
-            file.read_exact(&mut out[24..24 + DATA]).ok()?;
+            out[24..24 + DATA].copy_from_slice(&kept);
+        } else {
+            // A mode 2 sector without its sync and header.
+            out[16..].copy_from_slice(&kept);
         }
         Some(out)
     }
@@ -363,6 +415,63 @@ mod tests {
         let mut two = [0u8; 2];
         cooked.read_exact(&mut two).unwrap();
         assert_eq!(two, [1, 2]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_chd_is_the_disc_of_the_cue_sheet_it_was_made_from() {
+        use crate::chd::FRAME;
+        use crate::chd::writer::{Kept, chd};
+        let dir = folder("chd");
+        // A mode 1 sector, whose sync and error bytes the CHD leaves out and rebuilds.
+        let mut one = sector(1, 0);
+        one[15] = 1;
+        one[16..16 + DATA].fill(6);
+        one[2064..2068].copy_from_slice(&[1, 2, 3, 4]);
+        crate::chd::ecc(&mut one);
+        let sound: Vec<Vec<u8>> = (3..7u32).map(|lba| (0..RAW as u32).map(|i| (i * 7 + lba) as u8).collect()).collect();
+        let sectors = [vec![sector(0, 1), one, sector(2, 3)], sound.clone()].concat();
+        std::fs::write(dir.join("disc.bin"), sectors.concat()).unwrap();
+        std::fs::write(
+            dir.join("disc.cue"),
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 00 00:00:03\n    INDEX 01 00:00:05\n",
+        )
+        .unwrap();
+        // As `chdman` keeps them: a frame a sector and its subcode, the data track padded to
+        // four frames, the sound's samples big-endian.
+        let frame = |sector: &[u8], audio: bool| {
+            let mut frame = sector.to_vec();
+            if audio {
+                frame.chunks_exact_mut(2).for_each(|s| s.swap(0, 1));
+            }
+            frame.resize(FRAME, 0x40);
+            frame
+        };
+        let mut frames: Vec<Vec<u8>> = sectors[..3].iter().map(|s| frame(s, false)).collect();
+        frames.push(vec![0; FRAME]);
+        frames.extend(sound.iter().map(|s| frame(s, true)));
+        let tracks = [
+            "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:3 PREGAP:0 PGTYPE:MODE1 PGSUB:RW POSTGAP:0",
+            "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:4 PREGAP:2 PGTYPE:VAUDIO PGSUB:RW POSTGAP:0",
+        ];
+        let (dropped, image) = chd(&frames, 2, &[Kept::Deflate, Kept::Lzma, Kept::Stored, Kept::Deflate], &tracks);
+        assert_eq!(dropped, 1, "the mode 1 sector is kept without its sync and error bytes");
+        std::fs::write(dir.join("disc.chd"), &image).unwrap();
+        let mut cue = Disc::open(&dir.join("disc.cue")).unwrap();
+        let mut made = Disc::open(&dir.join("disc.chd")).unwrap();
+        assert_eq!((made.tracks(), made.sectors()), (cue.tracks(), cue.sectors()));
+        for lba in 0..=cue.sectors() {
+            assert!(made.raw(lba) == cue.raw(lba), "sector {lba}");
+        }
+        // Cut short, its map is gone; with its tag changed, it is no CHD: each is refused by name.
+        std::fs::write(dir.join("cut.chd"), &image[..image.len() - 8]).unwrap();
+        let mut tag = image.clone();
+        tag[0] = b'X';
+        std::fs::write(dir.join("tag.chd"), tag).unwrap();
+        for name in ["cut.chd", "tag.chd"] {
+            let refused = Disc::open(&dir.join(name)).err().expect(name);
+            assert!(refused.contains(name), "{refused}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }
