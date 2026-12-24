@@ -1,4 +1,5 @@
-# The release of ras: on every push to main that changes the engine (and on a tag v<version>),
+# The release of ras: when a pull request labelled `milestone` or `release` merges into main (and
+# on a tag v<version>); any other push to main stops at the gate job. It is published
 # as v<version>, the version `ras --version` prints for the commit (<major>.<minor>.<commits>,
 # apps/ras/build.rs), which the workflow tags. It tests on Windows and Linux, builds the release
 # binary for each host, packs it with its runtime files, and publishes version.txt and
@@ -13,8 +14,6 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    # the roadmap's and the docs' commits change no binary
-    paths-ignore: ["rhipper.md", "rhipper.done.md", "rhipper.context.md", "docs/**", "*.md"]
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -22,14 +21,35 @@ on:
 permissions:
   contents: write
 
-# a release on main finishes and the newest push waits behind it: the walks land a card every
-# few minutes, and replacing the run in flight left its Linux tests never finishing (2026-11-15);
-# a tag's or the night's run is its own
+# each commit's run is its own: a later push, which may publish nothing, must not take the place of
+# a release that waits
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
+  # whether this push publishes: a tag does, and a commit on main does when the pull request it
+  # merged has the label `milestone` or `release`
+  gate:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      publish: ${{ steps.labels.outputs.publish }}
+    steps:
+      - id: labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          publish=true
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            publish=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
+              '[.[] | select(.merged_at != null and .base.ref == "main") | .labels[].name] | any(. == "milestone" or . == "release")')
+          fi
+          echo "publish=$publish" | tee -a "$GITHUB_OUTPUT"
+
   # every executable and library of the system directory through the analysis, the lift and the
   # emit; the job fails on a panic or a crash, and the report is kept either way
   smoke:
@@ -60,7 +80,8 @@ jobs:
           path: dist/smoke.*
 
   test:
-    if: github.event_name == 'push'
+    needs: [gate]
+    if: needs.gate.outputs.publish == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -78,7 +99,8 @@ jobs:
   # `calls` ports over the runtime's Win32 layer; the other Windows programs' ports build and run
   # on the Windows job alone.
   test-linux:
-    if: github.event_name == 'push'
+    needs: [gate]
+    if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +116,8 @@ jobs:
   # the fuzz targets of fuzz/ build against the released loaders and decoders; the nightly fuzz
   # workflow runs them
   fuzz-targets:
-    if: github.event_name == 'push'
+    needs: [gate]
+    if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -249,7 +272,7 @@ jobs:
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:
-          # the tag of a push to main is made here, at the commit the binaries are of
+          # the tag of a merge into main is made here, at the commit the binaries are of
           tag_name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
           name: ras ${{ env.VERSION }}
