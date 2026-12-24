@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use crate::disc::{Track, address};
+use crate::disc::{LEAD_OUT, PREGAP, RAW, Track, address, blank, msf};
 
 /// The cycles from a command to its first answer, from that to its second, and from one sector of
 /// a read to the next at single speed.
@@ -44,6 +44,7 @@ const ERROR: u8 = 5;
 /// The drive's status byte: the motor runs, the lid is open (no disc), a read is going, sound
 /// plays.
 const MOTOR: u8 = 0x02;
+const SEEK_ERROR: u8 = 0x04;
 const OPEN: u8 = 0x10;
 const READING: u8 = 0x20;
 const SEEKING: u8 = 0x40;
@@ -75,6 +76,9 @@ pub(super) struct Cdrom {
     /// The cycles the head still moves for a seek, and whether it reads the header where it lands.
     seeking: u64,
     seek_header: bool,
+    /// Whether a seek ran past the end of the disc: the motor stands, the status keeps its seek
+    /// error, and the drive answers no position until an Init (psx-spx, `cdrom/getloc`).
+    lost: bool,
     /// Whether the lid is open; the status's shell bit, which holds from its opening to a Getstat
     /// with it closed; whether the motor stands, and the cycles until it follows the lid.
     lid_open: bool,
@@ -89,8 +93,9 @@ pub(super) struct Cdrom {
     wait: u64,
     /// The cycles to the next sector of a read or a play, while one goes.
     next: Option<u64>,
-    /// Where the next sector is read, where a `Setloc` said the next read or seek starts, and
-    /// whether the drive is reading or playing.
+    /// Where the next sector is read, where a `Setloc` said the next read or seek starts, both
+    /// in sectors from 00:00:00 (the program area starts at 00:02:00), and whether the drive is
+    /// reading or playing.
     position: u32,
     target: Option<u32>,
     reading: bool,
@@ -133,8 +138,8 @@ impl Cdrom {
             (true, ..) => SEEKING,
             (false, reading, playing) => (u8::from(reading) * READING) | (u8::from(playing) * PLAYING),
         };
-        let motor = if self.stopped { 0 } else { MOTOR };
-        busy | motor | if self.shell { OPEN } else { 0 }
+        let motor = if self.stopped || self.lost { 0 } else { MOTOR };
+        busy | motor | (u8::from(self.lost) * SEEK_ERROR) | (u8::from(self.shell) * OPEN)
     }
 
     /// The cycles from a command to its first answer.
@@ -157,10 +162,11 @@ impl Cdrom {
             eprintln!("cdrom: lid {}", if open { "opened" } else { "closed" });
         }
         self.lid_open = open;
+        self.lost = false;
         self.spin = Some(SPIN);
         if open {
             self.halt();
-            self.seeking = 0;
+            (self.seeking, self.seek_header) = (0, false);
             self.shell = true;
             self.pending.clear();
             self.answer(0, ERROR, vec![1, 0x08]);
@@ -238,6 +244,42 @@ impl Cdrom {
         SETTLE + distance * SWEEP / DISC
     }
 
+    /// Where the lead-out starts and where the disc's surface ends, in sectors from 00:00:00.
+    fn lead_out(&self) -> u32 {
+        self.sectors + PREGAP
+    }
+
+    fn end(&self) -> u32 {
+        self.lead_out() + LEAD_OUT
+    }
+
+    /// Whether the seek the last `Setloc` asks goes past the end of the disc.
+    fn off_disc(&self) -> bool {
+        self.target.is_some_and(|target| target >= self.end())
+    }
+
+    /// The seek of a read or a seek command ran past the end of the disc: it ends in an error
+    /// with the seek error bit, once the head has gone (psx-spx: stat+4, 04h), and the motor
+    /// stops. The cycles are those of the seek.
+    fn run_off(&mut self, seek: u64) {
+        self.lost = true;
+        self.answer(seek, ERROR, vec![self.stat() | 1, 0x04]);
+    }
+
+    /// The sector at `at` from 00:00:00 as the drive reads it: the disc's own in the program
+    /// area; before it and after it to the end of the surface, the pregap of the first track and
+    /// the lead-out, a data disc's with headers and a sound disc's silent; nothing past the end.
+    fn sector_at(&self, at: u32, sector: &mut impl FnMut(u32) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        if (PREGAP..self.lead_out()).contains(&at) {
+            return sector(at - PREGAP);
+        }
+        if at >= self.end() {
+            return None;
+        }
+        let next = if at < PREGAP { self.tracks.first() } else { self.tracks.last() };
+        Some(if next.is_some_and(|t| t.audio) { vec![0; RAW] } else { blank(at) })
+    }
+
     fn command(&mut self, command: u8) {
         let parameters = std::mem::take(&mut self.parameters);
         let stat = self.stat();
@@ -261,10 +303,10 @@ impl Cdrom {
                 }
                 self.answer(ack, ACKNOWLEDGE, vec![stat]);
             }
-            // Setloc: minutes, seconds and frames in BCD, from the two seconds of the lead-in.
+            // Setloc: minutes, seconds and frames in BCD, of the whole disc.
             0x02 => {
                 let field = |i: usize| parameters.get(i).copied().map_or(0, bcd);
-                self.target = Some(((field(0) * 60 + field(1)) * 75 + field(2)).saturating_sub(150));
+                self.target = Some((field(0) * 60 + field(1)) * 75 + field(2));
                 self.answer(ack, ACKNOWLEDGE, vec![stat]);
             }
             // Play: from the track named, or from where the head is; a sector's time apart.
@@ -273,8 +315,8 @@ impl Cdrom {
                 match parameters.first().map(|t| bcd(*t)).filter(|t| *t != 0) {
                     Some(number) => {
                         self.target = None;
-                        self.position =
-                            self.tracks.iter().find(|t| u32::from(t.number) == number).or(self.tracks.last()).map_or(0, |t| t.start);
+                        self.position = PREGAP
+                            + self.tracks.iter().find(|t| u32::from(t.number) == number).or(self.tracks.last()).map_or(0, |t| t.start);
                     }
                     None => {
                         self.seek();
@@ -288,23 +330,33 @@ impl Cdrom {
             // pause.
             0x06 | 0x1b => {
                 self.halt();
+                let off = self.off_disc();
                 let seek = self.seek();
-                self.reading = true;
+                self.reading = !off;
                 self.answer(ack, ACKNOWLEDGE, vec![self.stat()]);
+                if off {
+                    self.run_off(seek);
+                } else {
+                    self.next = Some(ack + seek + self.rate());
+                }
                 if seek > 0 {
                     self.seeking = ack + seek;
                 }
-                self.next = Some(ack + seek + self.rate());
             }
             // SeekL, SeekP: an acknowledge, then the end once the head is there; SeekL reads the
             // header of the sector it lands on.
             0x15 | 0x16 => {
                 self.halt();
+                let off = self.off_disc();
                 let seek = self.seek();
                 self.answer(ack, ACKNOWLEDGE, vec![stat]);
-                self.answer(if seek > 0 { seek } else { SECOND }, COMPLETE, vec![self.stat()]);
+                if off {
+                    self.run_off(seek);
+                } else {
+                    self.answer(if seek > 0 { seek } else { SECOND }, COMPLETE, vec![self.stat()]);
+                }
                 self.seeking = ack + seek;
-                self.seek_header = command == 0x15;
+                self.seek_header = command == 0x15 && !off;
             }
             // MotorOn, Stop, Pause, Init, ReadTOC: an acknowledge, then the end; a pause of a
             // read waits for the sectors under way.
@@ -312,13 +364,17 @@ impl Cdrom {
                 let busy = self.reading || self.playing;
                 if matches!(command, 0x08..=0x0a) {
                     self.halt();
-                    self.seeking = 0;
+                    (self.seeking, self.seek_header) = (0, false);
                 }
                 if matches!(command, 0x07 | 0x0a) {
-                    (self.stopped, self.spin) = (false, None);
+                    (self.stopped, self.spin, self.lost) = (false, None, false);
                 }
+                // Init leaves the head at the start of the first track, and reads the header
+                // there unless the drive read none since it was powered on (`cdrom/getloc`).
                 if command == 0x0a {
                     self.mode = MODE_WHOLE;
+                    self.position = PREGAP + self.tracks.first().map_or(0, |t| t.start);
+                    self.seek_header = self.header_read;
                 }
                 self.answer(ack, ACKNOWLEDGE, vec![stat]);
                 self.answer(if command == 0x09 && busy { PAUSE_READING } else { SECOND }, COMPLETE, vec![self.stat()]);
@@ -334,18 +390,31 @@ impl Cdrom {
             }
             // Getparam: the mode and the filter.
             0x0f => self.answer(ack, ACKNOWLEDGE, vec![stat, self.mode, 0, self.filter.0, self.filter.1]),
+            // After a seek past the end of the disc, the commands that ask where the head is or
+            // what the disc holds fail (psx-spx, `cdrom/getloc`).
+            0x10 | 0x11 | 0x13 | 0x14 | 0x1a if self.lost => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
             // GetlocL: the header of the data sector read last; an error before the drive read
             // one, and while the head seeks, which reads no header (psx-spx, `cdrom/getloc`).
             0x10 if !self.header_read || self.seeking > 0 => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
             0x10 => self.answer(ack, ACKNOWLEDGE, self.header.to_vec()),
             // GetlocP: the track, its index, and the head's place in the track and on the disc.
+            // Before the program area it is the first track's pregap, index 00, whose time counts
+            // down to 00:00:00 at its last sector (`cdrom/getloc`); past it the lead-out, track
+            // AAh, index 01, its time counting up from its start (psx-spx).
             0x11 => {
-                let track = self.tracks.iter().rev().find(|t| t.start <= self.position).or(self.tracks.first()).copied();
-                let (number, start) = track.map_or((1, 0), |t| (u32::from(t.number), t.start));
-                let within = self.position.saturating_sub(start);
+                let at = self.position;
+                let (number, index, within) = if at < PREGAP {
+                    (to_bcd(self.tracks.first().map_or(1, |t| t.number).into()), 0, PREGAP - 1 - at)
+                } else if at >= self.lead_out() {
+                    (0xaa, 1, at - self.lead_out())
+                } else {
+                    let lba = at - PREGAP;
+                    let track = self.tracks.iter().rev().find(|t| t.start <= lba).or(self.tracks.first()).copied();
+                    let (number, start) = track.map_or((1, 0), |t| (u32::from(t.number), t.start));
+                    (to_bcd(number), 1, lba.saturating_sub(start))
+                };
                 let relative = [to_bcd(within / 4500), to_bcd(within / 75 % 60), to_bcd(within % 75)];
-                let absolute = address(self.position);
-                self.answer(ack, ACKNOWLEDGE, [&[to_bcd(number), 1][..], &relative, &absolute].concat());
+                self.answer(ack, ACKNOWLEDGE, [&[number, index][..], &relative, &msf(at)].concat());
             }
             // GetTN: the first track and the last.
             0x13 => {
@@ -398,15 +467,13 @@ impl Cdrom {
         if let Some(due) = &mut self.next {
             *due = due.saturating_sub(cycles);
         }
-        if self.seeking > 0 {
-            self.seeking = self.seeking.saturating_sub(cycles);
-            if self.seeking == 0
-                && std::mem::take(&mut self.seek_header)
-                && let Some(raw) = sector(self.position).filter(|raw| raw.len() >= 20 && raw[..12] == SYNC)
-            {
-                self.header.copy_from_slice(&raw[12..20]);
-                self.header_read = true;
-            }
+        self.seeking = self.seeking.saturating_sub(cycles);
+        if self.seeking == 0
+            && std::mem::take(&mut self.seek_header)
+            && let Some(raw) = self.sector_at(self.position, &mut sector).filter(|raw| raw.len() >= 20 && raw[..12] == SYNC)
+        {
+            self.header.copy_from_slice(&raw[12..20]);
+            self.header_read = true;
         }
         if let Some(left) = &mut self.spin {
             *left = left.saturating_sub(cycles);
@@ -426,7 +493,7 @@ impl Cdrom {
         if self.next != Some(0) {
             return false;
         }
-        let Some(raw) = sector(self.position).filter(|raw| raw.len() >= 2352) else {
+        let Some(raw) = self.sector_at(self.position, &mut sector).filter(|raw| raw.len() >= RAW) else {
             self.halt();
             return self.raise(ERROR, vec![self.stat() | 1, 0x04]);
         };
@@ -528,7 +595,8 @@ mod tests {
     use super::*;
 
     fn drive() -> Cdrom {
-        let mut cd = Cdrom { disc: true, sectors: 1000, tracks: vec![Track { number: 1, audio: false, start: 0 }], ..Cdrom::default() };
+        let tracks = vec![Track { number: 1, audio: false, start: 0 }];
+        let mut cd = Cdrom { disc: true, sectors: 1000, tracks, position: PREGAP, ..Cdrom::default() };
         cd.write(0, 1);
         cd.write(2, 0x1f);
         cd.write(0, 0);
@@ -684,6 +752,82 @@ mod tests {
         cd.write(1, 0x14);
         assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         assert_eq!((cd.read(1), cd.read(1), cd.read(1)), (MOTOR, 0x01, 0x00), "track 2 starts at 01:00");
+    }
+
+    /// The interrupt and the bytes of the answer raised, acknowledged.
+    fn take(cd: &mut Cdrom) -> (u8, Vec<u8>) {
+        cd.write(0, 1);
+        let interrupt = cd.read(3) & 7;
+        let bytes = cd.response.drain(..).collect();
+        acknowledge(cd);
+        (interrupt, bytes)
+    }
+
+    /// Sends `command` with `parameters`: its first answer.
+    fn ask(cd: &mut Cdrom, command: u8, parameters: &[u8]) -> (u8, Vec<u8>) {
+        for &parameter in parameters {
+            cd.write(2, parameter);
+        }
+        cd.write(1, command);
+        assert!(cd.advance(ACKNOWLEDGE_INIT, |lba| Some(crate::disc::made(lba))), "command {command:#04x} answers");
+        take(cd)
+    }
+
+    /// A Setloc to `msf` and a SeekL there, to its end: the second answer.
+    fn seek_to(cd: &mut Cdrom, msf: [u8; 3]) -> (u8, Vec<u8>) {
+        assert_eq!(ask(cd, 0x02, &msf).0, ACKNOWLEDGE);
+        assert_eq!(ask(cd, 0x15, &[]).0, ACKNOWLEDGE);
+        assert!(cd.advance(SWEEP * 2, |lba| Some(crate::disc::made(lba))), "the seek ends");
+        take(cd)
+    }
+
+    #[test]
+    fn before_the_program_area_is_the_pregap_with_its_time_counting_down() {
+        let mut cd = drive();
+        assert_eq!(seek_to(&mut cd, [0x00, 0x00, 0x30]), (COMPLETE, vec![MOTOR]));
+        assert_eq!(ask(&mut cd, 0x10, &[]), (ACKNOWLEDGE, vec![0x00, 0x00, 0x30, 2, 0, 0, 0, 0]), "a data track's pregap has headers");
+        assert_eq!(ask(&mut cd, 0x11, &[]), (ACKNOWLEDGE, vec![0x01, 0x00, 0x00, 0x01, 0x44, 0x00, 0x00, 0x30]), "index 00, 1:44 to go");
+        seek_to(&mut cd, [0x00, 0x01, 0x74]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x74], "the last sector of the pregap");
+        // Init brings the head to the start of the track and reads the header there.
+        assert_eq!(ask(&mut cd, 0x0a, &[]).0, ACKNOWLEDGE);
+        assert!(cd.advance(SECOND, |_| None));
+        assert_eq!(take(&mut cd).0, COMPLETE);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        assert_eq!(ask(&mut cd, 0x10, &[]).1[..4], [0x00, 0x02, 0x00, 2]);
+    }
+
+    #[test]
+    fn past_the_program_area_is_the_lead_out_track_aa() {
+        let mut cd = drive();
+        // The lead-out of the thousand sectors starts at 00:15:25.
+        assert_eq!(seek_to(&mut cd, [0x00, 0x16, 0x00]), (COMPLETE, vec![MOTOR]));
+        assert_eq!(ask(&mut cd, 0x10, &[]).1[..4], [0x00, 0x16, 0x00, 2], "a data disc's lead-out has headers");
+        assert_eq!(ask(&mut cd, 0x11, &[]), (ACKNOWLEDGE, vec![0xaa, 0x01, 0x00, 0x00, 0x50, 0x00, 0x16, 0x00]), "fifty sectors in");
+        // The last sector of the program area is still track 1's.
+        seek_to(&mut cd, [0x00, 0x15, 0x24]);
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x13, 0x24, 0x00, 0x15, 0x24]);
+    }
+
+    #[test]
+    fn a_seek_past_the_end_of_the_disc_fails_and_the_drive_loses_its_place() {
+        let mut cd = drive();
+        // The surface ends four minutes after the lead-out starts, at 04:15:25.
+        assert_eq!(seek_to(&mut cd, [0x04, 0x15, 0x24]), (COMPLETE, vec![MOTOR]), "the last sector of the lead-out");
+        assert_eq!(seek_to(&mut cd, [0x04, 0x15, 0x25]), (ERROR, vec![SEEK_ERROR | 1, 0x04]), "the motor stops");
+        assert_eq!(ask(&mut cd, 0x10, &[]), (ERROR, vec![SEEK_ERROR | 1, 0x80]));
+        assert_eq!(ask(&mut cd, 0x11, &[]), (ERROR, vec![SEEK_ERROR | 1, 0x80]));
+        assert_eq!(ask(&mut cd, 0x01, &[]), (ACKNOWLEDGE, vec![SEEK_ERROR]));
+        // A read there fails alike, after its acknowledge.
+        assert_eq!(ask(&mut cd, 0x02, &[0x05, 0x00, 0x00]).0, ACKNOWLEDGE);
+        assert_eq!(ask(&mut cd, 0x06, &[]).0, ACKNOWLEDGE);
+        assert!(cd.advance(SWEEP * 2, |_| None));
+        assert_eq!(take(&mut cd), (ERROR, vec![SEEK_ERROR | 1, 0x04]));
+        // Init finds the disc again.
+        assert_eq!(ask(&mut cd, 0x0a, &[]), (ACKNOWLEDGE, vec![SEEK_ERROR]));
+        assert!(cd.advance(SECOND, |_| None));
+        assert_eq!(take(&mut cd), (COMPLETE, vec![MOTOR]));
+        assert_eq!(ask(&mut cd, 0x11, &[]).1, [0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00]);
     }
 
     #[test]

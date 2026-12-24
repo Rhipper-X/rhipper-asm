@@ -56,11 +56,34 @@ fn frames(text: &str) -> Option<u32> {
     Some((m * 60 + s) * 75 + f)
 }
 
+/// The sectors before the program area: the two seconds of the first track's pregap.
+pub const PREGAP: u32 = 150;
+
+/// The sectors of the lead-out a drive finds past the program area, to the end of the disc's
+/// surface. The standard asks 90 seconds at least, and a disc's runs as far as it was pressed or
+/// written: the console's disc of ps1-tests' `cdrom/getloc` reads lead-out at 3:34 past its start
+/// and nothing at 4:05. Four minutes, a length inside that.
+pub const LEAD_OUT: u32 = 4 * 60 * 75;
+
 /// A sector's number as the minutes, seconds and frames of its address, in BCD.
 pub fn address(lba: u32) -> [u8; 3] {
-    let at = lba + 150;
-    let bcd = |v: u32| ((v / 10) << 4 | v % 10) as u8;
+    msf(lba + PREGAP)
+}
+
+/// A place on the disc, in sectors from 00:00:00, as minutes, seconds and frames in BCD.
+pub fn msf(at: u32) -> [u8; 3] {
+    let bcd = |v: u32| (((v / 10) << 4) | (v % 10)) as u8;
     [bcd(at / 4500), bcd(at / 75 % 60), bcd(at % 75)]
+}
+
+/// The sector at `at`, in sectors from 00:00:00, of a data disc's pregap or lead-out: a mode 2
+/// sector of zeros with its address, whose header the console reads in both (`cdrom/getloc`).
+pub fn blank(at: u32) -> Vec<u8> {
+    let mut raw = vec![0u8; RAW];
+    raw[..12].copy_from_slice(&SYNC);
+    raw[12..15].copy_from_slice(&msf(at));
+    raw[15] = 2;
+    raw
 }
 
 /// The sector `lba` of a disc made for a run, never read off one: a whole mode 2 data sector,
