@@ -55,9 +55,39 @@ struct Shade {
     /// The texel's colour as it is, not multiplied by the primitive's.
     raw: bool,
     semi: bool,
-    /// The colour varies over the primitive, which is when the GPU dithers.
+    /// The colour varies over the primitive.
     shaded: bool,
+    /// The GPU dithers the pixels while the drawing mode asks it to: a line's, a shaded
+    /// polygon's and a polygon's whose texels the colour scales, never a rectangle's.
+    dither: bool,
     clut: u16,
+}
+
+/// An attribute of a triangle's vertices as the GPU steps it over the pixels: 8.24 fixed point,
+/// from the leftmost vertex's value and half a step, by slopes cut to twelve fraction bits. It
+/// wraps where the hardware's does, past 255.
+#[derive(Debug, Clone, Copy)]
+struct Plane {
+    origin: (i32, i32),
+    at: u32,
+    dx: u32,
+    dy: u32,
+}
+
+impl Plane {
+    /// The plane through `values` at the vertices `p`, whose doubled area is `denominator`, taken
+    /// from the vertex `core`.
+    fn new(p: [(i32, i32); 3], denominator: i64, core: usize, values: [i32; 3]) -> Self {
+        let cross = |a: [i64; 3], b: [i64; 3]| (a[1] - a[0]) * (b[2] - b[1]) - (a[2] - a[1]) * (b[1] - b[0]);
+        let (xs, ys, vs) = (p.map(|p| i64::from(p.0)), p.map(|p| i64::from(p.1)), values.map(i64::from));
+        let slope = |numerator: i64| ((numerator * 4096 / denominator) as u32) << 12;
+        Self { origin: p[core], at: ((values[core] as u32) << 24) + (1 << 23), dx: slope(cross(vs, ys)), dy: slope(cross(xs, vs)) }
+    }
+
+    fn at(&self, x: i32, y: i32) -> i32 {
+        let step = |slope: u32, by: i32| slope.wrapping_mul(by as u32);
+        (self.at.wrapping_add(step(self.dx, x - self.origin.0)).wrapping_add(step(self.dy, y - self.origin.1)) >> 24) as i32
+    }
 }
 
 /// A copy between the processor and the video memory in flight: the rectangle and the pixel the
@@ -412,7 +442,10 @@ impl Gpu {
         let count = if quad { 4 } else { 3 };
         let mut vertices = [Vertex::default(); 4];
         let mut at = 0;
-        let mut shade = Shade { textured, raw: textured && command & 0x01 != 0, semi: command & 0x02 != 0, shaded: gouraud, clut: 0 };
+        let raw = textured && command & 0x01 != 0;
+        // A raw texel is stored as it is, whatever the shading says.
+        let dither = if textured { !raw } else { gouraud };
+        let mut shade = Shade { textured, raw, semi: command & 0x02 != 0, shaded: gouraud, dither, clut: 0 };
         for (i, vertex) in vertices.iter_mut().enumerate().take(count) {
             let rgb = if i == 0 || gouraud {
                 at += 1;
@@ -458,8 +491,14 @@ impl Gpu {
             _ => (16, 16),
         };
         let corner = self.vertex(w[1], rgb_of(w[0]), uv);
-        let shade =
-            Shade { textured, raw: textured && command & 0x01 != 0, semi: command & 0x02 != 0, shaded: false, clut: (uv >> 16) as u16 };
+        let shade = Shade {
+            textured,
+            raw: textured && command & 0x01 != 0,
+            semi: command & 0x02 != 0,
+            shaded: false,
+            dither: false,
+            clut: (uv >> 16) as u16,
+        };
         // The flip bits of `GP0(E1)` turn a rectangle's texture, and no other primitive's: a
         // flipped axis counts its coordinate down, and across from the odd one of its pair.
         let (flip_x, flip_y) = (self.mode & 0x1000 != 0, self.mode & 0x2000 != 0);
@@ -480,29 +519,71 @@ impl Gpu {
         if span(|v| v.x) > 1023 || span(|v| v.y) > 511 {
             return;
         }
+        let p = [(v[0].x, v[0].y), (v[1].x, v[1].y), (v[2].x, v[2].y)];
+        // A triangle with no area draws nothing, whatever rows it spans.
+        let denominator = i64::from(p[1].0 - p[0].0) * i64::from(p[2].1 - p[1].1) - i64::from(p[2].0 - p[1].0) * i64::from(p[1].1 - p[0].1);
+        if denominator == 0 {
+            return;
+        }
+        let core = raster::leftmost(p);
+        let plane = |value: fn(&Vertex) -> i32| Plane::new(p, denominator, core, [value(&v[0]), value(&v[1]), value(&v[2])]);
+        let rgb = [plane(|v| v.rgb[0]), plane(|v| v.rgb[1]), plane(|v| v.rgb[2])];
+        let uv = [plane(|v| v.uv[0]), plane(|v| v.uv[1])];
         let mut pixels = Vec::new();
-        raster::triangle([(v[0].x, v[0].y), (v[1].x, v[1].y), (v[2].x, v[2].y)], 0, self.area, |x, y, weights| {
-            let channel = |c: usize| weights.int([v[0].rgb[c], v[1].rgb[c], v[2].rgb[c]]);
-            let texel = |c: usize| weights.int([v[0].uv[c], v[1].uv[c], v[2].uv[c]]);
-            let rgb = if shade.shaded { [channel(0), channel(1), channel(2)] } else { v[0].rgb };
-            let uv = if shade.textured { [texel(0), texel(1)] } else { [0, 0] };
-            pixels.push((x, y, rgb, uv));
+        raster::scanlines(p, self.area, |x, y| {
+            let colour = if shade.shaded { rgb.map(|c| c.at(x, y)) } else { v[0].rgb };
+            let texel = if shade.textured { uv.map(|c| c.at(x, y)) } else { [0, 0] };
+            pixels.push((x, y, colour, texel));
         });
         for (x, y, rgb, uv) in pixels {
             self.pixel(x, y, rgb, uv, shade);
         }
     }
 
+    /// A line as the GPU steps it: from its left end, in 32.32 fixed point along both axes and
+    /// in 20.12 along the colours, both ends drawn.
     fn draw_line(&mut self, a: Vertex, b: Vertex, semi: bool, gouraud: bool) {
-        if (a.x - b.x).abs() > 1023 || (a.y - b.y).abs() > 511 {
+        let (width, height) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+        if width > 1023 || height > 511 {
             return;
         }
-        let shade = Shade { semi, shaded: gouraud, ..Shade::default() };
+        let steps = width.max(height);
+        let (a, b) = if a.x >= b.x && steps > 0 { (b, a) } else { (a, b) };
+        // A line dithers flat or shaded, as the console's picture shows.
+        let shade = Shade { semi, shaded: gouraud, dither: true, ..Shade::default() };
+        // Each axis's step rounds away from zero; a dot does not step.
+        let step = |d: i32| {
+            if steps == 0 {
+                return 0;
+            }
+            let mut d = i64::from(d) << 32;
+            if d < 0 {
+                d -= i64::from(steps) - 1;
+            } else if d > 0 {
+                d += i64::from(steps) - 1;
+            }
+            d / i64::from(steps)
+        };
+        let (step_x, step_y) = (step(b.x - a.x), step(b.y - a.y));
+        let step_rgb = [0, 1, 2].map(|c| if steps == 0 { 0 } else { ((b.rgb[c] - a.rgb[c]) << 12) / steps });
+        let mut x = ((i64::from(a.x) << 32) | (1 << 31)) - 1024;
+        let mut y = (i64::from(a.y) << 32) | (1 << 31);
+        if step_y < 0 {
+            y -= 1024;
+        }
+        let mut rgb = a.rgb.map(|c| (c << 12) | (1 << 11));
         let mut pixels = Vec::new();
-        raster::line((a.x, a.y), (b.x, b.y), self.area, |x, y, step, steps| {
-            let channel = |c: usize| a.rgb[c] + (b.rgb[c] - a.rgb[c]) * step / steps;
-            pixels.push((x, y, if gouraud { [channel(0), channel(1), channel(2)] } else { a.rgb }));
-        });
+        for _ in 0..=steps {
+            let (px, py) = (((x >> 32) & 2047) as i32, ((y >> 32) & 2047) as i32);
+            if self.area.holds(px, py) {
+                pixels.push((px, py, if gouraud { rgb.map(|c| (c >> 12) & 0xff) } else { a.rgb }));
+            }
+            x += step_x;
+            y += step_y;
+            for (c, d) in rgb.iter_mut().zip(step_rgb) {
+                *c = c.wrapping_add(d);
+            }
+        }
         for (x, y, rgb) in pixels {
             self.pixel(x, y, rgb, [0, 0], shade);
         }
@@ -538,11 +619,7 @@ impl Gpu {
         if self.check_mask && behind & 0x8000 != 0 {
             return;
         }
-        let dither = if self.mode & 0x200 != 0 && (shade.shaded || (shade.textured && !shade.raw)) {
-            DITHER[(y & 3) as usize][(x & 3) as usize]
-        } else {
-            0
-        };
+        let dither = if self.mode & 0x200 != 0 && shade.dither { DITHER[(y & 3) as usize][(x & 3) as usize] } else { 0 };
         let (mut colour, mut blend, mut mask) = ([0i32; 3], shade.semi, false);
         if shade.textured {
             let texel = self.texel(uv, shade.clut);
@@ -686,7 +763,42 @@ mod tests {
         }
         assert_eq!(at(&gpu, 0, 0), 0x001f, "red at the first corner");
         let middle = at(&gpu, 32, 0);
-        assert_eq!((middle & 0x1f, (middle >> 5) & 0x1f), (15, 15), "half red, half green along the top");
+        // 255.5 less 32 steps of 255/64 is 128: the GPU starts half a step up.
+        assert_eq!((middle & 0x1f, (middle >> 5) & 0x1f), (16, 16), "half red, half green along the top");
+        assert_ne!(at(&gpu, 63, 0), 0, "the top row reaches the right vertex's column less one");
+        assert_eq!(at(&gpu, 64, 0), 0);
+    }
+
+    #[test]
+    fn a_rectangle_is_never_dithered_and_a_flat_line_is() {
+        let mut gpu = gpu();
+        gpu.gp0(0xe100_0200);
+        // A 15-bit texel of 16 in each channel at page (64, 0), scaled by 0x81: 16 * 129 >> 4 is
+        // 129, which a dither of -4 would take down a step.
+        for word in [0xa000_0000, 0x0000_0040, 0x0001_0001, 0x0000_4210] {
+            gpu.gp0(word);
+        }
+        gpu.gp0(0xe100_0201);
+        for word in [0x6481_8181, 0x0000_0000, 0x0000_0000, 0x0001_0001] {
+            gpu.gp0(word);
+        }
+        assert_eq!(at(&gpu, 0, 0), 0x4210);
+        gpu.gp0(0xe100_0200);
+        for word in [0x4081_8181, 0x0000_0000, 0x0000_0001] {
+            gpu.gp0(word);
+        }
+        assert_eq!(at(&gpu, 0, 0) & 0x1f, 15, "129 less 4 is 125, a step down");
+    }
+
+    #[test]
+    fn a_line_steps_from_its_left_end() {
+        let mut gpu = gpu();
+        // From (4, 0) back to (0, 1): drawn from (0, 1), the half row falls at x 2.
+        for word in [0x40ff_ffff, 0x0000_0004, 0x0001_0000] {
+            gpu.gp0(word);
+        }
+        let row = |gpu: &Gpu, y: usize| (0..5).filter(|&x| at(gpu, x, y) != 0).collect::<Vec<_>>();
+        assert_eq!((row(&gpu, 0), row(&gpu, 1)), (vec![2, 3, 4], vec![0, 1]));
     }
 
     #[test]

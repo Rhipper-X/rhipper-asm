@@ -3,10 +3,11 @@
 //! format, its blending, its tests) is the console's: a console hands a closure that takes each
 //! covered pixel with its weights and does the rest.
 //!
-//! It is the reference renderer, exact and slow: one edge function per pixel, no spans, no
-//! threads. Positions carry `sub` fractional bits (none on the first PlayStation, four on the
-//! second), and a pixel is covered when its sample point is inside by the top-left rule, so two
-//! triangles that share an edge draw each pixel of it once.
+//! It is the reference renderer, exact and slow, with no threads. The second PlayStation's
+//! triangles take one edge function per pixel: positions carry four fractional bits, and a pixel
+//! is covered when its sample point is inside by the top-left rule, so two triangles that share
+//! an edge draw each pixel of it once. The first PlayStation's walk their edges a row at a time
+//! in fixed point (`scanlines`), whose rounding is the console's.
 
 /// A rectangle of pixels, its right and bottom edges outside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,99 @@ pub fn triangle(mut p: [(i32, i32); 3], sub: u32, clip: Rect, mut plot: impl FnM
     }
 }
 
+/// The vertex the first PlayStation's GPU takes a triangle's colours and texture coordinates
+/// from: the leftmost, of two at the same column the later, though the first keeps a tie with
+/// the last.
+pub fn leftmost(p: [(i32, i32); 3]) -> usize {
+    if p[1].0 <= p[0].0 {
+        if p[2].0 <= p[1].0 { 2 } else { 1 }
+    } else if p[2].0 < p[0].0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// A whole pixel as 32.32 fixed point, a hair short of the next: where an edge starts.
+fn edge_start(x: i32) -> i64 {
+    (i64::from(x) << 32) + (1 << 32) - (1 << 11)
+}
+
+/// How far an edge moves in x a row, in 32.32 fixed point, rounded away from zero.
+fn edge_step(dx: i32, dy: i32) -> i64 {
+    let mut d = i64::from(dx) << 32;
+    if d < 0 {
+        d -= i64::from(dy) - 1;
+    } else if d > 0 {
+        d += i64::from(dy) - 1;
+    }
+    d / i64::from(dy)
+}
+
+/// Calls `plot` for every pixel of `clip` the triangle `p` covers as the first PlayStation's GPU
+/// walks it: the vertices sorted by row, the edges stepped a row at a time by their slopes in
+/// fixed point, each row from its left edge up to its right one. A half whose leftmost vertex is
+/// at its bottom is walked upward from there, which rounds its edges otherwise.
+pub fn scanlines(p: [(i32, i32); 3], clip: Rect, mut plot: impl FnMut(i32, i32)) {
+    let mut v = p;
+    // The leftmost vertex as one bit of three, which follows it through the sort.
+    let mut core = 1u32 << leftmost(p);
+    for i in [1, 0, 1] {
+        if v[i + 1].1 < v[i].1 {
+            v.swap(i, i + 1);
+            let pair = (core >> i) & 3;
+            core = (core & !(3 << i)) | (((pair >> 1) | ((pair & 1) << 1)) << i);
+        }
+    }
+    let core = core.trailing_zeros();
+    if v[0].1 == v[2].1 {
+        return;
+    }
+    let long = edge_step(v[2].0 - v[0].0, v[2].1 - v[0].1);
+    let (upper, right_facing) = if v[1].1 == v[0].1 {
+        (0, v[1].0 > v[0].0)
+    } else {
+        let upper = edge_step(v[1].0 - v[0].0, v[1].1 - v[0].1);
+        (upper, upper > long)
+    };
+    let lower = if v[2].1 == v[1].1 { 0 } else { edge_step(v[2].0 - v[1].0, v[2].1 - v[1].1) };
+    let long_at = |y: i32| edge_start(v[0].0) + i64::from(y - v[0].1) * long;
+    let mut row = |y: i32, short: i64, base: i64| {
+        let (left, right) = if right_facing { (base, short) } else { (short, base) };
+        if y < clip.top || y >= clip.bottom {
+            return;
+        }
+        for x in ((left >> 32) as i32).max(clip.left)..((right >> 32) as i32).min(clip.right) {
+            plot(x, y);
+        }
+    };
+    // Each half: the row it starts at, the row it ends before or after, which way it goes, and
+    // its short edge's start and step.
+    let halves = [
+        if core == 0 { (v[0].1, v[1].1, false, v[0].0) } else { (v[1].1, v[0].1, true, v[1].0) },
+        if core == 2 { (v[2].1, v[1].1, true, v[2].0) } else { (v[1].1, v[2].1, false, v[1].0) },
+    ];
+    for ((from, to, upward, x), step) in halves.into_iter().zip([upper, lower]) {
+        let (mut short, mut long_x) = (edge_start(x), long_at(from));
+        let mut y = from;
+        if upward {
+            while y > to {
+                y -= 1;
+                short -= step;
+                long_x -= long;
+                row(y, short, long_x);
+            }
+        } else {
+            while y < to {
+                row(y, short, long_x);
+                y += 1;
+                short += step;
+                long_x += long;
+            }
+        }
+    }
+}
+
 /// Calls `plot` for every pixel of `clip` on the line from `a` to `b`, both ends drawn, with how
 /// far along the pixel lies: `step` of `steps`. The ends are whole pixels.
 pub fn line(a: (i32, i32), b: (i32, i32), clip: Rect, mut plot: impl FnMut(i32, i32, i32, i32)) {
@@ -162,6 +256,26 @@ mod tests {
         let got = covered([(0, 0), (4, 0), (0, 4)], 0);
         let expected: Vec<(i32, i32)> = (0..4).flat_map(|y| (0..4 - y).map(move |x| (x, y))).collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn a_walked_triangle_leaves_its_right_and_bottom_edges_out() {
+        let mut got = Vec::new();
+        scanlines([(0, 0), (4, 0), (0, 4)], ALL, |x, y| got.push((x, y)));
+        let expected: Vec<(i32, i32)> = (0..4).flat_map(|y| (0..4 - y).map(move |x| (x, y))).collect();
+        assert_eq!(got, expected);
+        // Its leftmost vertex at the bottom: the half is walked upward, and draws the same rows.
+        let mut up = Vec::new();
+        scanlines([(4, 0), (4, 4), (0, 4)], ALL, |x, y| up.push((x, y)));
+        up.sort_by_key(|&(x, y)| (y, x));
+        assert_eq!(up, [(3, 1), (2, 2), (3, 2), (1, 3), (2, 3), (3, 3)]);
+    }
+
+    #[test]
+    fn the_leftmost_vertex_breaks_ties_as_the_gpu_does() {
+        assert_eq!(leftmost([(0, 0), (0, 5), (3, 3)]), 1);
+        assert_eq!(leftmost([(0, 0), (2, 5), (0, 3)]), 0);
+        assert_eq!(leftmost([(4, 0), (2, 5), (2, 3)]), 2);
     }
 
     #[test]
