@@ -130,19 +130,140 @@ pub mod stats {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    static RUNS: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
+    /// Why the processor ran the code at an address and no compiled function did.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Why {
+        /// Code the program put in RAM as it ran, which no program the port was made with has
+        /// there.
+        Loaded,
+        /// A lifted function the program wrote over: its entry, or code of it whose bytes are
+        /// no longer the ones it was lifted from.
+        Patched,
+        /// The middle of a lifted function, where a jump or a return came in.
+        Middle,
+        /// Code of a program the port was made with that no lifted function starts or holds.
+        Unfound,
+        /// A lifted function as it was lifted, which the processor ran all the same: the code an
+        /// exception's handler runs from, which the processor takes wherever it lies.
+        Taken,
+    }
 
-    fn on() -> bool {
+    impl Why {
+        pub fn name(self) -> &'static str {
+            match self {
+                Why::Loaded => "loaded at run time",
+                Why::Patched => "patched",
+                Why::Middle => "entered in the middle",
+                Why::Unfound => "never found",
+                Why::Taken => "an exception's, compiled",
+            }
+        }
+    }
+
+    /// A program the port was made with that lies at an address, as the RAM has it there.
+    pub struct There<'a> {
+        pub part: &'a crate::Resident,
+        /// The RAM holds the bytes the function starting there was lifted from (and holds no
+        /// function's bytes to check where none starts).
+        pub holds: bool,
+        /// The RAM's word at the address is the program's.
+        pub same: bool,
+    }
+
+    /// Why the code at `at` (the address it was lifted at) was the processor's, by the programs
+    /// the port was made with that lie there and, where none does, `image`: whether a lifted
+    /// function of the image starts at `at`, when the image's code holds it. The image keeps no
+    /// ranges of its functions, so an address in it no function starts at is never found.
+    pub fn why(there: &[There<'_>], image: Option<bool>, at: u64) -> Why {
+        let inside = |part: &crate::Resident| part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at));
+        for there in there {
+            if there.part.functions.contains_key(&at) {
+                return if there.holds && there.same { Why::Taken } else { Why::Patched };
+            }
+        }
+        for there in there {
+            match (inside(there.part), there.same) {
+                (true, true) => return Why::Middle,
+                (true, false) => return Why::Patched,
+                (false, _) => {}
+            }
+        }
+        match (there.iter().any(|there| there.same), image) {
+            (true, _) | (false, Some(false)) => Why::Unfound,
+            (false, Some(true)) => Why::Taken,
+            (false, None) => Why::Loaded,
+        }
+    }
+
+    /// What `--stats` counts of the processor: the instructions it ran from each address a run
+    /// of it started at, why the code there was the processor's, and the crossings between it
+    /// and the compiled code.
+    #[derive(Clone, Default)]
+    pub struct Counts {
+        runs: HashMap<u32, u64>,
+        why: HashMap<u32, Why>,
+        /// Into the processor from compiled code, and out of it into compiled code.
+        pub crossings: [u64; 2],
+    }
+
+    impl Counts {
+        /// A run of the processor starts at `entry`, the code there the processor's for `why`.
+        pub fn start(&mut self, entry: u32, why: Why) {
+            self.why.insert(entry, why);
+        }
+
+        /// The run that started at `entry` ran `instructions` more.
+        pub fn add(&mut self, entry: u32, instructions: u64) {
+            *self.runs.entry(entry).or_default() += instructions;
+        }
+
+        /// Compiled code handed control to the processor (`into`), or the processor to it.
+        pub fn cross(&mut self, into: bool) {
+            self.crossings[usize::from(!into)] += 1;
+        }
+
+        /// The processor's instructions in all, and the `most` addresses its runs started at
+        /// that hold the most of them, most first, each with why the code there was its own.
+        pub fn report(&self, most: usize) -> (u64, Vec<(u32, u64, Option<Why>)>) {
+            let total = self.runs.values().sum();
+            let mut entries: Vec<(u32, u64, Option<Why>)> =
+                self.runs.iter().map(|(&entry, &count)| (entry, count, self.why.get(&entry).copied())).collect();
+            entries.sort_by_key(|&(entry, count, _)| (std::cmp::Reverse(count), entry));
+            entries.truncate(most);
+            (total, entries)
+        }
+    }
+
+    static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
+
+    pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("RA_RUN_STATS").is_some())
     }
 
-    pub(super) fn add(entry: u32, instructions: u64) {
+    fn count(what: impl FnOnce(&mut Counts)) {
         if on()
-            && let Ok(mut runs) = RUNS.lock()
+            && let Ok(mut counts) = COUNTS.lock()
         {
-            *runs.get_or_insert_with(HashMap::new).entry(entry).or_default() += instructions;
+            what(counts.get_or_insert_with(Counts::default));
         }
+    }
+
+    pub(super) fn add(entry: u32, instructions: u64) {
+        count(|counts| counts.add(entry, instructions));
+    }
+
+    pub(super) fn start(entry: u32, why: Why) {
+        count(|counts| counts.start(entry, why));
+    }
+
+    pub(super) fn cross(into: bool) {
+        count(|counts| counts.cross(into));
+    }
+
+    /// What the run counted so far.
+    pub fn counts() -> Counts {
+        COUNTS.lock().ok().and_then(|counts| counts.clone()).unwrap_or_default()
     }
 
     static TRAIL: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -254,12 +375,8 @@ pub mod stats {
 
     /// The processor's instructions in all, and the entries it ran the most from, most first.
     pub fn report(most: usize) -> (u64, Vec<(u32, u64)>) {
-        let runs = RUNS.lock().ok().and_then(|runs| runs.clone()).unwrap_or_default();
-        let total = runs.values().sum();
-        let mut entries: Vec<(u32, u64)> = runs.into_iter().collect();
-        entries.sort_by_key(|&(entry, count)| (std::cmp::Reverse(count), entry));
-        entries.truncate(most);
-        (total, entries)
+        let (total, entries) = counts().report(most);
+        (total, entries.into_iter().map(|(entry, count, _)| (entry, count)).collect())
     }
 }
 
@@ -492,6 +609,28 @@ impl Runtime<'_> {
         displaced.map_or_else(|| over.into_iter().filter(|part| part.tag == 0).collect(), |part| vec![part])
     }
 
+    /// Why the code at `target` is the processor's and no compiled function's, by the address it
+    /// was lifted at, as [`Self::psx_lifted`] folds it.
+    fn psx_why(&self, vm: &mut Vm<'_>, target: u32) -> stats::Why {
+        let physical = u64::from(target) & 0x1fff_ffff;
+        let at = match target >> 29 {
+            0 | 4 | 5 if physical < 0x80_0000 => 0x8000_0000 | (physical & 0x1f_ffff),
+            0 | 4 | 5 if (0x1fc0_0000..0x1fc8_0000).contains(&physical) => 0xa000_0000 | physical,
+            _ => u64::from(target),
+        };
+        let mut there = Vec::new();
+        for part in Self::psx_residents(self.lifted, vm, at) {
+            let from = (at - part.start) as usize;
+            let same = part.bytes.get(from..from + 4).is_some_and(|bytes| vm.memory.read_vec(at, 4).is_ok_and(|now| now == bytes));
+            let holds = part.holds(at, |start, len| vm.memory.read_vec(start, len).ok());
+            there.push(stats::There { part, holds, same });
+        }
+        let base = self.image.image_base() & 0x1fff_ffff;
+        let in_image = there.is_empty() && (at & 0x1fff_ffff).wrapping_sub(base) < u64::from(self.image.size_of_image());
+        let image = in_image.then(|| matches!(vm.symbol_at(at), Some(Symbol::Function(_))));
+        stats::why(&there, image, at)
+    }
+
     /// The run of a kernel from its first frame: the lifted function `name`, or the code at
     /// `entry`, and then the processor wherever a handler left an exception for.
     pub(super) fn psx_boot(&mut self, vm: &mut Vm<'_>, state: u64, name: Option<&str>, entry: u32) -> Result<(), Stop> {
@@ -540,6 +679,7 @@ impl Runtime<'_> {
             eprintln!("> the processor at {target:#x}");
         }
         let link = vm.memory.read_u64(state + 8 * 31)? as u32;
+        stats::cross(true);
         let returned = self.r3000_run(vm, state, target, Frame::Function)?;
         // A function of a kernel returns where it was called from, or leaves through a jump
         // buffer for where the buffer was filled: the lifted frames up to there are left as
@@ -713,6 +853,10 @@ impl Runtime<'_> {
         let mut slot = false;
         let mut count = 0u64;
         let kernel = self.processor()?.kernel;
+        if stats::on() {
+            let why = self.psx_why(vm, entry);
+            stats::start(entry, why);
+        }
         loop {
             if !slot {
                 if let Some(arrival) = arrived.take()
@@ -875,6 +1019,7 @@ impl Runtime<'_> {
                 return Ok(None);
             }
             self.r3000_flush(vm, state, cpu)?;
+            stats::cross(false);
             let called = vm.call_named(self, &name, vec![Value::Int(u128::from(state))]);
             ra_asm_platform::profile::phase(2);
             called?;
@@ -1092,6 +1237,7 @@ impl Runtime<'_> {
     pub(super) fn psx_raised(&mut self, vm: &mut Vm<'_>, state: u64, code: u32, address: u32) -> Result<(), Stop> {
         let slot = code & 0x100 != 0;
         let returns = if slot { [None, None] } else { [Some(address.wrapping_add(4)), None] };
+        stats::cross(true);
         self.psx_exception(vm, state, code & (UNIT | CODE), address, slot, returns).map(|_| ())
     }
 
@@ -1168,6 +1314,7 @@ impl Runtime<'_> {
         if !start && from != Some(to.wrapping_sub(4)) && branch(vm, to)? {
             return Ok(());
         }
+        stats::cross(true);
         self.psx_exception(vm, state, INTERRUPT, to as u32, false, [Some(to as u32), None]).map(|_| ())
     }
 
@@ -1553,3 +1700,6 @@ impl Runtime<'_> {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests;

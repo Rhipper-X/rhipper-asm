@@ -268,7 +268,7 @@ The port of a console's program.
   --pad <F>:<BUTTONS> Hold these buttons from frame F on (headless): `300:start`, `360:none`
   --wav <FILE>        Write the run's sound there (headless)
   --entries <FILE>    Write the entries of the functions the run called and had no lift of
-  --stats             Say how many instructions ran and how fast as the run ends";
+  --stats             Say how many instructions ran, how fast and where, as the run ends";
 
 fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
     let mut out = Arguments {
@@ -419,7 +419,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     }
     HOST.store(port.host, std::sync::atomic::Ordering::Relaxed);
     let _ = IMPORTS.set(imports);
-    if arguments.entries.is_some() {
+    if arguments.entries.is_some() || arguments.stats {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var("RA_RUN_STATS", "1") };
     }
@@ -452,12 +452,27 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
                 seconds - draw - sound - show
             );
         }
-        // With `RA_RUN_STATS` set, what of them no compiled function ran.
-        let (processor, entries) = ra_asm_lift::run::processor_stats::report(24);
+        // Where the instructions went, by count: the compiled code's and the processor's, the
+        // addresses the processor's runs started at that hold the most of its, each with why no
+        // compiled function ran it, and the crossings between the two.
+        let counts = ra_asm_lift::run::processor_stats::counts();
+        let (processor, entries) = counts.report(20);
+        let [into, out] = counts.crossings;
+        #[allow(clippy::cast_precision_loss)]
+        let processor_percent = 100.0 * processor as f64 / outcome.steps.max(1) as f64;
+        eprintln!(
+            "ra: of {} instructions, {} compiled and {processor} by the processor ({:.1}%); {into} crossings into the processor, {out} out",
+            outcome.steps,
+            outcome.steps.saturating_sub(processor),
+            processor_percent
+        );
         if processor != 0 {
-            eprintln!("ra: {processor} instructions were the processor's, from code no lifted function has; the most from:");
-            for (entry, count) in entries {
-                eprintln!("ra:   {entry:#010x} {count}");
+            eprintln!("ra: the processor's the most from:");
+            for (entry, count, why) in entries {
+                let why = why.map_or("?", ra_asm_lift::run::processor_stats::Why::name);
+                #[allow(clippy::cast_precision_loss)]
+                let percent = 100.0 * count as f64 / processor as f64;
+                eprintln!("ra:   {entry:#010x} {count} ({percent:.1}%) {why}");
             }
             eprintln!("ra: where it stood the most at the end:");
             for (pc, count) in ra_asm_lift::run::processor_stats::samples(40) {
