@@ -41,6 +41,67 @@ struct Voice {
     out: i32,
 }
 
+/// A volume as the hardware holds it: its level now, `-0x8000..=0x7fff`, which a sweep moves a
+/// step at a time toward its end, and the counter that times the steps.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sweep {
+    level: i32,
+    counter: u32,
+}
+
+impl Sweep {
+    /// One sample's step by the volume register: a fixed volume is taken as written, a sweep
+    /// moves linearly or exponentially, up or down, with the phase bit turning its step's sign,
+    /// as the hardware's envelope formula has it.
+    fn step(&mut self, register: u16) {
+        if register & 0x8000 == 0 {
+            self.level = i32::from((register << 1).cast_signed());
+            self.counter = 0;
+            return;
+        }
+        let exponential = register & 0x4000 != 0;
+        let decreasing = register & 0x2000 != 0;
+        let negative = register & 0x1000 != 0;
+        let shift = u32::from((register >> 2) & 0x1f);
+        let mut step = 7 - i32::from(register & 3);
+        if decreasing != negative {
+            step = !step;
+        }
+        step <<= 11u32.saturating_sub(shift);
+        let mut increment = 0x8000u32 >> shift.saturating_sub(11);
+        if exponential && !decreasing && self.level > 0x6000 {
+            // The exponential rise is a slower linear one above three quarters.
+            if shift < 10 {
+                step >>= 2;
+            } else if shift >= 11 {
+                increment >>= 2;
+            } else {
+                step >>= 1;
+                increment >>= 1;
+            }
+        } else if exponential && decreasing {
+            step = step * self.level / 0x8000;
+        }
+        // The slowest rate of all never steps.
+        if register & 0x7f != 0x7f {
+            increment = increment.max(1);
+        }
+        self.counter += increment;
+        if self.counter & 0x8000 == 0 {
+            return;
+        }
+        self.counter = 0;
+        let level = self.level + step;
+        self.level = if decreasing && negative {
+            level.clamp(-0x8000, 0)
+        } else if decreasing {
+            level.max(0)
+        } else {
+            level.clamp(-0x8000, 0x7fff)
+        };
+    }
+}
+
 pub struct Spu {
     ram: Vec<u8>,
     /// The registers as written, a sixteen-bit word each, from `0x1f801c00`.
@@ -65,6 +126,9 @@ pub struct Spu {
     /// timer that clocks it.
     noise_level: u16,
     noise_timer: i32,
+    /// The volumes now, a left and a right for each voice and for the mix, which a sweep moves.
+    volumes: [[Sweep; 2]; VOICES],
+    main_volume: [Sweep; 2],
 }
 
 impl Default for Spu {
@@ -94,6 +158,9 @@ const CONTROL: usize = 0x1aa;
 /// The volume of the drive's sound, a side each.
 const CD_VOLUME: usize = 0x1b0;
 const STATUS: usize = 0x1ae;
+/// The volumes now, under their sweeps: the mix's, a side each, and the voices', two a voice.
+const MAIN_VOLUME_NOW: usize = 0x1b8;
+const VOLUME_NOW: usize = 0x200;
 
 impl Spu {
     pub fn new() -> Self {
@@ -111,6 +178,8 @@ impl Spu {
             reverb_at: 0,
             noise_level: 0,
             noise_timer: 0,
+            volumes: [[Sweep::default(); 2]; VOICES],
+            main_volume: [Sweep::default(); 2],
         }
     }
 
@@ -129,6 +198,8 @@ impl Spu {
             STATUS => self.regs[CONTROL / 2] & 0x3f,
             o if o < VOICES * 0x10 && o & 0xf == 0xc => self.voices[o >> 4].level as u16,
             o if o < VOICES * 0x10 && o & 0xf == 0xe => (self.voices[o >> 4].repeat / 8) as u16,
+            o if o == MAIN_VOLUME_NOW || o == MAIN_VOLUME_NOW + 2 => self.main_volume[(o - MAIN_VOLUME_NOW) / 2].level as u16,
+            o if (VOLUME_NOW..VOLUME_NOW + VOICES * 4).contains(&o) => self.volumes[(o - VOLUME_NOW) / 4][(o & 2) / 2].level as u16,
             _ => self.regs[offset / 2],
         }
     }
@@ -203,6 +274,15 @@ impl Spu {
         let mut sum = [0i32; 2];
         let mut echoed = [0i32; 2];
         let echo = self.flags(REVERB_ON);
+        // A volume written this sample is applied from it on, and a sweep steps every sample.
+        for (n, sides) in self.volumes.iter_mut().enumerate() {
+            for (side, sweep) in sides.iter_mut().enumerate() {
+                sweep.step(self.regs[(n * 0x10 + side * 2) / 2]);
+            }
+        }
+        for (side, sweep) in self.main_volume.iter_mut().enumerate() {
+            sweep.step(self.regs[MAIN_VOLUME / 2 + side]);
+        }
         for n in 0..VOICES {
             if self.voices[n].phase == Phase::Off {
                 self.voices[n].out = 0;
@@ -213,7 +293,7 @@ impl Spu {
             let amplitude = sample * self.voices[n].level / 0x8000;
             self.voices[n].out = amplitude;
             for side in 0..2 {
-                let heard = amplitude * volume(self.regs[(n * 0x10 + side * 2) / 2]) / 0x4000;
+                let heard = amplitude * self.volumes[n][side].level / 0x8000;
                 sum[side] += heard;
                 if echo >> n & 1 != 0 {
                     echoed[side] += heard;
@@ -237,7 +317,7 @@ impl Spu {
             return [0, 0];
         }
         let side = |i: usize| {
-            let dry = sum[i] * volume(self.regs[(MAIN_VOLUME + i * 2) / 2]) / 0x4000;
+            let dry = sum[i] * self.main_volume[i].level / 0x8000;
             let wet = self.reverb_out[i] * i32::from(self.regs[(REVERB_VOLUME + i * 2) / 2].cast_signed()) / 0x8000;
             (dry + wet).clamp(-0x8000, 0x7fff) as i16
         };
@@ -407,12 +487,6 @@ impl Spu {
             _ => {}
         }
     }
-}
-
-/// A volume register as a factor in 0x4000ths: a fixed volume is its fifteen bits, signed; a
-/// sweep is played at its full level, which is where it ends.
-fn volume(register: u16) -> i32 {
-    if register & 0x8000 == 0 { i32::from((register << 1).cast_signed()) / 2 } else { 0x3fff }
 }
 
 #[cfg(test)]
@@ -594,5 +668,76 @@ mod tests {
         spu.advance(CYCLES_PER_SAMPLE * 20);
         assert!(spu.voices[0].out > 0x4000, "{:#x}", spu.voices[0].out);
         assert_eq!(spu.voices[1].out, 0);
+    }
+
+    /// Voice 0's left volume now, a sample at a time, under the sweep of `register` from the
+    /// fixed volume `start`.
+    fn swept(start: u16, register: u16, samples: usize) -> Vec<u16> {
+        let mut spu = Spu::new();
+        spu.write(0x00, start);
+        spu.mix();
+        spu.write(0x00, register);
+        (0..samples)
+            .map(|_| {
+                spu.mix();
+                spu.read(VOLUME_NOW)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_linear_sweep_up_steps_by_its_shift_and_step_to_the_top() {
+        // Shift 0, step +7: 0x3800 a sample.
+        assert_eq!(swept(0, 0x8000, 4), [0x3800, 0x7000, 0x7fff, 0x7fff]);
+        // Shift 11: +7 a sample; shift 12: every other sample.
+        assert_eq!(swept(0, 0x802c, 3), [7, 14, 21]);
+        assert_eq!(swept(0, 0x8030, 4), [0, 7, 7, 14]);
+        // The phase bit turns the step's sign: it rises past zero to the lowest.
+        assert_eq!(swept(0x1000, 0x9000, 3), [0xe000, 0xa000, 0x8000]);
+    }
+
+    #[test]
+    fn a_linear_sweep_down_steps_to_zero_and_stops_there() {
+        assert_eq!(swept(0x1000, 0xa02c, 4), [0x1ff8, 0x1ff0, 0x1fe8, 0x1fe0]);
+        assert_eq!(swept(0x1000, 0xa000, 3), [0, 0, 0]);
+        // In the negative phase a negative volume rises to zero.
+        assert_eq!(swept(0x6000, 0xb000, 3), [0xf800, 0, 0]);
+    }
+
+    #[test]
+    fn an_exponential_sweep_up_slows_above_three_quarters() {
+        // A fast rate takes a quarter of the step above 0x6000.
+        assert_eq!(swept(0, 0xc000, 4), [0x3800, 0x7000, 0x7e00, 0x7fff]);
+        // A slow rate steps a quarter as often: every second sample below, every eighth above.
+        let mut expected = vec![0x5ffe, 0x6005];
+        expected.extend([0x6005; 7]);
+        expected.push(0x600c);
+        assert_eq!(swept(0x2fff, 0xc030, 10), expected);
+    }
+
+    #[test]
+    fn an_exponential_sweep_down_steps_by_its_level() {
+        assert_eq!(swept(0x2000, 0xe000, 4), [0x2000, 0x1000, 0x800, 0x400]);
+    }
+
+    #[test]
+    fn the_volumes_now_read_where_the_sweeps_are_and_are_played() {
+        let mut spu = Spu::new();
+        spu.write(MAIN_VOLUME + 2, 0x8000);
+        spu.write(0x172, 0x802c);
+        spu.mix();
+        spu.mix();
+        assert_eq!(spu.read(MAIN_VOLUME_NOW), 0);
+        assert_eq!(spu.read(MAIN_VOLUME_NOW + 2), 0x7000);
+        assert_eq!(spu.read(VOLUME_NOW + 23 * 4), 0);
+        assert_eq!(spu.read(VOLUME_NOW + 23 * 4 + 2), 14);
+        // A sweep down from silence keeps the left side silent while the right plays.
+        let mut spu = loaded();
+        spu.write(0x00, 0xa000);
+        spu.write(KEY_ON, 1);
+        spu.advance(CYCLES_PER_SAMPLE * 30);
+        let [left, right] = spu.out[20];
+        assert_eq!(left, 0);
+        assert!(right > 0x1000, "{right:#x}");
     }
 }
