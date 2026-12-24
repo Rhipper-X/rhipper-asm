@@ -6,7 +6,7 @@
 # `RA_PS1=write` rewrites the rows.
 # program                              lines  pixels exact  ends  tol
 cdrom_disc_swap                      11/11       -   yes    ok    0%
-cdrom_getloc                         30/44       -    no    ok    0%
+cdrom_getloc                         34/44       -    no    ok    0%
 cdrom_terminal                           -       -     -    ok    0%
 cdrom_timing                         19/19       -   yes    ok   10%
 cpu_access_time                      22/22       -   yes    ok   10%

@@ -410,14 +410,25 @@ impl Runtime<'_> {
             0 | 4 | 5 if (0x1fc0_0000..0x1fc8_0000).contains(&physical) => 0xa000_0000 | physical,
             _ => target,
         };
-        if !matches!(vm.symbol_at(at), Some(Symbol::Function(_))) {
-            return Ok(None);
-        }
         let lifted = self.lifted;
-        let Some(index) = lifted.resident.iter().position(|part| at.wrapping_sub(part.start) < part.bytes.len() as u64) else {
-            return Ok(Some(at));
-        };
-        let Ok(processor) = self.processor() else { return Ok(Some(at)) };
+        let known = |vm: &Vm<'_>, at: u64| matches!(vm.symbol_at(at), Some(Symbol::Function(_)));
+        let mut resident = false;
+        // Two programs may have a function there, one loaded over the other: the one whose
+        // bytes the RAM holds.
+        for (index, part) in lifted.resident.iter().enumerate().filter(|(_, part)| part.covers(at)) {
+            resident = true;
+            if known(vm, part.tag | at) && self.psx_holds(vm, index, at)? {
+                return Ok(Some(part.tag | at));
+            }
+        }
+        Ok((!resident && known(vm, at)).then_some(at))
+    }
+
+    /// Whether the RAM holds the bytes the function at `at` of the resident program `index` was
+    /// lifted from.
+    fn psx_holds(&mut self, vm: &mut Vm<'_>, index: usize, at: u64) -> Result<bool, Stop> {
+        let lifted = self.lifted;
+        let Ok(processor) = self.processor() else { return Ok(true) };
         while processor.resident.len() < lifted.resident.len() {
             let (start, len) = lifted.resident[processor.resident.len()].code();
             processor.resident.push((vm.memory.watch(start, len), std::collections::HashSet::new()));
@@ -427,18 +438,30 @@ impl Runtime<'_> {
             held.clear();
         }
         if held.contains(&at) {
-            return Ok(Some(at));
+            return Ok(true);
         }
         let part = &lifted.resident[index];
         for &(start, end) in part.functions.get(&at).map_or(&[][..], Vec::as_slice) {
             let from = (start - part.start) as usize;
             let expected = part.bytes.get(from..from + (end - start) as usize);
             if expected.is_none_or(|bytes| vm.memory.read_vec(start, end - start).is_ok_and(|now| now != bytes)) {
-                return Ok(None);
+                return Ok(false);
             }
         }
         self.processor()?.resident[index].1.insert(at);
-        Ok(Some(at))
+        Ok(true)
+    }
+
+    /// The resident programs `at` is in that count there: a program another is loaded over while
+    /// the RAM holds its bytes at `at`, and the other once it does not.
+    fn psx_residents<'l>(lifted: &'l crate::Lifted, vm: &mut Vm<'_>, at: u64) -> Vec<&'l crate::Resident> {
+        let over: Vec<_> = lifted.resident.iter().filter(|part| part.covers(at)).collect();
+        let displaced = over.iter().copied().find(|part| {
+            let from = (at - part.start) as usize;
+            let bytes = &part.bytes[from..part.bytes.len().min(from + 32)];
+            part.tag != 0 && vm.memory.read_vec(at, bytes.len() as u64).is_ok_and(|now| now == bytes)
+        });
+        displaced.map_or_else(|| over.into_iter().filter(|part| part.tag == 0).collect(), |part| vec![part])
     }
 
     /// The run of a kernel from its first frame: the lifted function `name`, or the code at
@@ -496,7 +519,7 @@ impl Runtime<'_> {
         // itself is the rest of a lifted function, which returns where that function does.)
         let physical = u64::from(target) & 0x1fff_ffff;
         let image = (self.image.image_base() & 0x1fff_ffff, u64::from(self.image.size_of_image()));
-        let resident = self.lifted.resident.iter().any(|part| physical.wrapping_sub(part.start & 0x1fff_ffff) < part.bytes.len() as u64);
+        let resident = physical < 0x80_0000 && !Self::psx_residents(self.lifted, vm, 0x8000_0000 | (physical & 0x1f_ffff)).is_empty();
         let outside = physical.wrapping_sub(image.0) >= image.1 && !resident;
         stats::trail(|| format!("lifted -> processor {target:#x} link {link:#x} returned {returned:#x} outside {outside}"));
         let processor = self.processor()?;
@@ -511,18 +534,19 @@ impl Runtime<'_> {
     /// A lifted function's jump through a register to `target` (`ra_psx_jump`): into the middle
     /// of a function the run has lifted from RAM it is no call, and the processor goes on there
     /// from the run's first frame; anywhere else the jump is made as a call is.
-    pub(super) fn psx_jump(&mut self, target: u64) -> Result<(), Stop> {
+    pub(super) fn psx_jump(&mut self, vm: &mut Vm<'_>, target: u64) -> Result<(), Stop> {
         let physical = target & 0x1fff_ffff;
         if !matches!(target >> 29, 0 | 4 | 5) || physical >= 0x80_0000 {
             return Ok(());
         }
         let at = 0x8000_0000 | (physical & 0x1f_ffff);
-        let inside = self.lifted.resident.iter().any(|part| {
+        let residents = Self::psx_residents(self.lifted, vm, at);
+        let inside = residents.iter().any(|part| {
             !part.functions.contains_key(&at) && part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at))
         });
         // Where an earlier run saw such a jump land, the lift has an entry: the jump is still
         // no call, and the function there is entered from the run's first frame.
-        let continues = self.lifted.resident.iter().any(|part| part.continuations.contains(&at));
+        let continues = residents.iter().any(|part| part.continuations.contains(&at));
         if !inside && !continues {
             return Ok(());
         }
@@ -1099,7 +1123,8 @@ impl Runtime<'_> {
         state: Option<u64>,
     ) -> Result<(), Stop> {
         let Some(state) = state else { return Ok(()) };
-        if !self.r3000() || !self.psx_interrupt_due(vm)? || vm.symbol_at(to).is_some() {
+        let entry = |vm: &Vm<'_>| vm.symbol_at(to).is_some() || vm.symbol_at(crate::DISPLACED | to).is_some();
+        if !self.r3000() || !self.psx_interrupt_due(vm)? || entry(vm) {
             return Ok(());
         }
         let branch = |vm: &mut Vm<'_>, at: u64| fetch(vm, at as u32).map(is_branch);

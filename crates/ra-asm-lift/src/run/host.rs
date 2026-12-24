@@ -869,7 +869,7 @@ impl<'a> Runtime<'a> {
                 int(0)
             }
             crate::state::PSX_JUMP => {
-                self.psx_jump(arg(args, 1))?;
+                self.psx_jump(vm, arg(args, 1))?;
                 self.machine_call(vm, arg(args, 0), arg(args, 1))
             }
             crate::state::PSX_RETURN => {
