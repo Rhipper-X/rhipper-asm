@@ -1781,7 +1781,8 @@ fn psx_loop_cost_of_a_load_after_a_store_waits_for_the_store() {
 /// processor's exceptions there, as over the console's kernel: a jump at the vector to its
 /// handler, which counts a vertical blank's interrupt in the RAM and acknowledges it, and counts
 /// a `break` in `s5` and returns past it. The `break` is in code the program copies to the RAM,
-/// which the processor runs; the handler keeps the last exception's code beside the count.
+/// which the processor runs; the handler keeps the last exception's code beside the count. A
+/// function whose first instruction is its loop's too waits for a blank as any other code does.
 #[test]
 fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     use ra_asm_lift::run::{Console, Options};
@@ -1796,7 +1797,11 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     const RFE: u32 = 0x4200_0010;
     let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
     assert!(!image.psx_kernel(), "a PS-X EXE alone runs over the answered kernel");
-    let main = image.image_base();
+    let base = image.image_base();
+    // `lw $11, 0(s1)` until it is no longer `t0`, from the function's entry on.
+    let waits = [i_type(0x23, S1, GOT, 0), 0, i_type(4, GOT, T0, 0xfffd), 0, r_type(31, 0, 0, 0, 8), 0];
+    let call = 0x0c00_0000 | ((base as u32 >> 2) & 0x03ff_ffff);
+    let main = base + 4 * waits.len() as u64;
     let mfc0 = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
     let mtc0 = |rt: u32, rd: u32| 0x4080_0000 | (rt << 16) | (rd << 11);
 
@@ -1856,6 +1861,11 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     let cases: Vec<Case> = vec![
         // `lw $11, 0(s1)` until it is no longer zero.
         ("a vertical blank enters the handler", vec![i_type(0x23, S1, GOT, 0), 0, i_type(4, GOT, 0, 0xfffd), 0], 1),
+        (
+            "a vertical blank enters it from a function that loops to its entry",
+            vec![i_type(0x23, S1, T0, 0), 0, call, 0, r_type(GOT, T0, GOT, 0, 0x23)],
+            1,
+        ),
         ("the interrupt's code", vec![mtc0(0, 12), i_type(0x23, S1, GOT, 4)], 0),
         (
             "a break returns past it",
@@ -1863,12 +1873,12 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
             1,
         ),
         ("the break's code", vec![i_type(0x23, S1, GOT, 4)], 9 << 2),
-        ("the vertical blanks taken", vec![i_type(0x23, S1, GOT, 0)], 1),
+        ("the vertical blanks taken", vec![i_type(0x23, S1, GOT, 0)], 2),
     ];
     let program = vfpu_program(&setup, &cases);
-    let bytes: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
-    image.write(main, &bytes).unwrap();
-    image.headers.optional.entry_point = 0;
+    let bytes: Vec<u8> = waits.iter().chain(&program).flat_map(|w| w.to_le_bytes()).collect();
+    image.write(base, &bytes).unwrap();
+    image.headers.optional.entry_point = (main - base) as u32;
     assert_eq!(image.entry_point(), Some(main), "the program is entered at its start");
 
     let analysis = ra_asm_analysis::analyze(&image);

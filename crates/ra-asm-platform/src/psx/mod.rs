@@ -563,7 +563,7 @@ impl Psx {
     fn dma_start(&mut self, memory: &mut dyn Memory, channel: usize) {
         let [_, block, control] = self.dma[channel];
         let mode = (control >> 9) & 3;
-        if crate::tracing() && matches!(channel, 0 | 1 | 3) {
+        if crate::tracing() && matches!(channel, 0 | 1 | 3 | 4) {
             eprintln!(
                 "dma: channel {channel} at {:08x}, block {block:08x}, control {control:08x}, decoder {:08x}, cycle {}",
                 self.dma[channel][0],
@@ -796,6 +796,15 @@ impl Psx {
     /// The end of `channel`'s transfer: its start and trigger bits clear, and it raises its
     /// interrupt as the interrupt register lets it.
     fn dma_end(&mut self, channel: usize) {
+        if crate::tracing() && matches!(channel, 0 | 1 | 4) {
+            eprintln!(
+                "dma: channel {channel} ended, interrupts {:08x}, status {:x}, mask {:x}, cycle {}",
+                self.dicr(),
+                self.i_stat,
+                self.i_mask,
+                self.clock.now()
+            );
+        }
         self.dma[channel][2] &= !((1 << 24) | (1 << 28));
         if self.dicr & (1 << (16 + channel)) != 0 {
             let before = self.dicr() >> 31;

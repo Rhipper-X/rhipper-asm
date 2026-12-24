@@ -353,6 +353,26 @@ fn is_branch(word: u32) -> bool {
     }
 }
 
+/// Whether the code at `entry` is a short loop back to it: the first branch or jump of its next
+/// few instructions that goes back goes to `entry` itself.
+fn loops_to(vm: &mut Vm<'_>, entry: u32) -> bool {
+    const LONGEST: u32 = 16;
+    for at in (0..LONGEST).map(|n| entry.wrapping_add(4 * n)) {
+        let Ok(word) = fetch(vm, at) else { return false };
+        let target = match word >> 26 {
+            1 | 4..=7 => at.wrapping_add(4).wrapping_add_signed(i32::from(word as u16 as i16) << 2),
+            2 => (at.wrapping_add(4) & 0xf000_0000) | ((word & 0x03ff_ffff) << 2),
+            // A jump through a register leaves the function.
+            0 if word & 0x3f == 8 => return false,
+            _ => continue,
+        };
+        if target <= at {
+            return target == entry;
+        }
+    }
+    false
+}
+
 /// Whether `pc` is in the scratchpad, through whatever segment names it.
 fn in_scratchpad(pc: u32) -> bool {
     (pc & 0x1fff_ffff) >> 10 == 0x1f80_0000 >> 10
@@ -1124,7 +1144,8 @@ impl Runtime<'_> {
     /// takes the interrupt it has, where the code can be left and come back to. Not between a
     /// branch and its slot, nor between the slot and what the branch does after it (its call,
     /// which the lift places there, and what follows the call's return), nor at a function's
-    /// entry, which a handler's return to would read as a call of it.
+    /// entry, which a handler's return to would read as a call of it; but at the entry of one
+    /// that loops back to it, where a program that waits for an interrupt may stand for good.
     pub(super) fn psx_boundary(
         &mut self,
         vm: &mut Vm<'_>,
@@ -1135,7 +1156,7 @@ impl Runtime<'_> {
     ) -> Result<(), Stop> {
         let Some(state) = state else { return Ok(()) };
         let entry = |vm: &Vm<'_>| vm.symbol_at(to).is_some() || vm.symbol_at(crate::DISPLACED | to).is_some();
-        if !self.r3000() || !self.psx_interrupt_due(vm)? || entry(vm) {
+        if !self.r3000() || !self.psx_interrupt_due(vm)? || (entry(vm) && !loops_to(vm, to as u32)) {
             return Ok(());
         }
         let branch = |vm: &mut Vm<'_>, at: u64| fetch(vm, at as u32).map(is_branch);
