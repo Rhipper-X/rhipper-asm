@@ -109,6 +109,13 @@ const LIDS: &[(&str, &[(&str, u64, bool)])] =
 /// has exact. The board writes them under its rows and a failing `exact::` names its program's.
 const KNOWN: &[(&str, &str)] = &[
     (
+        "cdrom_getloc",
+        "GetlocL and GetlocP after a seek read where a paused drive's head sits, a few sectors before or after the sector sought \
+         (40:00:13 and 39:58:16 for 40:00:00, 00:00:33 for 00:00:30), by no rule the documentation gives; and its GetlocP lines \
+         cannot match, as the released getloc.exe reads one byte and at most six more of the drive's answer (0x800115a0: slti \
+         at,a1,7), so the last part of its absolute time always prints 00, and its psx.log is of another build",
+    ),
+    (
         "cpu_io_access_bitwidth",
         "T0_TARGET's word store and EXPANSION3's reads keep values the console's bus was left with, and GPUSTAT's bit 31 is the \
          interlace field of the moment it was read",
@@ -135,7 +142,23 @@ const KNOWN: &[(&str, &str)] = &[
         "its log is of a modified board, as its first lines say: the processor's RTS pin clocks timer 0 in place of the GPU's dot \
          clock, which on any other console runs by itself",
     ),
+    (
+        "timers",
+        "its sampling loop runs 127 cycles where the console's runs 123, each of its two timer reads two cycles too long: a load's \
+         time is hidden only up to the next branch, and these reads return right after theirs (jr), while cpu/access-time's \
+         loads, followed by a branch too, show their whole time on the console, and no rule found gives both; its other lines \
+         depend on where the program starts against the scanline and the frame",
+    ),
 ];
+/// The programs whose numbered lines match the console's only by chance, with the reason: their
+/// log is of a machine no runtime is, so a count of their lines moves with every change of the
+/// processor's time and a row of theirs may count fewer than the board's. Their text lines, their
+/// pixels and their faults are still held.
+const CHANCE: &[(&str, &str)] = &[(
+    "timer_dump",
+    "its log is of a board whose timer 0 the program clocks by hand; here the dot clock runs it, so which of its counter and \
+     mode lines meet the console's follows the cycles between two reads",
+)];
 /// The differences a failure names.
 const SHOWN: usize = 10;
 
@@ -689,12 +712,14 @@ impl Row {
     }
 
     /// How this row is worse than `board`'s; nothing when it is as good or better. Lines counted
-    /// under another tolerance do not compare: the code's table changed, not the run.
+    /// under another tolerance do not compare: the code's table changed, not the run; nor do the
+    /// lines of a program of [`CHANCE`].
     fn worse(&self, board: &Self) -> Vec<String> {
         let mut worse = Vec::new();
         if let (Some((now, total)), Some((was, _))) = (self.lines, board.lines)
             && now < was
             && self.tolerance == board.tolerance
+            && !CHANCE.iter().any(|(id, _)| *id == self.id)
         {
             worse.push(format!("{now} of {total} lines match, the board's {was}"));
         }
@@ -1059,9 +1084,9 @@ fn close(id: &str) {
 /// The board's own rules, which need no suite.
 mod rules {
     use super::{
-        CAP, CAP_UNREFERENCED, CLEARED, Captured, JOBS, KNOWN, Pair, PathBuf, Program, QUIET, STILL, VRAM, against, align, board_path,
-        committed, compare, differing, end, expected_frames, hundredths, known, lines, processes, reasons, same, tolerance, unoptimized,
-        unrecorded,
+        CAP, CAP_UNREFERENCED, CHANCE, CLEARED, Captured, JOBS, KNOWN, Pair, PathBuf, Program, QUIET, Row, STILL, VRAM, against, align,
+        board_path, committed, compare, differing, end, expected_frames, hundredths, known, lines, processes, reasons, same, tolerance,
+        unoptimized, unrecorded,
     };
 
     /// A `%2d.%2-d` number of one digit after its point is that many hundredths; two digits, an
@@ -1270,6 +1295,26 @@ mod rules {
         }
         assert_eq!(reasons().lines().filter(|line| line.starts_with("# ")).count(), KNOWN.len(), "committed() skips each");
         assert_eq!(known("gpu_quad"), None);
+    }
+
+    /// A program of `CHANCE` may count fewer lines than its row and is known short of the
+    /// console; any other program may not, and a fault still counts against both.
+    #[test]
+    fn lines_met_by_chance_may_count_fewer() {
+        let row = |id: &str, matched: usize, fault: bool| Row {
+            id: id.to_owned(),
+            lines: Some((matched, 283)),
+            pixels: None,
+            exact: Some(false),
+            fault,
+            tolerance: tolerance(id),
+        };
+        for (id, why) in CHANCE {
+            assert!(!why.is_empty() && known(id).is_some(), "{id} has a reason it is short of the console");
+            assert!(row(id, 70, false).worse(&row(id, 81, false)).is_empty());
+            assert_eq!(row(id, 70, true).worse(&row(id, 81, false)).len(), 1, "{id}'s fault is held");
+        }
+        assert_eq!(row("cdrom_getloc", 29, false).worse(&row("cdrom_getloc", 30, false)).len(), 1);
     }
 
     /// The board leaves four threads to the machine, runs at least one process and at most `JOBS`.

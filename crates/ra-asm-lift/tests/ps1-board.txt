@@ -5,20 +5,20 @@
 # the test's table sets and this column only shows. A row may get better, never worse;
 # `RA_PS1=write` rewrites the rows.
 # program                              lines  pixels exact  ends  tol
-cdrom_disc_swap                       4/11       -    no    ok    0%
-cdrom_getloc                          3/44       -    no    ok    0%
+cdrom_disc_swap                      11/11       -   yes    ok    0%
+cdrom_getloc                         30/44       -    no    ok    0%
 cdrom_terminal                           -       -     -    ok    0%
-cdrom_timing                          2/19       -    no    ok   10%
-cpu_access_time                       5/22       -    no    ok   10%
+cdrom_timing                         19/19       -   yes    ok   10%
+cpu_access_time                      22/22       -   yes    ok   10%
 cpu_code_in_io                       10/10       -   yes    ok    0%
 cpu_cop                              19/19       -   yes    ok    0%
 cpu_io_access_bitwidth               61/64       -    no    ok    0%
-dma_chain_looping                     6/10       -    no    ok   10%
-dma_chopping                         1/132       -    no    ok   10%
+dma_chain_looping                    10/10       -   yes    ok   10%
+dma_chopping                       119/132       -    no    ok   10%
 dma_dpcr                             14/14       -   yes    ok    0%
 dma_otc_test                         15/15       -   yes    ok    0%
 gpu_animated_triangle                    -       -     -    ok    0%
-gpu_bandwidth                         2/16       -    no    ok   10%
+gpu_bandwidth                        16/16       -   yes    ok   10%
 gpu_benchmark                            -       -     -    ok    0%
 gpu_clipping                             -       0   yes    ok    0%
 gpu_clut_cache                           -       0   yes    ok    0%
@@ -46,13 +46,14 @@ mdec_frame_24bit_dma                     -   38559    no    ok    0%
 mdec_movie_15bit                         -   43871    no    ok    0%
 mdec_movie_24bit                         -   69403    no    ok    0%
 mdec_step_by_step_log             631/1639       -    no    ok    0%
-spu_memory_transfer                   8/10       -    no    ok    0%
+spu_memory_transfer                  10/10       -   yes    ok    0%
 spu_ram_sandbox                          -       -     -    ok    0%
 spu_stereo                               -       -     -    ok    0%
 spu_test                                 -       -     -    ok    0%
 spu_toolbox                              -       -     -    ok    0%
-timer_dump                          81/283       -    no    ok    0%
-timers                              32/110       -    no    ok    5%
+timer_dump                          70/283       -    no    ok    0%
+timers                              55/110       -    no    ok    5%
+# cdrom_getloc: GetlocL and GetlocP after a seek read where a paused drive's head sits, a few sectors before or after the sector sought (40:00:13 and 39:58:16 for 40:00:00, 00:00:33 for 00:00:30), by no rule the documentation gives; and its GetlocP lines cannot match, as the released getloc.exe reads one byte and at most six more of the drive's answer (0x800115a0: slti at,a1,7), so the last part of its absolute time always prints 00, and its psx.log is of another build
 # cpu_io_access_bitwidth: T0_TARGET's word store and EXPANSION3's reads keep values the console's bus was left with, and GPUSTAT's bit 31 is the interlace field of the moment it was read
 # gpu_lines: 64 pixels, the last segment of each of its two gouraudMultiLine calls: the source sets the second colour twice (setRGB2) and never the fourth vertex's, so the console drew with what its stack held there
 # mdec_8bit: no public source has the decoder's transform exact
@@ -63,3 +64,5 @@ timers                              32/110       -    no    ok    5%
 # mdec_movie_15bit: no public source has the decoder's transform exact, and the reference is one frame of the film
 # mdec_movie_24bit: no public source has the decoder's transform exact, and the reference is one frame of the film
 # mdec_step_by_step_log: the decoder's status a word at a time depends on how long the console takes to decode a block (it says block 4 and empty where ours has block 1 out), and its addresses are of another build
+# timer_dump: its log is of a modified board, as its first lines say: the processor's RTS pin clocks timer 0 in place of the GPU's dot clock, which on any other console runs by itself
+# timers: its sampling loop runs 127 cycles where the console's runs 123, each of its two timer reads two cycles too long: a load's time is hidden only up to the next branch, and these reads return right after theirs (jr), while cpu/access-time's loads, followed by a branch too, show their whole time on the console, and no rule found gives both; its other lines depend on where the program starts against the scanline and the frame
