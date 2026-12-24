@@ -37,14 +37,15 @@ const STILL: u64 = 10;
 /// reference, which only must not fault, runs fewer.
 const CAP: u64 = 1200;
 const CAP_UNREFERENCED: u64 = 120;
-/// The frames a run whose text is short of the reference prints nothing before it ends: such a
-/// program is stuck, or waits for what the console would give it and the run does not.
+/// The frames a run prints no new line before it ends, when its text is short of the reference or
+/// only repeats its last line: such a program is stuck, waits for what the console would give it
+/// and the run does not, or is past its end.
 const QUIET: u64 = 200;
 /// The programs that run to the cap, longest first when no run of theirs left its frames.
 const LONG: &[&str] =
     &["timers", "cdrom_timing", "cpu_access_time", "dma_chopping", "mdec_step_by_step_log", "cdrom_getloc", "cdrom_disc_swap"];
-/// The processes the board runs at most at once.
-const JOBS: usize = 8;
+/// The processes the board runs at most at once, some 100 MB each.
+const JOBS: usize = 16;
 /// The video memory, in words.
 const VRAM: (u32, u32) = (1024, 512);
 /// The programs that print what they measured of the console's time, and the tolerance in
@@ -341,19 +342,38 @@ fn picture(words: &[u16]) -> Frame {
     frame
 }
 
+/// The whole lines of a console's text that do not only repeat the line before them: a program
+/// past its end may print the same line for ever, which says nothing new.
+fn fresh(console: &[u8]) -> usize {
+    let whole = console.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+    let mut fresh = lines(&String::from_utf8_lossy(&console[..whole]));
+    fresh.dedup();
+    fresh.len()
+}
+
 /// When a run has what it is compared on: the text has as many lines as the reference and has
-/// not moved for some frames, and the video memory, once the program drew, has not either; or the
-/// text is short of the reference and neither has moved for [`QUIET`] frames.
+/// not moved for some frames, and the video memory, once the program drew, has not either; or
+/// the text has printed no new line, only repeats of its last, and the video memory has not moved,
+/// for [`QUIET`] frames.
 fn end(lines_wanted: Option<usize>, drawing: bool) -> impl FnMut(&Captured) -> bool + Send + 'static {
     let (mut printed, mut counted, mut text_still) = (0, 0, 0);
+    let (mut new_lines, mut silent, mut repeating) = (0, 0, false);
     let (mut first, mut last, mut drew, mut picture_still) = (None, 0, false, 0);
     move |kept: &Captured| {
         if kept.console.len() == printed {
             text_still += 1;
+            silent += 1;
         } else {
             printed = kept.console.len();
             counted = lines(&String::from_utf8_lossy(&kept.console)).len();
             text_still = 0;
+            let now = fresh(&kept.console);
+            repeating = now == new_lines;
+            if repeating {
+                silent += 1;
+            } else {
+                (new_lines, silent) = (now, 0);
+            }
         }
         if drawing {
             let words = kept.video_memory.as_deref().unwrap_or_default();
@@ -368,7 +388,10 @@ fn end(lines_wanted: Option<usize>, drawing: bool) -> impl FnMut(&Captured) -> b
         }
         let text = lines_wanted.is_none_or(|wanted| counted >= wanted && text_still >= STILL);
         let picture = !drawing || (drew && picture_still >= STILL);
-        let quiet = lines_wanted.is_some_and(|wanted| counted < wanted) && text_still >= QUIET && (!drawing || picture_still >= QUIET);
+        // A run with all its lines that only repeats its last never stills its text, and would run
+        // to the cap.
+        let quiet =
+            lines_wanted.is_some_and(|wanted| counted < wanted || repeating) && silent >= QUIET && (!drawing || picture_still >= QUIET);
         (lines_wanted.is_some() || drawing) && ((text && picture) || quiet)
     }
 }
@@ -522,6 +545,12 @@ fn expected_frames(program: &Program, last: Option<u64>) -> u64 {
     })
 }
 
+/// The processes the board runs at once on a machine of `threads` threads, unless `RA_PS1_JOBS`
+/// says: four threads are left to the rest of the machine.
+fn processes(threads: usize) -> usize {
+    threads.saturating_sub(4).clamp(1, JOBS)
+}
+
 /// Why `board` does not run in this build, if it does not: with debug assertions the interpreter
 /// is some ten times slower, and a landing's debug `cargo test` would run the whole suite again.
 fn unoptimized(debug_assertions: bool, asked: bool) -> Option<&'static str> {
@@ -647,7 +676,7 @@ fn board() {
     let jobs = std::env::var("RA_PS1_JOBS")
         .ok()
         .and_then(|j| j.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() * 2 / 3).clamp(1, JOBS));
+        .unwrap_or_else(|| processes(std::thread::available_parallelism().map_or(1, std::num::NonZero::get)));
     let next = AtomicUsize::new(0);
     let measured = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -700,8 +729,8 @@ fn exact(id: &str) {
 /// The board's own rules, which need no suite.
 mod rules {
     use super::{
-        CAP, CAP_UNREFERENCED, Captured, Pair, PathBuf, Program, QUIET, STILL, align, board_path, committed, compare, end, expected_frames,
-        lines, same, tolerance, unoptimized,
+        CAP, CAP_UNREFERENCED, Captured, JOBS, Pair, PathBuf, Program, QUIET, STILL, align, board_path, committed, compare, end,
+        expected_frames, lines, processes, same, tolerance, unoptimized,
     };
 
     fn text(lines: &[&str]) -> Vec<String> {
@@ -775,6 +804,38 @@ mod rules {
         assert!(short(&kept));
         let mut whole = end(Some(1), false);
         assert!((0..STILL).all(|_| !whole(&kept)) && whole(&kept));
+    }
+
+    /// A line that only repeats the line before it is silence: a run past its end that repeats
+    /// its last line ends once it has been quiet for `QUIET` frames, one still printing new lines
+    /// runs on.
+    #[test]
+    fn a_repeated_line_is_silence() {
+        let mut kept = Captured::default();
+        kept.console = b"Done.\n".to_vec();
+        let mut repeating = end(Some(2), false);
+        for frame in 0..QUIET {
+            kept.console.extend_from_slice(b"VSync: timeout\n\n");
+            assert!(!repeating(&kept), "frame {frame} ends a run that repeats its line before it was quiet");
+        }
+        kept.console.extend_from_slice(b"VSync: timeout\n");
+        assert!(repeating(&kept));
+
+        let mut kept = Captured::default();
+        let mut printing = end(Some(2), false);
+        for frame in 0..QUIET * 2 {
+            kept.console.extend_from_slice(format!("step {frame}\n").as_bytes());
+            assert!(!printing(&kept), "frame {frame} ends a run still printing new lines");
+        }
+    }
+
+    /// The board leaves four threads to the machine, runs at least one process and at most `JOBS`.
+    #[test]
+    fn the_board_leaves_four_threads() {
+        assert_eq!(processes(1), 1);
+        assert_eq!(processes(4), 1);
+        assert_eq!(processes(12), 8);
+        assert_eq!(processes(64), JOBS);
     }
 
     /// Only a build without debug assertions, or one asked to, runs the board.
