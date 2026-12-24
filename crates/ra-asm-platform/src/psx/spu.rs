@@ -36,6 +36,9 @@ struct Voice {
     wait: u32,
     /// The program set the loop's start itself: a block's own flag does not move it.
     repeat_set: bool,
+    /// The voice's last output under its envelope, which bends the next voice's pitch when that
+    /// one is modulated.
+    out: i32,
 }
 
 pub struct Spu {
@@ -58,6 +61,10 @@ pub struct Spu {
     reverb_tick: bool,
     reverb_out: [i32; 2],
     reverb_at: usize,
+    /// The noise generator, shared by every voice in noise mode: its shift register and the
+    /// timer that clocks it.
+    noise_level: u16,
+    noise_timer: i32,
 }
 
 impl Default for Spu {
@@ -75,6 +82,9 @@ const REVERB_VOLUME: usize = 0x184;
 const REVERB_ON: usize = 0x198;
 const REVERB_BASE: usize = 0x1a2;
 const REVERB: usize = 0x1c0;
+/// The voices whose pitch the voice before bends, and the voices that play the noise.
+const PITCH_MODULATION: usize = 0x190;
+const NOISE_ON: usize = 0x194;
 const KEY_ON: usize = 0x188;
 const KEY_OFF: usize = 0x18c;
 const ENDX: usize = 0x19c;
@@ -99,7 +109,14 @@ impl Spu {
             reverb_tick: false,
             reverb_out: [0; 2],
             reverb_at: 0,
+            noise_level: 0,
+            noise_timer: 0,
         }
+    }
+
+    /// The twenty-four voices' flags of the register pair at `at`.
+    fn flags(&self, at: usize) -> u32 {
+        u32::from(self.regs[at / 2]) | (u32::from(self.regs[at / 2 + 1]) << 16)
     }
 
     /// The register at `offset` from the processor's first, sixteen bits wide.
@@ -185,14 +202,16 @@ impl Spu {
         let muted = self.regs[CONTROL / 2] & 0x4000 == 0;
         let mut sum = [0i32; 2];
         let mut echoed = [0i32; 2];
-        let echo = u32::from(self.regs[REVERB_ON / 2]) | u32::from(self.regs[REVERB_ON / 2 + 1]) << 16;
+        let echo = self.flags(REVERB_ON);
         for n in 0..VOICES {
             if self.voices[n].phase == Phase::Off {
+                self.voices[n].out = 0;
                 continue;
             }
             let sample = self.voice_sample(n);
             self.envelope(n);
             let amplitude = sample * self.voices[n].level / 0x8000;
+            self.voices[n].out = amplitude;
             for side in 0..2 {
                 let heard = amplitude * volume(self.regs[(n * 0x10 + side * 2) / 2]) / 0x4000;
                 sum[side] += heard;
@@ -201,6 +220,7 @@ impl Spu {
                 }
             }
         }
+        self.noise_step();
         // The reverb runs at half the rate: a step every other sample, its output held between.
         self.reverb_tick = !self.reverb_tick;
         if self.reverb_tick {
@@ -279,10 +299,41 @@ impl Spu {
         out
     }
 
-    /// The voice's sample now, between the two decoded samples its counter lies between, and the
-    /// counter moved on by the pitch.
+    /// One sample's step of the noise generator: its timer runs down by the control register's
+    /// step, and each time it passes zero the shift register takes in its parity and the timer is
+    /// reloaded by the control register's shift.
+    fn noise_step(&mut self) {
+        let control = self.regs[CONTROL / 2];
+        let shift = (control >> 10) & 0xf;
+        let step = i32::from((control >> 8) & 3) + 4;
+        let level = self.noise_level;
+        let parity = ((level >> 15) ^ (level >> 12) ^ (level >> 11) ^ (level >> 10) ^ 1) & 1;
+        self.noise_timer -= step;
+        if self.noise_timer < 0 {
+            self.noise_level = (level << 1) | parity;
+            let reload = 0x20000 >> shift;
+            self.noise_timer += reload;
+            if self.noise_timer < 0 {
+                self.noise_timer += reload;
+            }
+        }
+    }
+
+    /// The voice's sample now, between the two decoded samples its counter lies between, or the
+    /// noise's level in noise mode, and the counter moved on by the pitch, which the voice before
+    /// bends when this one is modulated. A voice playing the noise still reads its blocks.
     fn voice_sample(&mut self, n: usize) -> i32 {
-        let pitch = u32::from(self.regs[(n * 0x10 + 4) / 2]).min(0x4000);
+        let mut step = u32::from(self.regs[(n * 0x10 + 4) / 2]);
+        if n > 0 && (self.flags(PITCH_MODULATION) >> n) & 1 != 0 {
+            // The factor is 0.00 to 1.99 of the pitch; the pitch is taken as signed, a fault of
+            // the hardware's above 0x7fff, and the product kept to sixteen bits.
+            let factor = self.voices[n - 1].out.clamp(-0x8000, 0x7fff) + 0x8000;
+            let pitch = i32::from(self.regs[(n * 0x10 + 4) / 2].cast_signed());
+            step = ((pitch * factor) >> 15).cast_unsigned() & 0xffff;
+        }
+        let pitch = step.min(0x4000);
+        let noise = (self.flags(NOISE_ON) >> n) & 1 != 0;
+        let noise_level = i32::from(self.noise_level.cast_signed());
         let voice = &mut self.voices[n];
         while voice.counter >= 28 << 12 {
             voice.counter -= 28 << 12;
@@ -312,6 +363,9 @@ impl Spu {
         let before = i32::from(if index == 0 { voice.last } else { voice.samples[index - 1] });
         let now = i32::from(voice.samples[index]);
         voice.counter += pitch;
+        if noise {
+            return noise_level;
+        }
         before + (now - before) * fraction / 0x1000
     }
 
@@ -449,5 +503,96 @@ mod tests {
         assert!(spu.out.iter().all(|s| *s == [0, 0]));
         spu.write(KEY_OFF, 1);
         assert_eq!(spu.voices[0].phase, Phase::Release);
+    }
+
+    #[test]
+    fn the_noise_shifts_in_its_parity_from_the_first_step() {
+        let mut spu = Spu::new();
+        // The highest shift with the smallest step: the timer passes zero every sample.
+        spu.write(CONTROL, 0xfc00);
+        let levels: Vec<u16> = (0..14)
+            .map(|_| {
+                spu.noise_step();
+                spu.noise_level
+            })
+            .collect();
+        // Ones come in until bit 10 is reached, and then the taps of bits 10, 11 and 12 flip it.
+        let expected = [0x1, 0x3, 0x7, 0xf, 0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xffe, 0x1ffd, 0x3ffa];
+        assert_eq!(levels, expected);
+    }
+
+    #[test]
+    fn the_noise_is_clocked_by_the_control_registers_shift_and_step() {
+        let mut spu = Spu::new();
+        // Shift 10 reloads the timer by 0x80, step 7 takes 7 a sample: it passes zero at once and
+        // then every eighteenth sample.
+        spu.write(CONTROL, 0xab00);
+        let mut shifted = Vec::new();
+        for i in 0..60 {
+            let before = spu.noise_level;
+            spu.noise_step();
+            if spu.noise_level != before {
+                shifted.push(i);
+            }
+        }
+        assert_eq!(shifted, [0, 18, 36, 54]);
+        // Shift 15 reloads by 4, less than step 7 takes: the timer is reloaded twice and the
+        // register shifts every sample.
+        let mut spu = Spu::new();
+        spu.write(CONTROL, 0xff00);
+        for _ in 0..8 {
+            let before = spu.noise_level;
+            spu.noise_step();
+            assert_ne!(spu.noise_level, before);
+            assert!((0..4).contains(&spu.noise_timer), "{}", spu.noise_timer);
+        }
+    }
+
+    #[test]
+    fn a_noise_voice_plays_the_level_and_still_reads_its_blocks() {
+        let mut spu = loaded();
+        spu.write(NOISE_ON, 1);
+        spu.write(KEY_ON, 1);
+        spu.noise_level = 0x9234;
+        assert_eq!(spu.voice_sample(0), i32::from(0x9234u16.cast_signed()));
+        assert_eq!(spu.voices[0].at, 0x1010, "the first block was read");
+        assert_eq!(spu.voices[0].counter, 0x1000);
+    }
+
+    #[test]
+    fn the_voice_before_bends_a_modulated_voices_pitch() {
+        let mut spu = loaded();
+        spu.write(0x14, 0x1000);
+        spu.write(0x16, 0x200);
+        spu.write(PITCH_MODULATION, 0b10);
+        spu.write(KEY_ON, 0b10);
+        // Half the full output before: the pitch times 1.5.
+        spu.voices[0].out = 0x4000;
+        spu.voice_sample(1);
+        assert_eq!(spu.voices[1].counter, 0x1800);
+        // The lowest output stops it.
+        spu.voices[0].out = -0x8000;
+        spu.voice_sample(1);
+        assert_eq!(spu.voices[1].counter, 0x1800);
+        // A pitch above 0x7fff is taken as signed and the product cut to sixteen bits.
+        spu.write(0x14, 0x8000);
+        spu.voices[0].out = 0;
+        spu.voice_sample(1);
+        assert_eq!(spu.voices[1].counter, 0x1800 + 0x4000);
+        // Not modulated, the pitch is its own.
+        spu.write(PITCH_MODULATION, 0);
+        spu.write(0x14, 0x1000);
+        spu.voices[0].out = 0x4000;
+        spu.voice_sample(1);
+        assert_eq!(spu.voices[1].counter, 0x6800);
+    }
+
+    #[test]
+    fn a_mixed_voice_leaves_its_output_for_the_next() {
+        let mut spu = loaded();
+        spu.write(KEY_ON, 1);
+        spu.advance(CYCLES_PER_SAMPLE * 20);
+        assert!(spu.voices[0].out > 0x4000, "{:#x}", spu.voices[0].out);
+        assert_eq!(spu.voices[1].out, 0);
     }
 }
