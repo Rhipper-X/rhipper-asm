@@ -1,0 +1,91 @@
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::{Kind, Port, Title, boot_line, functions, region, serial, size};
+
+fn title(info: &Value) -> Title {
+    Title::of(Path::new("/titles/a program.exe"), info, &Value::Null, &Value::Null, None)
+}
+
+fn words(args: &[std::ffi::OsString]) -> Vec<String> {
+    args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
+#[test]
+fn the_headers_say_what_a_title_is() {
+    let kind = |info: Value| title(&info).kind;
+    assert_eq!(kind(json!({ "format": "pe32+", "dll": false })), Kind::Windows);
+    assert_eq!(kind(json!({ "format": "pe32", "dll": true })), Kind::Library);
+    assert_eq!(kind(json!({ "format": "psx-exe", "platform": "psx", "psx": { "pc": "0x80010000" } })), Kind::Ps1Program);
+    assert_eq!(kind(json!({ "format": "PSX-BIOS", "platform": "psx", "psx_bios": { "version": "2.2" } })), Kind::Ps1Bios);
+    assert_eq!(kind(json!({ "format": "elf32", "platform": "psp" })), Kind::Console);
+    assert_eq!(kind(json!({ "format": "elf32" })), Kind::Other);
+}
+
+#[test]
+fn what_says_nothing_is_no_fact() {
+    let title = title(&json!({ "format": "pe32", "machine": "x86", "subsystem": "unknown", "exports": 0, "imports": 3 }));
+    let names: Vec<_> = title.facts.iter().flat_map(|(_, rows)| rows.iter().map(|(name, _)| *name)).collect();
+    assert_eq!(names, ["file", "format", "machine", "imports"]);
+}
+
+#[test]
+fn a_bios_boots_a_ps1_program_and_nothing_else() {
+    let (ras, bios) = (Path::new("ras"), Path::new("rom.bin"));
+    let program = title(&json!({ "format": "psx-exe", "platform": "psx", "psx": {} }));
+    assert_eq!(words(&program.run(ras, Some(bios)).args), ["run", "--quiet", "--bios", "rom.bin", "/titles/a program.exe"]);
+    let windows = title(&json!({ "format": "pe32" }));
+    assert_eq!(words(&windows.run(ras, Some(bios)).args), ["run", "--quiet", "--limit", "0", "/titles/a program.exe"]);
+}
+
+#[test]
+fn a_disc_with_a_bios_is_the_rom_with_the_disc_beside_it() {
+    let mut disc = title(&json!({ "format": "psx-exe", "platform": "psx", "psx": {} }));
+    disc.kind = Kind::Ps1Disc;
+    let port = Port { dir: "out".into(), name: "a".into() };
+    let steps = disc.recompile(Path::new("ras"), Some(Path::new("rom.bin")), &port);
+    assert_eq!(words(&steps[0].args), ["port", "--quiet", "--out", "out", "--name", "a", "--with", "/titles/a program.exe", "rom.bin"]);
+    assert_eq!(words(&disc.run_port(Path::new("ras"), &port).args), ["--disc", "/titles/a program.exe"]);
+}
+
+#[test]
+fn titles_of_one_name_have_ports_of_their_own() {
+    let info = json!({ "format": "pe32" });
+    let of = |path: &str| Title::of(Path::new(path), &info, &Value::Null, &Value::Null, None).port(Path::new("ports"));
+    let (a, b) = (of("/a/my game.exe"), of("/b/my game.exe"));
+    assert_eq!((a.name.as_str(), b.name.as_str()), ("my_game", "my_game"));
+    assert_ne!(a.dir, b.dir);
+}
+
+#[test]
+fn a_port_counts_once_its_recompile_finished() {
+    let dir = std::env::temp_dir().join(format!("ras-gui-port-{}", std::process::id()));
+    let title = title(&json!({ "format": "pe32" }));
+    let port = Port { dir: dir.clone(), name: "a".into() };
+    port.prepare(&title).unwrap();
+    assert!(!port.is_built(&title));
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("rhipper.json")).unwrap()).unwrap();
+    assert_eq!((project["name"].as_str(), project["exe"].as_str()), (Some("a"), Some("/titles/a program.exe")));
+    port.finish().unwrap();
+    assert!(port.is_built(&title));
+    port.prepare(&title).unwrap();
+    assert!(!port.is_built(&title), "a recompile under way does not count");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_disc_is_known_by_its_boot_line() {
+    let boot = boot_line("TCB = 4\r\nBOOT = cdrom:\\SLUS_123.45;1\r\nEVENT = 10\r\n").unwrap();
+    assert_eq!(boot, "cdrom:\\SLUS_123.45;1");
+    assert_eq!(serial(&boot).as_deref(), Some("SLUS-12345"));
+    assert_eq!(serial("cdrom:\\MAIN.EXE;1"), None);
+    assert_eq!((region("SLUS-12345"), region("SCES-12345"), region("SLPS-12345")), (Some("North America"), Some("Europe"), Some("Japan")));
+}
+
+#[test]
+fn functions_and_sizes_read() {
+    let list = functions(&json!({ "functions": [{ "addr": "0x1000", "name": "main", "bytes": 97, "instrs": 23, "calls": ["0x1070"] }] }));
+    assert_eq!((list[0].address.as_str(), list[0].name.as_str(), list[0].instructions, list[0].calls), ("0x1000", "main", 23, 1));
+    assert_eq!((size(97), size(524_288), size(3 << 20)), ("97 bytes".to_owned(), "512.0 KB".to_owned(), "3.0 MB".to_owned()));
+}

@@ -111,6 +111,12 @@ to run the port. Each step logs to `build/pipeline/<step>.log`, the build writes
 `ras bootstrap` makes such a project from an `example.toml`: it fetches an open source program at a
 pinned commit and builds the reference. `examples/` has three.
 
+`ras-gui` is a window over the same command line: open or drop a program, a PS1 BIOS or a disc,
+read what it is, look through its functions, run it from its IR, recompile it and run the result.
+It runs the `ras` beside it, so build them together:
+`cargo build --release -p ras -p ra-asm-port -p ras-gui`. What it recompiles goes to `Rhipper Asm`
+in the user's directory.
+
 ## What the analysis and the raise know
 
 - **Names.** A PDB or a link map beside the image names every function and says which library
@@ -154,6 +160,7 @@ pinned commit and builds the reference. `examples/` has three.
 | `ra-asm-verify` | Function vectors: the recorder, the replayer at each level, the generator for functions no run entered |
 | `ra-asm-wasm` | A sandboxed WebAssembly interpreter for the engine's plugins |
 | `ras` (app) | The command line and the service |
+| `ras-gui` (app) | The window: titles opened, described, run and recompiled through `ras` |
 
 `runtime/` is what a port links: `driver.c` and `rhipper.h` for C and C++, `rhipper.rs` for Rust,
 `verify.c` and `replay.c` for a port that checks itself against recorded vectors.
