@@ -97,6 +97,9 @@ pub struct Gpu {
     /// The drawing mode of `GP0(E1)`, as the status register's low bits hold it: the texture
     /// page, the blending, the texture's depth, dithering, drawing on the displayed lines.
     mode: u32,
+    /// `GP1(09h)`: the texture disable bit of the drawing mode may be set. While it is not, a
+    /// write of the mode clears that bit; turning it off leaves the bit as it was.
+    texture_disable: bool,
     /// The texture window: the mask and the offset of each axis, in units of eight texels.
     window: [u32; 4],
     area: Rect,
@@ -145,6 +148,7 @@ impl Gpu {
         Self {
             vram: vec![0; VRAM_WIDTH * VRAM_HEIGHT],
             mode: 0,
+            texture_disable: false,
             window: [0; 4],
             area: Rect::new(0, 0, 0, 0),
             offset: (0, 0),
@@ -163,6 +167,12 @@ impl Gpu {
             polyline: None,
             read_latch: 0,
         }
+    }
+
+    /// The bits of `bits` a write of the drawing mode takes: the texture disable bit only while
+    /// `GP1(09h)` allows it, else the write clears it.
+    fn page_bits(&self, bits: u32) -> u32 {
+        if self.texture_disable { bits } else { bits & !0x800 }
     }
 
     /// Whether the GPU asked for its interrupt (`GP0(1F)`) since the last acknowledge.
@@ -223,6 +233,7 @@ impl Gpu {
             0x06 => self.horizontal = (word & 0xfff, (word >> 12) & 0xfff),
             0x07 => self.vertical = (word & 0x3ff, (word >> 10) & 0x3ff),
             0x08 => self.display_mode = word & 0xff,
+            0x09 => self.texture_disable = word & 1 != 0,
             0x10..=0x1f => {
                 self.read_latch = match word & 7 {
                     2 => self.window[0] | (self.window[1] << 5) | (self.window[2] << 10) | (self.window[3] << 15),
@@ -342,7 +353,7 @@ impl Gpu {
             0x80..=0x9f => self.copy(w[1], w[2], w[3]),
             0xa0..=0xbf => self.load = Some(Transfer::new(w[1], w[2])),
             0xc0..=0xdf => self.store = Some(Transfer::new(w[1], w[2])),
-            0xe1 => self.mode = (self.mode & !0xfff) | (w[0] & 0x7ff) | ((w[0] >> 11) & 1) << 11,
+            0xe1 => self.mode = (self.mode & !0xfff) | (w[0] & self.page_bits(0xfff)),
             0xe2 => self.window = [w[0] & 0x1f, (w[0] >> 5) & 0x1f, (w[0] >> 10) & 0x1f, (w[0] >> 15) & 0x1f],
             0xe3 => {
                 self.area.left = (w[0] & 0x3ff) as i32;
@@ -410,7 +421,7 @@ impl Gpu {
             match i {
                 0 => shade.clut = (uv >> 16) as u16,
                 // The second vertex's word carries the texture page: the drawing mode takes it.
-                1 if textured => self.mode = (self.mode & !0x9ff) | ((uv >> 16) & 0x9ff),
+                1 if textured => self.mode = (self.mode & !0x9ff) | ((uv >> 16) & self.page_bits(0x9ff)),
                 _ => {}
             }
             *vertex = self.vertex(xy, rgb, uv);
@@ -724,6 +735,36 @@ mod tests {
         // The next word is a command again.
         gpu.gp0(0xe100_0000);
         assert!(gpu.fifo.is_empty());
+    }
+
+    #[test]
+    fn the_texture_disable_bit_is_written_only_while_allowed() {
+        let mut gpu = gpu();
+        let bit = |gpu: &Gpu| gpu.status(0, 0) & 0x87ff;
+        gpu.gp0(0xe100_0fff);
+        assert_eq!(bit(&gpu), 0x07ff, "not allowed: the write clears it");
+        gpu.gp1(0x0900_0001);
+        gpu.gp0(0xe100_0fff);
+        assert_eq!(bit(&gpu), 0x87ff);
+        gpu.gp1(0x0900_0000);
+        assert_eq!(bit(&gpu), 0x87ff, "turning it off keeps the bit");
+        gpu.gp0(0xe100_0000);
+        assert_eq!(bit(&gpu), 0);
+        // A textured polygon's page sets it the same way, and leaves the dithering and the
+        // drawing on the displayed lines alone.
+        let poly = |gpu: &mut Gpu, page: u32| {
+            for word in [0x2c80_8080, 0, 0, 0x0020_0000, (page << 16) | 0xff00, 0x0000_0020, 0xff, 0x0020_0020, 0xffff] {
+                gpu.gp0(word);
+            }
+        };
+        poly(&mut gpu, 0xffff);
+        assert_eq!(bit(&gpu), 0x01ff);
+        gpu.gp1(0x0900_0001);
+        poly(&mut gpu, 0xffff);
+        assert_eq!(bit(&gpu), 0x81ff);
+        gpu.gp0(0xe100_0fff);
+        poly(&mut gpu, 0);
+        assert_eq!(bit(&gpu), 0x0600);
     }
 
     #[test]

@@ -22,7 +22,7 @@ gpu_bandwidth                         2/16       -    no    ok   10%
 gpu_benchmark                            -       -     -    ok    0%
 gpu_clipping                             -       0   yes    ok    0%
 gpu_clut_cache                           -     921    no    ok    0%
-gpu_gp0_e1                            9/12       -    no    ok    0%
+gpu_gp0_e1                           12/12       -   yes    ok    0%
 gpu_lines                                -     986    no    ok    0%
 gpu_mask_bit                           7/7       -   yes    ok    0%
 gpu_quad                                 -       0   yes    ok    0%
