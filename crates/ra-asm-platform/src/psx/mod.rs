@@ -563,7 +563,7 @@ impl Psx {
     fn dma_start(&mut self, memory: &mut dyn Memory, channel: usize) {
         let [_, block, control] = self.dma[channel];
         let mode = (control >> 9) & 3;
-        if crate::tracing() && matches!(channel, 0 | 1 | 3 | 4) {
+        if crate::tracing() && (matches!(channel, 0 | 1 | 3 | 4) || (channel == 2 && mode != 2)) {
             eprintln!(
                 "dma: channel {channel} at {:08x}, block {block:08x}, control {control:08x}, decoder {:08x}, cycle {}",
                 self.dma[channel][0],
@@ -638,6 +638,14 @@ impl Psx {
                 transfer.gap = (size * gpu::READ_WORD / 16).saturating_sub(size * DMA_WORD / 16).max(DMA_REQUEST);
             }
             transfer.drains = channel == 2 && !from_gpu;
+            // The macroblock decoder asks for a block to be taken once it has decoded it: a
+            // program that takes a picture in columns, all to the same buffer, has the time
+            // of a column to load the one before into the video memory.
+            if channel == 1 {
+                transfer.gap = 0;
+                transfer.gap_word = self.mdec.word_time().saturating_sub(DMA_WORD / 16);
+                transfer.due += u64::from(block & 0xffff) * self.mdec.word_time();
+            }
         }
         self.transfers[channel] = Some(transfer);
     }
@@ -799,7 +807,7 @@ impl Psx {
     /// The end of `channel`'s transfer: its start and trigger bits clear, and it raises its
     /// interrupt as the interrupt register lets it.
     fn dma_end(&mut self, channel: usize) {
-        if crate::tracing() && matches!(channel, 0 | 1 | 4) {
+        if crate::tracing() && matches!(channel, 0..=2 | 4) {
             eprintln!(
                 "dma: channel {channel} ended, interrupts {:08x}, status {:x}, mask {:x}, cycle {}",
                 self.dicr(),
@@ -1118,8 +1126,9 @@ impl Platform for Psx {
             _ => self.port_read(register) >> (8 * (register & 3)),
         };
         let value = if bits >= 32 { value } else { value & ((1 << bits) - 1) };
-        // Each value of a register once: a program that polls reads the same one for long.
-        if crate::tracing() && self.traced.insert((register, value)) {
+        // Each value of a register once: a program that polls reads the same one for long. The
+        // controller port's bytes all: what a pad answered is in their order.
+        if crate::tracing() && (offset == 0x040 || self.traced.insert((register, value))) {
             eprintln!("psx: read{bits} {register:#x} = {value:#x} at cycle {}", self.clock.now());
         }
         u64::from(value)
@@ -1409,6 +1418,27 @@ mod tests {
         psx.i_stat = 0;
         psx.write(&mut ram, 0x1f80_10f4, 32, 0x0098_0000);
         assert_eq!(psx.i_stat, 0, "it was up already");
+    }
+
+    /// The macroblock decoder's words come as it decodes them, 14 cycles each of 24-bit pixels,
+    /// so that a program loads one column of a picture while the next is decoded.
+    #[test]
+    fn the_decoders_pixels_take_its_time() {
+        let (mut psx, mut ram, _) = machine();
+        // A decode command of 24-bit colour, and a channel that takes twelve blocks of 32 words.
+        psx.mdec.write(0x3000_0010);
+        psx.write(&mut ram, PORTS + 0x0f0, 32, 0x0000_0080);
+        psx.write(&mut ram, PORTS + 0x090, 32, 0x1000);
+        psx.write(&mut ram, PORTS + 0x094, 32, 0x000c_0020);
+        psx.write(&mut ram, PORTS + 0x098, 32, 0x0100_0200);
+        while psx.clock.now() < 5300 {
+            psx.advance(&mut ram, 10).unwrap();
+        }
+        assert!(psx.read(&mut ram, PORTS + 0x098, 32) & (1 << 24) != 0, "the last block is not decoded yet");
+        while psx.clock.now() < 5500 {
+            psx.advance(&mut ram, 10).unwrap();
+        }
+        assert!(psx.read(&mut ram, PORTS + 0x098, 32) & (1 << 24) == 0, "two macroblocks take 5376 cycles");
     }
 
     /// The registers after a store of the whole register `0x12345678` at each width, as the

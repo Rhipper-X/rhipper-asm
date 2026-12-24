@@ -100,6 +100,10 @@ impl Default for Mdec {
     }
 }
 
+/// The cycles a block takes the decoder: a picture of 320 by 240, 1800 blocks, thirty times a
+/// second with a quarter of the time to spare.
+const BLOCK: u64 = 448;
+
 fn signed10(word: u16) -> i32 {
     (i32::from(word) << 22) >> 22
 }
@@ -240,6 +244,17 @@ impl Mdec {
             }
         }
         self.read()
+    }
+
+    /// The cycles the decoder works on a word it puts out in the format at work: a block of 64
+    /// samples takes it [`BLOCK`], and a colour macroblock is six of them.
+    pub fn word_time(&self) -> u64 {
+        match (self.format >> 2) & 3 {
+            0 => BLOCK / 8,
+            1 => BLOCK / 16,
+            2 => 6 * BLOCK / 192,
+            _ => 6 * BLOCK / 128,
+        }
     }
 
     /// The first block of `words`, the end words before it skipped: its coefficients by the
