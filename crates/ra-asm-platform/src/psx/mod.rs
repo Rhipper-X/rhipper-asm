@@ -557,6 +557,14 @@ impl Psx {
     fn dma_start(&mut self, memory: &mut dyn Memory, channel: usize) {
         let [_, block, control] = self.dma[channel];
         let mode = (control >> 9) & 3;
+        if crate::tracing() && matches!(channel, 0 | 1 | 3) {
+            eprintln!(
+                "dma: channel {channel} at {:08x}, block {block:08x}, control {control:08x}, decoder {:08x}, cycle {}",
+                self.dma[channel][0],
+                self.mdec.status(),
+                self.clock.now()
+            );
+        }
         let words = match mode {
             0 => {
                 let n = block & 0xffff;
@@ -819,8 +827,16 @@ impl Psx {
             0x70 => self.dpcr = value,
             0x74 => {
                 // The flags clear where a one is written; the rest is kept.
-                let cleared = self.dicr & 0x7f00_0000 & !value;
+                let (cleared, before) = (self.dicr & 0x7f00_0000 & !value, self.dicr());
                 self.dicr = (value & 0x00ff_803f) | cleared;
+                if crate::tracing() {
+                    eprintln!("dma: interrupts {before:08x}, written {value:08x}, now {:08x}, cycle {}", self.dicr(), self.clock.now());
+                }
+                // The interrupt comes when the master flag rises, by a write that enables a
+                // channel whose flag is up too.
+                if before >> 31 == 0 && self.dicr() >> 31 != 0 {
+                    self.raise(irq::DMA);
+                }
             }
             _ => {
                 let (channel, register) = ((offset >> 4) as usize, ((offset >> 2) & 3) as usize);
@@ -961,6 +977,10 @@ impl Psx {
     /// word's upper half reaching none.
     fn port_write(&mut self, memory: &mut dyn Memory, register: u64, value: u32) {
         let offset = register - PORTS;
+        // A byte or a halfword inside a device's register goes out in its own lane, the bits below
+        // it zero (psx-spx, "I/O Write Datasize").
+        let lane = if matches!(offset, 0x040..=0x05f) { offset & 1 } else { offset & 3 };
+        let (offset, value) = (offset - lane, value << (8 * lane));
         match offset {
             0x040 => self.joy_send(value as u8),
             0x048 => self.joy.mode = value as u16 & 0x13f,
@@ -1132,6 +1152,12 @@ impl Platform for Psx {
             // test program ends itself and prints through: a character, and the exit code.
             0x1080 if bits == 8 => self.host.console.write(&[value as u8]),
             0x1082 if bits == 16 => self.ended = Some(i32::from(value as u16 as i16)),
+            // A channel's length alone takes a narrow store for the bytes it addresses.
+            0x80..=0xef if offset & 0xc == 4 && bits < 32 => {
+                let (lane, mask) = (8 * (offset & 3), (1u32 << bits) - 1);
+                let length = &mut self.dma[(offset as usize - 0x80) >> 4][1];
+                *length = *length & !(mask << lane) | (value & mask) << lane;
+            }
             _ => self.port_write(memory, register, value),
         }
     }
@@ -1328,6 +1354,36 @@ mod tests {
         assert_eq!(psx.instruction_cycles() + psx.load_cycles(0x8000_0000, 32), 5);
         psx.write(&mut ram, 0x1f80_1010, 32, 0x0013_247f);
         assert_eq!(times(&psx, 0xbfc0_0000), [11, 21, 41], "ROM at a read delay of seven");
+    }
+
+    /// A byte stored inside the DMA interrupt register, as the console's library enables and
+    /// disables a channel's interrupt, and halfwords stored in a channel's length.
+    #[test]
+    fn a_store_inside_a_register_goes_out_in_its_lane() {
+        let (mut psx, mut ram, _) = machine();
+        psx.write(&mut ram, 0x1f80_10f4, 32, 0x0096_0000);
+        psx.write(&mut ram, 0x1f80_10f6, 8, 0x9e);
+        assert_eq!(psx.read(&mut ram, 0x1f80_10f4, 32), 0x009e_0000);
+        psx.write(&mut ram, 0x1f80_1076, 16, 0x1234);
+        assert_eq!(psx.read(&mut ram, 0x1f80_1074, 32), 0x1234_0000);
+        psx.write(&mut ram, 0x1f80_10a4, 16, 0x0010);
+        psx.write(&mut ram, 0x1f80_10a6, 16, 0x0020);
+        assert_eq!(psx.read(&mut ram, 0x1f80_10a4, 32), 0x0020_0010);
+    }
+
+    /// A transfer that ended while the master enable was off interrupts once a write turns it on,
+    /// and not again for a write that leaves the master flag up.
+    #[test]
+    fn a_write_that_raises_the_dma_master_flag_interrupts() {
+        let (mut psx, mut ram, _) = machine();
+        psx.write(&mut ram, 0x1f80_10f4, 32, 1 << 19);
+        psx.dma_end(3);
+        assert_eq!(psx.i_stat & irq::DMA, 0, "the master enable is off");
+        psx.write(&mut ram, 0x1f80_10f4, 32, 0x0088_0000);
+        assert_ne!(psx.i_stat & irq::DMA, 0, "the master flag rose");
+        psx.i_stat = 0;
+        psx.write(&mut ram, 0x1f80_10f4, 32, 0x0098_0000);
+        assert_eq!(psx.i_stat, 0, "it was up already");
     }
 
     /// The registers after a store of the whole register `0x12345678` at each width, as the
