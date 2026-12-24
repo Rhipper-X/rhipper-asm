@@ -259,11 +259,11 @@ impl Cdrom {
     }
 
     /// The seek of a read or a seek command ran past the end of the disc: it ends in an error
-    /// with the seek error bit, once the head has gone (psx-spx: stat+4, 04h), and the motor
-    /// stops. The cycles are those of the seek.
+    /// with the seek error bit in place of the error bit, once the head has gone (psx-spx: stat+4,
+    /// 04h; `cdrom/getloc`: 04h), and the motor stops. The cycles are those of the seek.
     fn run_off(&mut self, seek: u64) {
         self.lost = true;
-        self.answer(seek, ERROR, vec![self.stat() | 1, 0x04]);
+        self.answer(seek, ERROR, vec![self.stat(), 0x04]);
     }
 
     /// The sector at `at` from 00:00:00 as the drive reads it: the disc's own in the program
@@ -391,8 +391,10 @@ impl Cdrom {
             // Getparam: the mode and the filter.
             0x0f => self.answer(ack, ACKNOWLEDGE, vec![stat, self.mode, 0, self.filter.0, self.filter.1]),
             // After a seek past the end of the disc, the commands that ask where the head is or
-            // what the disc holds fail (psx-spx, `cdrom/getloc`).
-            0x10 | 0x11 | 0x13 | 0x14 | 0x1a if self.lost => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
+            // what the disc holds fail (psx-spx, `cdrom/getloc`); GetlocL and GetlocP with the seek
+            // error bit alone, as the console's log shows them.
+            0x10 | 0x11 if self.lost => self.answer(ack, ERROR, vec![stat, 0x80]),
+            0x13 | 0x14 | 0x1a if self.lost => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
             // GetlocL: the header of the data sector read last; an error before the drive read
             // one, and while the head seeks, which reads no header (psx-spx, `cdrom/getloc`).
             0x10 if !self.header_read || self.seeking > 0 => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
@@ -814,15 +816,15 @@ mod tests {
         let mut cd = drive();
         // The surface ends four minutes after the lead-out starts, at 04:15:25.
         assert_eq!(seek_to(&mut cd, [0x04, 0x15, 0x24]), (COMPLETE, vec![MOTOR]), "the last sector of the lead-out");
-        assert_eq!(seek_to(&mut cd, [0x04, 0x15, 0x25]), (ERROR, vec![SEEK_ERROR | 1, 0x04]), "the motor stops");
-        assert_eq!(ask(&mut cd, 0x10, &[]), (ERROR, vec![SEEK_ERROR | 1, 0x80]));
-        assert_eq!(ask(&mut cd, 0x11, &[]), (ERROR, vec![SEEK_ERROR | 1, 0x80]));
+        assert_eq!(seek_to(&mut cd, [0x04, 0x15, 0x25]), (ERROR, vec![SEEK_ERROR, 0x04]), "the motor stops");
+        assert_eq!(ask(&mut cd, 0x10, &[]), (ERROR, vec![SEEK_ERROR, 0x80]));
+        assert_eq!(ask(&mut cd, 0x11, &[]), (ERROR, vec![SEEK_ERROR, 0x80]));
         assert_eq!(ask(&mut cd, 0x01, &[]), (ACKNOWLEDGE, vec![SEEK_ERROR]));
         // A read there fails alike, after its acknowledge.
         assert_eq!(ask(&mut cd, 0x02, &[0x05, 0x00, 0x00]).0, ACKNOWLEDGE);
         assert_eq!(ask(&mut cd, 0x06, &[]).0, ACKNOWLEDGE);
         assert!(cd.advance(SWEEP * 2, |_| None));
-        assert_eq!(take(&mut cd), (ERROR, vec![SEEK_ERROR | 1, 0x04]));
+        assert_eq!(take(&mut cd), (ERROR, vec![SEEK_ERROR, 0x04]));
         // Init finds the disc again.
         assert_eq!(ask(&mut cd, 0x0a, &[]), (ACKNOWLEDGE, vec![SEEK_ERROR]));
         assert!(cd.advance(SECOND, |_| None));
