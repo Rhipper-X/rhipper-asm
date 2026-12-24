@@ -61,6 +61,13 @@ const BANNER: &[&str] =
 /// console did.
 const RULES: &[(&str, &str)] =
     &[("mdec_readDecodedDma(addr=", "the buffer it reads into is on the stack, whose address moves with the program's build")];
+/// The whole lines a program prints that its log is too old to have, by the program's id: the
+/// released programs were built after their logs, with tests and a total the logs never printed.
+/// Each is forgiven once, and only to its own program.
+const UNRECORDED: &[(&str, &[&str])] = &[
+    ("dma_otc_test", &["pass - testOtcBigTransfer", "pass - testOtcControlBitsAfterTransferWithChopping"]),
+    ("gte_test_all", &["Total tests: 1150"]),
+];
 /// The differences a failure names.
 const SHOWN: usize = 10;
 
@@ -178,6 +185,29 @@ fn lines(text: &str) -> Vec<String> {
                 && !RULES.iter().any(|(start, _)| line.starts_with(start))
         })
         .collect()
+}
+
+/// The lines of [`UNRECORDED`] for the program `id`.
+fn unrecorded(id: &str) -> &'static [&'static str] {
+    UNRECORDED.iter().find(|(program, _)| *program == id).map(|&(_, listed)| listed).unwrap_or_default()
+}
+
+/// A run's lines without the first copy of each `listed` line, which its log is too old to have.
+fn recorded(mut ours: Vec<String>, listed: &[&str]) -> Vec<String> {
+    for line in listed {
+        if let Some(at) = ours.iter().position(|printed| printed == line) {
+            ours.remove(at);
+        }
+    }
+    ours
+}
+
+/// Compares a run's lines with the log's after the lines the log is too old to have are taken out:
+/// the lines that match, the differences, and whether the text is the console's.
+fn against(listed: &[&str], ours: Vec<String>, theirs: &[String], tolerance: u32) -> (usize, Vec<String>, bool) {
+    let ours = recorded(ours, listed);
+    let (matched, differences) = compare(&ours, theirs, tolerance);
+    (matched, differences, matched == theirs.len() && ours.len() == theirs.len())
 }
 
 /// A piece of a line: a number, which a timing program's tolerance applies to, and whether it is
@@ -354,8 +384,9 @@ fn fresh(console: &[u8]) -> usize {
 /// When a run has what it is compared on: the text has as many lines as the reference and has
 /// not moved for some frames, and the video memory, once the program drew, has not either; or
 /// the text has printed no new line, only repeats of its last, and the video memory has not moved,
-/// for [`QUIET`] frames.
-fn end(lines_wanted: Option<usize>, drawing: bool) -> impl FnMut(&Captured) -> bool + Send + 'static {
+/// for [`QUIET`] frames. The text's lines are counted without the `listed` ones its log is too old
+/// to have, which would otherwise end it short of its last.
+fn end(lines_wanted: Option<usize>, drawing: bool, listed: &'static [&'static str]) -> impl FnMut(&Captured) -> bool + Send + 'static {
     let (mut printed, mut counted, mut text_still) = (0, 0, 0);
     let (mut new_lines, mut silent, mut repeating) = (0, 0, false);
     let (mut first, mut last, mut drew, mut picture_still) = (None, 0, false, 0);
@@ -365,7 +396,7 @@ fn end(lines_wanted: Option<usize>, drawing: bool) -> impl FnMut(&Captured) -> b
             silent += 1;
         } else {
             printed = kept.console.len();
-            counted = lines(&String::from_utf8_lossy(&kept.console)).len();
+            counted = recorded(lines(&String::from_utf8_lossy(&kept.console)), listed).len();
             text_still = 0;
             let now = fresh(&kept.console);
             repeating = now == new_lines;
@@ -401,7 +432,7 @@ fn end(lines_wanted: Option<usize>, drawing: bool) -> impl FnMut(&Captured) -> b
 fn run_here(suite: &Suite, program: &Program) {
     let wanted = program.log.as_ref().map(|log| lines(&std::fs::read_to_string(log).unwrap_or_default()).len());
     let cap = if wanted.is_some() || program.picture.is_some() { CAP } else { CAP_UNREFERENCED };
-    let capture = Capture::new().limit(cap).keep_video_memory().until(end(wanted, program.picture.is_some()));
+    let capture = Capture::new().limit(cap).keep_video_memory().until(end(wanted, program.picture.is_some(), unrecorded(&program.id)));
     let fault = start(suite, program, &capture).unwrap_or_else(|e| Some(format!("{e:#}")));
     let kept = capture.lock();
     let dir = out(&program.id);
@@ -591,9 +622,9 @@ fn measure(program: &Program, tolerance: u32) -> Measured {
     let ours = lines(&String::from_utf8_lossy(&text));
     let lines = program.log.as_ref().map(|log| {
         let theirs = lines(&std::fs::read_to_string(log).unwrap_or_default());
-        let (matched, differ) = compare(&ours, &theirs, tolerance);
+        let (matched, differ, exact) = against(unrecorded(&program.id), ours, &theirs, tolerance);
         text_differences = differ;
-        (matched, theirs.len(), ours.len() == theirs.len())
+        (matched, theirs.len(), exact)
     });
     let pixels = program.picture.as_ref().map(|path| {
         let theirs = std::fs::read(path).ok().and_then(|png| ra_asm_platform::png::decode(&png)).unwrap_or_default();
@@ -627,7 +658,7 @@ fn measure(program: &Program, tolerance: u32) -> Measured {
         }
         differ
     });
-    let text_exact = lines.is_none_or(|(matched, total, whole)| matched == total && whole);
+    let text_exact = lines.is_none_or(|(_, _, exact)| exact);
     let exact = (lines.is_some() || pixels.is_some()).then_some(text_exact && pixels.is_none_or(|p| p == 0));
     let all: Vec<&str> = text_differences.iter().chain(&differences).map(String::as_str).collect();
     let _ = std::fs::write(dir.join("differences.txt"), all.join("\n"));
@@ -729,8 +760,8 @@ fn exact(id: &str) {
 /// The board's own rules, which need no suite.
 mod rules {
     use super::{
-        CAP, CAP_UNREFERENCED, Captured, JOBS, Pair, PathBuf, Program, QUIET, STILL, align, board_path, committed, compare, end,
-        expected_frames, lines, processes, same, tolerance, unoptimized,
+        CAP, CAP_UNREFERENCED, Captured, JOBS, Pair, PathBuf, Program, QUIET, STILL, against, align, board_path, committed, compare, end,
+        expected_frames, lines, processes, same, tolerance, unoptimized, unrecorded,
     };
 
     fn text(lines: &[&str]) -> Vec<String> {
@@ -797,12 +828,12 @@ mod rules {
         assert_eq!(expected_frames(&program("cpu_cop", true), Some(141)), 141);
         let mut kept = Captured::default();
         kept.console = b"one\n".to_vec();
-        let mut short = end(Some(3), false);
+        let mut short = end(Some(3), false, &[]);
         for frame in 0..QUIET {
             assert!(!short(&kept), "frame {frame} ends a run short of its reference before it was quiet");
         }
         assert!(short(&kept));
-        let mut whole = end(Some(1), false);
+        let mut whole = end(Some(1), false, &[]);
         assert!((0..STILL).all(|_| !whole(&kept)) && whole(&kept));
     }
 
@@ -813,7 +844,7 @@ mod rules {
     fn a_repeated_line_is_silence() {
         let mut kept = Captured::default();
         kept.console = b"Done.\n".to_vec();
-        let mut repeating = end(Some(2), false);
+        let mut repeating = end(Some(2), false, &[]);
         for frame in 0..QUIET {
             kept.console.extend_from_slice(b"VSync: timeout\n\n");
             assert!(!repeating(&kept), "frame {frame} ends a run that repeats its line before it was quiet");
@@ -822,11 +853,43 @@ mod rules {
         assert!(repeating(&kept));
 
         let mut kept = Captured::default();
-        let mut printing = end(Some(2), false);
+        let mut printing = end(Some(2), false, &[]);
         for frame in 0..QUIET * 2 {
             kept.console.extend_from_slice(format!("step {frame}\n").as_bytes());
             assert!(!printing(&kept), "frame {frame} ends a run still printing new lines");
         }
+    }
+
+    /// A line its log is too old to have is taken out of a program's run once and only for its
+    /// own program: its failing form, a second copy and another program's line still spoil it.
+    #[test]
+    fn a_line_the_log_is_too_old_for_is_forgiven_once() {
+        let (otc, gte) = (unrecorded("dma_otc_test"), unrecorded("gte_test_all"));
+        assert!(unrecorded("gpu_quad").is_empty());
+        let theirs = text(&["pass - testOtcStandard", "Done"]);
+        let listed = text(&["pass - testOtcStandard", "pass - testOtcBigTransfer", "Done"]);
+        assert_eq!(against(otc, listed.clone(), &theirs, 0), (2, Vec::new(), true));
+        assert!(!against(&[], listed.clone(), &theirs, 0).2);
+        assert!(!against(gte, listed, &theirs, 0).2, "another program's line is forgiven");
+        let (matched, differences, exact) =
+            against(otc, text(&["pass - testOtcStandard", "fail - testOtcBigTransfer: 1 != 0", "Done"]), &theirs, 0);
+        assert_eq!((matched, exact), (2, false));
+        assert_eq!(differences, ["after line 1: only the run's `fail - testOtcBigTransfer: 1 != 0`"]);
+        let twice = text(&["pass - testOtcStandard", "pass - testOtcBigTransfer", "pass - testOtcBigTransfer", "Done"]);
+        assert_eq!(
+            against(otc, twice, &theirs, 0),
+            (2, vec!["after line 1: only the run's `pass - testOtcBigTransfer`".to_owned()], false)
+        );
+        let total = text(&["Passed tests: 1150", "Failed tests: 0", "Total tests: 1150"]);
+        assert!(against(gte, total, &text(&["Passed tests: 1150", "Failed tests: 0"]), 0).2);
+
+        // Counted with its listed line, a run would have the log's two lines before its last.
+        let mut kept = Captured::default();
+        kept.console = b"pass - testOtcStandard\npass - testOtcBigTransfer\n".to_vec();
+        let mut run = end(Some(2), false, otc);
+        assert!((0..=STILL).all(|_| !run(&kept)), "a run ends on a line its log is too old to have");
+        kept.console.extend_from_slice(b"Done\n");
+        assert!((0..STILL).all(|_| !run(&kept)) && run(&kept));
     }
 
     /// The board leaves four threads to the machine, runs at least one process and at most `JOBS`.
