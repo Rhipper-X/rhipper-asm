@@ -230,12 +230,13 @@ unsafe extern "C-unwind" fn call(import: u64, a0: u64, a1: u64, a2: u64, a3: u64
         ra_asm_lift::run::gte_command(registers, a1 as u32);
         return 0;
     }
-    let args: Vec<Value> = [a0, a1, a2, a3, a4, a5].into_iter().take(ty.params.len()).map(|a| Value::Int(u128::from(a))).collect();
+    let args = [a0, a1, a2, a3, a4, a5].map(|a| Value::Int(u128::from(a)));
+    let args = &args[..ty.params.len().min(6)];
     native::with(|vm, host| {
         arrive(vm);
         ra_asm_lift::run::phase(7);
         ra_asm_lift::run::phase_detail(import as u32);
-        let value = vm.host_call(host, name, ty, &args)?;
+        let value = vm.host_call(host, name, ty, args)?;
         leave(vm);
         Ok(if ty.ret == ra_asm_ir::Type::Void { 0 } else { value.as_u64() })
     })
@@ -463,6 +464,14 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
                 "ra: of {seconds:.2} s: {draw:.2} drawing, {sound:.2} mixing sound, {show:.2} showing frames, {:.2} the rest (the program and the run)",
                 seconds - draw - sound - show
             );
+        }
+        // The frames that took longer than the console's, each with where its time went.
+        let (frames, slow) = ra_asm_lift::run::slow_frames();
+        if frames > 0 {
+            eprintln!("ra: {} of {frames} frames took longer than the console's", slow.len());
+            for f in &slow {
+                eprintln!("ra:   {f}");
+            }
         }
         // Where the instructions went, by count: the compiled code's and the processor's, the
         // addresses the processor's runs started at that hold the most of its, each with why no

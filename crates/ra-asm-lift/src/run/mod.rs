@@ -36,7 +36,8 @@ pub use r3000::loaded as loaded_code;
 pub use r3000::stats as processor_stats;
 pub use ra_asm_platform::host::Capture;
 pub use ra_asm_platform::profile::{
-    detail as phase_detail, details as phase_details, phase, sample as phase_sampler, samples as phase_samples, seconds as device_seconds,
+    PHASES, detail as phase_detail, details as phase_details, phase, sample as phase_sampler, samples as phase_samples,
+    seconds as device_seconds, slow as slow_frames,
 };
 pub use ra_asm_platform::psx::gte::command as gte_command;
 

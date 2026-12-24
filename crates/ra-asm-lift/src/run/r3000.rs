@@ -27,6 +27,9 @@ use super::host::Runtime;
 use crate::raise::prototypes::{PSX_SETJMP, psx_bios, psx_syscall};
 use crate::state::{MIPS_HI, MIPS_LO, N64_COP0, PSX_GP, PSX_GTE};
 
+/// What is known of addresses of the program's code, which a call looks up.
+type Addresses<T> = std::collections::HashMap<u64, T, std::hash::BuildHasherDefault<ra_asm_ir::interp::memory::Spread>>;
+
 /// What ends the run of an exception's handler from inside a lifted function it called: the
 /// jump back to where the exception was taken, as a fault the exception's own frame reads.
 pub(super) const RETURNED: &str = "the exception's handler returned";
@@ -80,8 +83,11 @@ pub(super) struct Processor {
     /// The program a ROM is beside was entered in the shell's stead.
     booted: bool,
     /// For each run of code the program copies into RAM ([`crate::Resident`]): the watch of its
-    /// range, and the functions whose bytes the RAM was found to hold since the last write there.
-    resident: Vec<(usize, std::collections::HashSet<u64>)>,
+    /// range, and the functions looked at since the last write there, each with whether the RAM
+    /// holds its bytes.
+    resident: Vec<(usize, Addresses<bool>)>,
+    /// Whether an address is inside a function of the resident program of a tag, past its entry.
+    inside: std::collections::HashMap<(u64, u64), bool>,
     /// The calls and jumps of lifted code through the run that are open, innermost last: each
     /// one's target and the block it was made from.
     nest: Vec<(u32, u32)>,
@@ -114,6 +120,7 @@ impl Processor {
             returned: 0,
             booted: false,
             resident: Vec::new(),
+            inside: std::collections::HashMap::new(),
             nest: Vec::new(),
             left_by_rfe: false,
             isolated: None,
@@ -238,8 +245,7 @@ pub mod stats {
     static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
 
     pub(super) fn on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("RA_RUN_STATS").is_some())
+        ra_asm_platform::profile::on()
     }
 
     fn count(what: impl FnOnce(&mut Counts)) {
@@ -252,6 +258,12 @@ pub mod stats {
 
     pub(super) fn add(entry: u32, instructions: u64) {
         count(|counts| counts.add(entry, instructions));
+        ra_asm_platform::profile::processed(entry, instructions);
+    }
+
+    /// Whether a run of the processor started at `entry` before.
+    pub(super) fn started(entry: u32) -> bool {
+        COUNTS.lock().is_ok_and(|counts| counts.as_ref().is_some_and(|counts| counts.why.contains_key(&entry)))
     }
 
     pub(super) fn start(entry: u32, why: Why) {
@@ -739,6 +751,23 @@ fn sext(word: u32) -> u64 {
     i64::from(word.cast_signed()).cast_unsigned()
 }
 
+/// The register and the address of a stub's four words: `lui r, high`, `addiu` or `ori r, r, low`,
+/// `jr r` and a `nop`.
+fn stub(words: [u32; 4]) -> Option<(u32, u32)> {
+    let [high, low, jump, slot] = words;
+    let register = (high >> 16) & 31;
+    let same = (low >> 21) & 31 == register && (low >> 16) & 31 == register;
+    if high >> 21 != 0x0f << 5 || !same || matches!(register, 0 | 28) || jump != (register << 21) | 8 || slot != 0 {
+        return None;
+    }
+    let base = high << 16;
+    match low >> 26 {
+        0x09 => Some((register, base.wrapping_add(low as u16 as i16 as u32))),
+        0x0d => Some((register, base | (low & 0xffff))),
+        _ => None,
+    }
+}
+
 /// The instruction word at `pc`: from the RAM where the run mapped it, whatever segment the
 /// address names it through, or from the memory where a load reads it, though as no load: the
 /// clock counts the processor's instructions as the lifted code's, which fetches none.
@@ -821,20 +850,19 @@ impl Runtime<'_> {
         let Ok(processor) = self.processor() else { return Ok(true) };
         while processor.resident.len() < lifted.resident.len() {
             let (start, len) = lifted.resident[processor.resident.len()].code();
-            processor.resident.push((vm.memory.watch(start, len), std::collections::HashSet::new()));
+            processor.resident.push((vm.memory.watch(start, len), Addresses::default()));
         }
         let (watch, held) = &mut processor.resident[index];
         if vm.memory.take_written(*watch) {
             held.clear();
         }
-        if held.contains(&at) {
-            return Ok(true);
+        // A function another program's was loaded over is asked about as often as one that is there.
+        if let Some(&holds) = held.get(&at) {
+            return Ok(holds);
         }
-        if !lifted.resident[index].holds(at, |start, len| vm.memory.read_vec(start, len).ok()) {
-            return Ok(false);
-        }
-        self.processor()?.resident[index].1.insert(at);
-        Ok(true)
+        let holds = lifted.resident[index].holds(at, |start, len| vm.memory.read_vec(start, len).ok());
+        self.processor()?.resident[index].1.insert(at, holds);
+        Ok(holds)
     }
 
     /// The resident programs `at` is in that count there: a program another is loaded over while
@@ -922,6 +950,10 @@ impl Runtime<'_> {
             eprintln!("> the processor at {target:#x}");
         }
         let link = vm.memory.read_u64(state + 8 * 31)? as u32;
+        if let Some(at) = self.psx_stub(vm, state, target)? {
+            vm.call_lifted(self, at, state)?;
+            return self.psx_returned(vm, state, link);
+        }
         loaded::meet(target, false);
         stats::cross(true);
         let returned = self.r3000_run(vm, state, target, Frame::Function)?;
@@ -943,6 +975,38 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// The lifted function a kernel's stub at `target` jumps to, when the code there is one: an
+    /// address made in a register, a jump through it and an empty slot, which is how a kernel's
+    /// tables of functions are entered (`0xa0`, `0xb0`, `0xc0`). A program calls them thousands of
+    /// times a frame, too often to start the processor for four instructions. They are counted
+    /// and their register written as the processor would have; an interrupt due is taken in the
+    /// function.
+    fn psx_stub(&mut self, vm: &mut Vm<'_>, state: u64, target: u32) -> Result<Option<u64>, Stop> {
+        if !self.processor()?.kernel || target & 0x1fff_ffff >= 0x80_0000 {
+            return Ok(None);
+        }
+        let Some((register, to)) = stub([0, 4, 8, 12].map(|n| fetch(vm, target.wrapping_add(n)).unwrap_or(!0))) else {
+            return Ok(None);
+        };
+        let Some(at) = self.psx_lifted(vm, u64::from(to))? else { return Ok(None) };
+        let name = vm.name_at(at).unwrap_or_default();
+        if !vm.function(name).is_some_and(|f| f.ty.params == [Type::Ptr] && f.ty.ret == Type::Void) {
+            return Ok(None);
+        }
+        if matches!(target & 0x1fff_ffff, 0xa0 | 0xb0) {
+            let mut r = [0; 32];
+            for n in [4, 5, 6, 9] {
+                r[n] = vm.memory.read_u64(state + 8 * n as u64)? as u32;
+            }
+            self.psx_tty(vm, &r, target & 0xff)?;
+        }
+        vm.memory.write_u64(state + 8 * u64::from(register), sext(to))?;
+        vm.instructions += 4;
+        vm.steps += 4;
+        vm.memory.instructions = vm.instructions;
+        Ok(Some(at))
+    }
+
     /// A lifted function's jump through a register to `target` (`ra_psx_jump`): into the middle
     /// of a function the run has lifted from RAM it is no call, and the processor goes on there
     /// from the run's first frame; anywhere else the jump is made as a call is.
@@ -952,10 +1016,21 @@ impl Runtime<'_> {
             return Ok(());
         }
         let at = 0x8000_0000 | (physical & 0x1f_ffff);
-        let residents = Self::psx_residents(self.lifted, vm, at);
-        let inside = residents.iter().any(|part| {
-            !part.functions.contains_key(&at) && part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at))
-        });
+        // A program makes such jumps thousands of times a frame, to few places: whether a place is
+        // inside a function of a program is looked for once, and which program is there only where
+        // one has something at it.
+        let lifted = self.lifted;
+        let known = &mut self.processor()?.inside;
+        let mut inside = |part: &crate::Resident| {
+            *known.entry((part.tag, at)).or_insert_with(|| {
+                !part.functions.contains_key(&at) && part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at))
+            })
+        };
+        if !lifted.resident.iter().any(|part| part.covers(at) && (inside(part) || part.continuations.contains(&at))) {
+            return Ok(());
+        }
+        let residents = Self::psx_residents(lifted, vm, at);
+        let inside = residents.iter().any(|part| inside(part));
         // Where an earlier run saw such a jump land, the lift has an entry: the jump is still
         // no call, and the function there is entered from the run's first frame.
         let continues = residents.iter().any(|part| part.continuations.contains(&at));
@@ -1097,7 +1172,7 @@ impl Runtime<'_> {
         let mut slot = false;
         let mut count = 0u64;
         let kernel = self.processor()?.kernel;
-        if stats::on() {
+        if stats::on() && !stats::started(entry) {
             let why = self.psx_why(vm, entry);
             stats::start(entry, why);
         }
@@ -1143,7 +1218,7 @@ impl Runtime<'_> {
             }
             let current = cpu.pc;
             if kernel && matches!(current & 0x1fff_ffff, 0xa0 | 0xb0) {
-                self.psx_tty(vm, &cpu, current & 0xff)?;
+                self.psx_tty(vm, &cpu.r, current & 0xff)?;
             }
             let word = match fetch(vm, current) {
                 Ok(word) if (current.trailing_zeros() >= 2 && !in_scratchpad(current)) || !kernel => word,
@@ -1258,13 +1333,12 @@ impl Runtime<'_> {
             self.r3000_bios(vm, state, cpu, entry)?;
         } else if let Some(at) = self.psx_lifted(vm, u64::from(target))? {
             stats::trail(|| format!("processor -> lifted {at:#x} ({arrival_name}) ra {link:#x} sp {:#x} t1 {:#x}", cpu.r[29], cpu.r[9]));
-            let name = vm.name_at(at).unwrap_or_default().to_owned();
-            if !vm.function(&name).is_some_and(|f| f.ty.params == [Type::Ptr] && f.ty.ret == Type::Void) {
+            if !vm.name_at(at).and_then(|name| vm.function(name)).is_some_and(|f| f.ty.params == [Type::Ptr] && f.ty.ret == Type::Void) {
                 return Ok(None);
             }
             self.r3000_flush(vm, state, cpu)?;
             stats::cross(false);
-            let called = vm.call_named(self, &name, vec![Value::Int(u128::from(state))]);
+            let called = vm.call_lifted(self, at, state);
             ra_asm_platform::profile::phase(2);
             called?;
             self.psx_returned(vm, state, link)?;
@@ -1292,9 +1366,9 @@ impl Runtime<'_> {
     /// program prints is taken where it enters the kernel, at the table `entry` (`0xa0` or
     /// `0xb0`) with the number of `putchar`, `puts` or a `write` to the standard output in `t1`.
     /// The kernel's own function runs after as it would.
-    fn psx_tty(&mut self, vm: &mut Vm<'_>, cpu: &Cpu, entry: u32) -> Result<(), Stop> {
-        let [a0, a1, a2] = [cpu.r[4], cpu.r[5], cpu.r[6]].map(u64::from);
-        let text = match (entry, cpu.r[9] & 0xff) {
+    fn psx_tty(&mut self, vm: &mut Vm<'_>, r: &[u32; 32], entry: u32) -> Result<(), Stop> {
+        let [a0, a1, a2] = [r[4], r[5], r[6]].map(u64::from);
+        let text = match (entry, r[9] & 0xff) {
             (0xa0, 0x3c) | (0xb0, 0x3d) => vec![a0 as u8],
             (0xa0, 0x3e) | (0xb0, 0x3f) => {
                 let mut text = Vec::new();

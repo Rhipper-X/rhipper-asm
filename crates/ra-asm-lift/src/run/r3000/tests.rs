@@ -67,6 +67,24 @@ fn the_stats_count_the_processors_instructions_by_why_each_was_not_compiled() {
     assert_eq!(Why::Middle.name(), "entered in the middle");
 }
 
+/// A kernel's stub is an address made in a register, a jump through it and an empty slot, and
+/// nothing else is.
+#[test]
+fn a_stub_is_an_address_and_a_jump_to_it() {
+    // lui $t0, 0; addiu $t0, $t0, 0x5c4; jr $t0; nop
+    let words = [0x3c08_0000, 0x2508_05c4, 0x0100_0008, 0];
+    assert_eq!(super::stub(words), Some((8, 0x5c4)));
+    // The low half is signed for `addiu` and not for `ori`.
+    assert_eq!(super::stub([0x3c08_8001, 0x2508_fffc, 0x0100_0008, 0]), Some((8, 0x8000_fffc)));
+    assert_eq!(super::stub([0x3c08_8001, 0x3508_fffc, 0x0100_0008, 0]), Some((8, 0x8001_fffc)));
+    // Another register jumped through, a full slot, a call.
+    for (n, word) in [(2, 0x0120_0008), (3, 0x2508_0001), (2, 0x0100_f809)] {
+        let mut other = words;
+        other[n] = word;
+        assert_eq!(super::stub(other), None);
+    }
+}
+
 /// The RAM of a made program that loads two pieces of code at `0x8000_0100` in turn, the second
 /// over the first, and calls into each: with the calls and the continuation it meets, in order.
 fn loads() -> (Vec<u8>, Vec<(Vec<u8>, Vec<(u32, bool)>)>) {
