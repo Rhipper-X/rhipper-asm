@@ -87,6 +87,8 @@ pub(super) struct Processor {
     resident: Vec<Held>,
     /// Whether an address is inside a function of the resident program of a tag, past its entry.
     inside: std::collections::HashMap<(u64, u64), bool>,
+    /// Whether any resident program has an address inside a function, or goes on there.
+    landings: Addresses<bool>,
     /// The calls and jumps of lifted code through the run that are open, innermost last: each
     /// one's target and the block it was made from.
     nest: Vec<(u32, u32)>,
@@ -120,6 +122,7 @@ impl Processor {
             booted: false,
             resident: Vec::new(),
             inside: std::collections::HashMap::new(),
+            landings: Addresses::default(),
             nest: Vec::new(),
             left_by_rfe: false,
             isolated: None,
@@ -140,17 +143,48 @@ struct Held {
     /// The watch of the range the program's functions lie in.
     watch: usize,
     functions: Addresses<bool>,
+    /// The first address of the range, and a bit for each word of it that is an instruction of a
+    /// function: a kernel writes its own variables, which lie among its functions, all the time.
+    start: u64,
+    code: Vec<u64>,
 }
 
 impl Held {
     fn new(memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident) -> Self {
         let (start, len) = part.code();
-        Self { watch: memory.watch(start, len), functions: Addresses::default() }
+        let mut code = vec![0u64; (len / 4) as usize / 64 + 1];
+        for &(from, to) in part.functions.values().flatten() {
+            for word in (from - start) / 4..(to - start).div_ceil(4) {
+                if let Some(bits) = code.get_mut(word as usize / 64) {
+                    *bits |= 1 << (word % 64);
+                }
+            }
+        }
+        Self { watch: memory.watch(start, len), functions: Addresses::default(), start, code }
+    }
+
+    /// Whether an instruction of a function lies in the bytes from `from` to `to`.
+    fn is_code(&self, from: u64, to: u64) -> bool {
+        let first = (from.saturating_sub(self.start) / 4) as usize;
+        let last = (to.saturating_sub(self.start).div_ceil(4) as usize).min(self.code.len() * 64);
+        if first >= last {
+            return false;
+        }
+        // Sixty-four words at a time: many writes are told of as one span over them all.
+        let (low, high) = (first / 64, (last - 1) / 64);
+        self.code[low..=high].iter().enumerate().any(|(n, &bits)| {
+            let from_first = if n == 0 { !0 << (first % 64) } else { !0 };
+            let to_last = if low + n == high { !0 >> (63 - (last - 1) % 64) } else { !0 };
+            bits & from_first & to_last != 0
+        })
     }
 
     /// Whether the RAM holds the bytes the function of `part` at `at` was lifted from.
     fn holds(&mut self, memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident, at: u64) -> bool {
         for (from, to) in memory.take_writes(self.watch) {
+            if !self.is_code(from, to) {
+                continue;
+            }
             self.functions.retain(|&entry, _| !part.touches(entry, from, to));
         }
         *self.functions.entry(at).or_insert_with(|| part.holds(at, |start, len| memory.read_vec(start, len).ok()))
@@ -1035,13 +1069,19 @@ impl Runtime<'_> {
         // inside a function of a program is looked for once, and which program is there only where
         // one has something at it.
         let lifted = self.lifted;
-        let known = &mut self.processor()?.inside;
+        let processor = self.processor()?;
+        if processor.landings.get(&at) == Some(&false) {
+            return Ok(());
+        }
+        let known = &mut processor.inside;
         let mut inside = |part: &crate::Resident| {
             *known.entry((part.tag, at)).or_insert_with(|| {
                 !part.functions.contains_key(&at) && part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at))
             })
         };
-        if !lifted.resident.iter().any(|part| part.covers(at) && (inside(part) || part.continuations.contains(&at))) {
+        let lands = lifted.resident.iter().any(|part| part.covers(at) && (inside(part) || part.continuations.contains(&at)));
+        processor.landings.insert(at, lands);
+        if !lands {
             return Ok(());
         }
         let residents = Self::psx_residents(lifted, vm, at);
