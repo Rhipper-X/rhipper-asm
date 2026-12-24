@@ -412,16 +412,8 @@ impl Runtime<'_> {
         };
         let lifted = self.lifted;
         let known = |vm: &Vm<'_>, at: u64| matches!(vm.symbol_at(at), Some(Symbol::Function(_)));
-        let mut resident = false;
-        // Two programs may have a function there, one loaded over the other: the one whose
-        // bytes the RAM holds.
-        for (index, part) in lifted.resident.iter().enumerate().filter(|(_, part)| part.covers(at)) {
-            resident = true;
-            if known(vm, part.tag | at) && self.psx_holds(vm, index, at)? {
-                return Ok(Some(part.tag | at));
-            }
-        }
-        Ok((!resident && known(vm, at)).then_some(at))
+        let found = lifted.resident_function(at, |index, tagged| Ok::<_, Stop>(known(vm, tagged) && self.psx_holds(vm, index, at)?))?;
+        Ok(found.filter(|&found| known(vm, found)))
     }
 
     /// Whether the RAM holds the bytes the function at `at` of the resident program `index` was
@@ -440,13 +432,8 @@ impl Runtime<'_> {
         if held.contains(&at) {
             return Ok(true);
         }
-        let part = &lifted.resident[index];
-        for &(start, end) in part.functions.get(&at).map_or(&[][..], Vec::as_slice) {
-            let from = (start - part.start) as usize;
-            let expected = part.bytes.get(from..from + (end - start) as usize);
-            if expected.is_none_or(|bytes| vm.memory.read_vec(start, end - start).is_ok_and(|now| now != bytes)) {
-                return Ok(false);
-            }
+        if !lifted.resident[index].holds(at, |start, len| vm.memory.read_vec(start, len).ok()) {
+            return Ok(false);
         }
         self.processor()?.resident[index].1.insert(at);
         Ok(true)

@@ -147,6 +147,16 @@ impl Resident {
         let end = ranges().map(|r| r.1).max().unwrap_or(self.start);
         (start, end.saturating_sub(start))
     }
+
+    /// Whether the RAM holds the bytes the function at `at` was lifted from, `read` giving its
+    /// bytes at an address and of a length: a read the RAM does not answer changes nothing.
+    pub fn holds(&self, at: u64, mut read: impl FnMut(u64, u64) -> Option<Vec<u8>>) -> bool {
+        self.functions.get(&at).map_or(&[][..], Vec::as_slice).iter().all(|&(start, end)| {
+            let from = (start - self.start) as usize;
+            let expected = self.bytes.get(from..from + (end - start) as usize);
+            expected.is_some_and(|bytes| read(start, end - start).is_none_or(|now| now == bytes))
+        })
+    }
 }
 
 /// What the addresses of a program's functions carry in [`Lifted::functions`] where another
@@ -516,6 +526,22 @@ impl Lifted {
             traced_calls: self.traced_calls.clone(),
             devices: self.devices,
         }
+    }
+
+    /// The function the code in RAM at `at` (a `kseg0` address) is, by its address in
+    /// [`Lifted::functions`]. Two programs may have a function there, one loaded over the other:
+    /// of the [`Lifted::resident`] programs that lie there, the first that `holds` says has its
+    /// function in RAM (given the program's index and the function's tagged address), and `None`
+    /// when none has, the code being no function the lift saw. `at` itself where none lies there.
+    pub fn resident_function<E>(&self, at: u64, mut holds: impl FnMut(usize, u64) -> Result<bool, E>) -> Result<Option<u64>, E> {
+        let mut covered = false;
+        for (index, part) in self.resident.iter().enumerate().filter(|(_, part)| part.covers(at)) {
+            covered = true;
+            if holds(index, part.tag | at)? {
+                return Ok(Some(part.tag | at));
+            }
+        }
+        Ok((!covered).then_some(at))
     }
 
     /// Gives every lifted function the analysis's name for it (`main_`, `Shape_vf1`, `fib`) in
@@ -1603,3 +1629,6 @@ mod parallel_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
