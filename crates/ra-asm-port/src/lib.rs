@@ -17,6 +17,10 @@ use ra_asm_ir::interp::{Stop, Value};
 use ra_asm_ir::types::FnType;
 use ra_asm_lift::run::{Capture, Console, Native, Options};
 
+use crate::options::arguments;
+
+mod options;
+
 /// A compiled function with the address the program has it at; the table ends at one of no
 /// code.
 #[repr(C)]
@@ -227,68 +231,6 @@ unsafe extern "C-unwind" fn call(import: u64, a0: u64, a1: u64, a2: u64, a3: u64
         leave(vm);
         Ok(if ty.ret == ra_asm_ir::Type::Void { 0 } else { value.as_u64() })
     })
-}
-
-/// How the run meets this machine, by the port's arguments.
-struct Arguments {
-    frames: Option<u64>,
-    frame_dir: Option<PathBuf>,
-    disc: Option<PathBuf>,
-    files: Option<PathBuf>,
-    headless: bool,
-    stats: bool,
-    /// The buttons a headless run holds from a frame on: `<frame>:<buttons>`.
-    pads: Vec<String>,
-    /// Where a headless run writes its sound.
-    wav: Option<PathBuf>,
-    /// Where the run writes the entries of the functions it called that it had no lift of.
-    entries: Option<PathBuf>,
-}
-
-const USAGE: &str = "\
-The port of a console's program.
-
-  --disc <PATH>       The disc in the drive: an ISO image, or the directory of its files
-  --files <DIR>       The directory of the console's other devices' files (the memory cards')
-  --headless          Show no window
-  --frames <N>        Stop after this many frames (headless)
-  --frame-dir <DIR>   Write each frame there as a PNG (headless)
-  --pad <F>:<BUTTONS> Hold these buttons from frame F on (headless): `300:start`, `360:none`
-  --wav <FILE>        Write the run's sound there (headless)
-  --entries <FILE>    Write the entries of the functions the run called and had no lift of, and
-                      the code it loaded at run time to the directory <FILE stem>-loaded beside it
-  --stats             Say how many instructions ran, how fast and where, as the run ends";
-
-fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
-    let mut out = Arguments {
-        frames: None,
-        frame_dir: None,
-        disc: None,
-        files: None,
-        headless: false,
-        stats: false,
-        pads: Vec::new(),
-        wav: None,
-        entries: None,
-    };
-    let mut args = args.iter().skip(1);
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| anyhow::anyhow!("{arg} takes a value\n\n{USAGE}"));
-        match arg.as_str() {
-            "--frames" => out.frames = Some(value()?.parse()?),
-            "--frame-dir" => out.frame_dir = Some(value()?.into()),
-            "--disc" => out.disc = Some(value()?.into()),
-            "--files" => out.files = Some(value()?.into()),
-            "--pad" => out.pads.push(value()?.clone()),
-            "--wav" => out.wav = Some(value()?.into()),
-            "--entries" => out.entries = Some(value()?.into()),
-            "--headless" => out.headless = true,
-            "--stats" => out.stats = true,
-            _ => anyhow::bail!("{arg}: no such option\n\n{USAGE}"),
-        }
-    }
-    out.headless |= out.frames.is_some() || out.frame_dir.is_some();
-    Ok(out)
 }
 
 /// The directory beside the `--entries` file the run records the code its program loads into:
@@ -538,3 +480,6 @@ pub unsafe extern "C" fn ra_port_main(port: *const Port, argc: c_int, argv: *con
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

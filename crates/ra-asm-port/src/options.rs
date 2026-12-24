@@ -1,0 +1,66 @@
+//! The port's command line: what its arguments ask of the run.
+
+use std::path::PathBuf;
+
+/// How the run meets this machine, by the port's arguments.
+pub(crate) struct Arguments {
+    pub frames: Option<u64>,
+    pub frame_dir: Option<PathBuf>,
+    pub disc: Option<PathBuf>,
+    pub files: Option<PathBuf>,
+    pub headless: bool,
+    pub stats: bool,
+    /// The buttons a headless run holds from a frame on: `<frame>:<buttons>`.
+    pub pads: Vec<String>,
+    /// Where a headless run writes its sound.
+    pub wav: Option<PathBuf>,
+    /// Where the run writes the entries of the functions it called that it had no lift of.
+    pub entries: Option<PathBuf>,
+}
+
+const USAGE: &str = "\
+The port of a console's program.
+
+  --disc <PATH>       The disc in the drive: an ISO image, or the directory of its files
+  --files <DIR>       The directory of the console's other devices' files (the memory cards')
+  --headless          Show no window
+  --frames <N>        Stop after this many frames (headless)
+  --frame-dir <DIR>   Write each frame there as a PNG (headless)
+  --pad <F>:<BUTTONS> Hold these buttons from frame F on (headless): `300:start`, `360:none`
+  --wav <FILE>        Write the run's sound there (headless)
+  --entries <FILE>    Write the entries of the functions the run called and had no lift of, and
+                      the code it loaded at run time to the directory <FILE stem>-loaded beside it
+  --stats             Say how many instructions ran, how fast and where, as the run ends";
+
+/// The run's options from the port's arguments, the program's name first.
+pub(crate) fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
+    let mut out = Arguments {
+        frames: None,
+        frame_dir: None,
+        disc: None,
+        files: None,
+        headless: false,
+        stats: false,
+        pads: Vec::new(),
+        wav: None,
+        entries: None,
+    };
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| anyhow::anyhow!("{arg} takes a value\n\n{USAGE}"));
+        match arg.as_str() {
+            "--frames" => out.frames = Some(value()?.parse()?),
+            "--frame-dir" => out.frame_dir = Some(value()?.into()),
+            "--disc" => out.disc = Some(value()?.into()),
+            "--files" => out.files = Some(value()?.into()),
+            "--pad" => out.pads.push(value()?.clone()),
+            "--wav" => out.wav = Some(value()?.into()),
+            "--entries" => out.entries = Some(value()?.into()),
+            "--headless" => out.headless = true,
+            "--stats" => out.stats = true,
+            _ => anyhow::bail!("{arg}: no such option\n\n{USAGE}"),
+        }
+    }
+    out.headless |= out.frames.is_some() || out.frame_dir.is_some();
+    Ok(out)
+}
