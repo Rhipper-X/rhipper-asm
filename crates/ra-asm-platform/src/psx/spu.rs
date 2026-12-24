@@ -129,6 +129,13 @@ pub struct Spu {
     /// The volumes now, a left and a right for each voice and for the mix, which a sweep moves.
     volumes: [[Sweep; 2]; VOICES],
     main_volume: [Sweep; 2],
+    /// The interrupt's flag in the status register, set when an access reaches the watched
+    /// address and cleared by the control register's acknowledge, and its edge, which the
+    /// interrupt controller has not taken yet.
+    irq: bool,
+    raised: bool,
+    /// The sample of the four capture buffers written next, `0..0x200`.
+    capture: usize,
 }
 
 impl Default for Spu {
@@ -152,9 +159,15 @@ const NOISE_ON: usize = 0x194;
 const KEY_ON: usize = 0x188;
 const KEY_OFF: usize = 0x18c;
 const ENDX: usize = 0x19c;
+/// The address in the sound memory whose access raises the interrupt, in eights of a byte.
+const IRQ_ADDRESS: usize = 0x1a4;
 const TRANSFER_ADDRESS: usize = 0x1a6;
 const TRANSFER_FIFO: usize = 0x1a8;
 const CONTROL: usize = 0x1aa;
+const TRANSFER_CONTROL: usize = 0x1ac;
+/// The four capture buffers at the start of the sound memory, of 0x200 samples each: the drive's
+/// left and right before their volume, and voices 1 and 3 under their envelopes.
+const CAPTURE: usize = 0x400;
 /// The volume of the drive's sound, a side each.
 const CD_VOLUME: usize = 0x1b0;
 const STATUS: usize = 0x1ae;
@@ -180,7 +193,36 @@ impl Spu {
             noise_timer: 0,
             volumes: [[Sweep::default(); 2]; VOICES],
             main_volume: [Sweep::default(); 2],
+            irq: false,
+            raised: false,
+            capture: 0,
         }
+    }
+
+    /// The byte the interrupt watches, while the control register enables it.
+    fn watched(&self) -> Option<usize> {
+        let control = self.regs[CONTROL / 2];
+        (control & 0x8040 == 0x8040).then(|| usize::from(self.regs[IRQ_ADDRESS / 2]) * 8)
+    }
+
+    /// An access reached the watched address: the flag is set, and the interrupt raised if it
+    /// was not set already.
+    fn reached(&mut self) {
+        if !self.irq {
+            self.irq = true;
+            self.raised = true;
+        }
+    }
+
+    /// Whether the unit raised its interrupt since this was last asked.
+    pub fn interrupted(&mut self) -> bool {
+        std::mem::take(&mut self.raised)
+    }
+
+    /// Whether the transfer control register's capture bits are set, without which a capture
+    /// raises no interrupt and the status shows no half.
+    fn capturing(&self) -> bool {
+        self.regs[TRANSFER_CONTROL / 2] & 0xc != 0
     }
 
     /// The twenty-four voices' flags of the register pair at `at`.
@@ -194,8 +236,12 @@ impl Spu {
         match offset {
             ENDX => self.endx as u16,
             o if o == ENDX + 2 => (self.endx >> 16) as u16,
-            // The status mirrors the control's mode bits, which a program waits to see.
-            STATUS => self.regs[CONTROL / 2] & 0x3f,
+            // The status mirrors the control's mode bits, which a program waits to see, with the
+            // interrupt's flag and the capture buffers' half being written.
+            STATUS => {
+                let half = self.capturing() && self.capture >= 0x100;
+                (self.regs[CONTROL / 2] & 0x3f) | (u16::from(self.irq) << 6) | (u16::from(half) << 11)
+            }
             o if o < VOICES * 0x10 && o & 0xf == 0xc => self.voices[o >> 4].level as u16,
             o if o < VOICES * 0x10 && o & 0xf == 0xe => (self.voices[o >> 4].repeat / 8) as u16,
             o if o == MAIN_VOLUME_NOW || o == MAIN_VOLUME_NOW + 2 => self.main_volume[(o - MAIN_VOLUME_NOW) / 2].level as u16,
@@ -220,6 +266,8 @@ impl Spu {
             o if o == KEY_OFF + 2 => self.key(u32::from(value) << 16, false),
             TRANSFER_ADDRESS => self.transfer = usize::from(value) * 8,
             TRANSFER_FIFO => self.push(&value.to_le_bytes()),
+            // Clearing the enable acknowledges the interrupt.
+            CONTROL if value & 0x40 == 0 => self.irq = false,
             o if o < VOICES * 0x10 && o & 0xf == 0xe => {
                 let voice = &mut self.voices[o >> 4];
                 voice.repeat = usize::from(value) * 8;
@@ -231,16 +279,27 @@ impl Spu {
 
     /// Bytes for the sound memory, as the transfer port or a DMA block writes them.
     pub fn push(&mut self, bytes: &[u8]) {
+        let watched = self.watched();
         for &byte in bytes {
-            self.ram[self.transfer & (RAM_SIZE - 1)] = byte;
+            let address = self.transfer & (RAM_SIZE - 1);
+            self.ram[address] = byte;
             self.transfer += 1;
+            if watched == Some(address) {
+                self.reached();
+            }
         }
     }
 
     /// Bytes of the sound memory from the transfer address on, as a DMA block reads them.
     pub fn pull(&mut self, len: usize) -> Vec<u8> {
-        let out = (0..len).map(|i| self.ram[(self.transfer + i) & (RAM_SIZE - 1)]).collect();
+        let from = self.transfer & (RAM_SIZE - 1);
+        let out = (0..len).map(|i| self.ram[(from + i) & (RAM_SIZE - 1)]).collect();
         self.transfer += len;
+        if let Some(watched) = self.watched()
+            && (0..len).any(|i| (from + i) & (RAM_SIZE - 1) == watched)
+        {
+            self.reached();
+        }
         out
     }
 
@@ -308,6 +367,7 @@ impl Spu {
         }
         // The drive's sound, at its own volume, when the control register lets it in.
         let cd = self.cd.pop_front().unwrap_or([0, 0]);
+        self.capture_sample(cd);
         if self.regs[CONTROL / 2] & 1 != 0 {
             for side in 0..2 {
                 sum[side] += i32::from(cd[side]) * i32::from(self.regs[(CD_VOLUME + side * 2) / 2].cast_signed()) / 0x8000;
@@ -322,6 +382,23 @@ impl Spu {
             (dry + wet).clamp(-0x8000, 0x7fff) as i16
         };
         [side(0), side(1)]
+    }
+
+    /// Writes this sample to the four capture buffers, which are written whether or not the
+    /// drive's sound is let in and whether or not the voices play; a write to the watched
+    /// address raises the interrupt only while the capture bits are set.
+    fn capture_sample(&mut self, cd: [i16; 2]) {
+        let voice = |n: usize| self.voices[n].out.clamp(-0x8000, 0x7fff) as i16;
+        let samples = [cd[0], cd[1], voice(1), voice(3)];
+        let watched = if self.capturing() { self.watched() } else { None };
+        for (buffer, sample) in samples.into_iter().enumerate() {
+            let address = buffer * CAPTURE + self.capture * 2;
+            self.ram[address..address + 2].copy_from_slice(&sample.to_le_bytes());
+            if watched == Some(address) {
+                self.reached();
+            }
+        }
+        self.capture = (self.capture + 1) % (CAPTURE / 2);
     }
 
     /// One step of the reverb unit on the two inputs: the reflections through the sound memory's
@@ -414,10 +491,15 @@ impl Spu {
         let pitch = step.min(0x4000);
         let noise = (self.flags(NOISE_ON) >> n) & 1 != 0;
         let noise_level = i32::from(self.noise_level.cast_signed());
+        let watched = self.watched();
+        let (mut reached, mut ended) = (false, false);
         let voice = &mut self.voices[n];
         while voice.counter >= 28 << 12 {
             voice.counter -= 28 << 12;
             voice.last = voice.samples[27];
+            // The block the voice reads is matched whole: it reads all sixteen bytes at once.
+            let from = voice.at & (RAM_SIZE - 1);
+            reached |= watched.is_some_and(|watched| (from..from + 16).contains(&watched));
             let mut block = [0u8; 16];
             for (i, byte) in block.iter_mut().enumerate() {
                 *byte = self.ram[(voice.at + i) & (RAM_SIZE - 1)];
@@ -434,19 +516,25 @@ impl Spu {
                 if flags & adpcm::LOOP_REPEAT == 0 {
                     voice.phase = Phase::Off;
                     voice.level = 0;
-                    return 0;
+                    ended = true;
+                    break;
                 }
             }
         }
-        let index = (voice.counter >> 12) as usize;
-        let fraction = (voice.counter & 0xfff) as i32;
-        let before = i32::from(if index == 0 { voice.last } else { voice.samples[index - 1] });
-        let now = i32::from(voice.samples[index]);
-        voice.counter += pitch;
-        if noise {
-            return noise_level;
+        let sample = if ended {
+            0
+        } else {
+            let index = (voice.counter >> 12) as usize;
+            let fraction = (voice.counter & 0xfff) as i32;
+            let before = i32::from(if index == 0 { voice.last } else { voice.samples[index - 1] });
+            let now = i32::from(voice.samples[index]);
+            voice.counter += pitch;
+            if noise { noise_level } else { before + (now - before) * fraction / 0x1000 }
+        };
+        if reached {
+            self.reached();
         }
-        before + (now - before) * fraction / 0x1000
+        sample
     }
 
     /// One sample's step of the voice's envelope, by the two ADSR registers.
@@ -739,5 +827,96 @@ mod tests {
         let [left, right] = spu.out[20];
         assert_eq!(left, 0);
         assert!(right > 0x1000, "{right:#x}");
+    }
+
+    #[test]
+    fn a_voice_reading_the_watched_address_raises_the_interrupt_once_until_acknowledged() {
+        let mut spu = loaded();
+        // The sound loops: its two blocks, a pass every 56 samples at the pitch of one.
+        spu.ram[0x1011] = adpcm::LOOP_END | adpcm::LOOP_REPEAT;
+        spu.write(IRQ_ADDRESS, 0x200);
+        spu.write(KEY_ON, 1);
+        // Not enabled, nothing is raised.
+        spu.advance(CYCLES_PER_SAMPLE * 60);
+        assert!(!spu.interrupted());
+        assert_eq!(spu.read(STATUS) & 0x40, 0);
+        spu.write(CONTROL, 0xc040);
+        spu.advance(CYCLES_PER_SAMPLE * 60);
+        assert!(spu.interrupted());
+        assert_eq!(spu.read(STATUS) & 0x40, 0x40);
+        // The flag set, the next passes raise nothing more.
+        spu.advance(CYCLES_PER_SAMPLE * 200);
+        assert!(!spu.interrupted());
+        assert_eq!(spu.read(STATUS) & 0x40, 0x40);
+        // Acknowledged and enabled again, the next pass raises it again.
+        spu.write(CONTROL, 0xc000);
+        assert_eq!(spu.read(STATUS) & 0x40, 0);
+        spu.write(CONTROL, 0xc040);
+        spu.advance(CYCLES_PER_SAMPLE * 60);
+        assert!(spu.interrupted());
+        // Blocks the voice does not read do not reach it.
+        let mut spu = loaded();
+        spu.ram[0x1011] = adpcm::LOOP_END | adpcm::LOOP_REPEAT;
+        spu.write(IRQ_ADDRESS, 0x204);
+        spu.write(CONTROL, 0xc040);
+        spu.write(KEY_ON, 1);
+        spu.advance(CYCLES_PER_SAMPLE * 200);
+        assert!(!spu.interrupted());
+    }
+
+    #[test]
+    fn a_transfer_through_the_watched_address_raises_the_interrupt() {
+        let mut spu = Spu::new();
+        spu.write(CONTROL, 0xc040);
+        spu.write(IRQ_ADDRESS, 0x300);
+        spu.write(TRANSFER_ADDRESS, 0x2ff);
+        spu.push(&[0; 7]);
+        assert!(!spu.interrupted());
+        spu.push(&[0; 2]);
+        assert!(spu.interrupted());
+        spu.write(CONTROL, 0xc000);
+        spu.write(CONTROL, 0xc040);
+        spu.write(TRANSFER_ADDRESS, 0x2ff);
+        spu.pull(16);
+        assert!(spu.interrupted());
+    }
+
+    #[test]
+    fn the_capture_buffers_hold_voice_1s_output_and_the_drives_sound() {
+        let mut spu = loaded();
+        spu.write(0x14, 0x1000);
+        spu.write(0x16, 0x200);
+        spu.write(0x18, 0x00ff);
+        spu.write(KEY_ON, 0b10);
+        spu.cd.extend((0..40).map(|i| [i, -i]));
+        let mut outs = Vec::new();
+        for _ in 0..40 {
+            spu.advance(CYCLES_PER_SAMPLE);
+            outs.push(spu.voices[1].out);
+        }
+        assert!(outs.iter().any(|out| *out > 0x1000), "{outs:x?}");
+        let at = |spu: &Spu, address: usize| i32::from(i16::from_le_bytes([spu.ram[address], spu.ram[address + 1]]));
+        for ((i, out), cd) in outs.iter().enumerate().zip(0i32..) {
+            assert_eq!(at(&spu, 0x800 + 2 * i), *out, "sample {i}");
+            assert_eq!(at(&spu, 2 * i), cd);
+            assert_eq!(at(&spu, 0x400 + 2 * i), -cd);
+            // Voice 3 does not play.
+            assert_eq!(at(&spu, 0xc00 + 2 * i), 0);
+        }
+        // A capture write to the watched address raises the interrupt while the capture bits
+        // are set, and the status tells the second half from the first.
+        let mut spu = Spu::new();
+        spu.write(CONTROL, 0xc040);
+        spu.write(IRQ_ADDRESS, 0x10);
+        spu.advance(CYCLES_PER_SAMPLE * 0x200);
+        assert!(!spu.interrupted());
+        spu.write(TRANSFER_CONTROL, 0x4);
+        spu.advance(CYCLES_PER_SAMPLE * 0x40);
+        assert!(!spu.interrupted());
+        assert_eq!(spu.read(STATUS) & 0x800, 0);
+        spu.advance(CYCLES_PER_SAMPLE);
+        assert!(spu.interrupted());
+        spu.advance(CYCLES_PER_SAMPLE * 0xc0);
+        assert_eq!(spu.read(STATUS) & 0x800, 0x800);
     }
 }

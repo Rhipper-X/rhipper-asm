@@ -741,6 +741,9 @@ impl Psx {
                     }
                     address = address.wrapping_add(step);
                 }
+                if self.spu.interrupted() {
+                    self.raise(irq::SPU);
+                }
             }
             // The ordering table's clear: each entry points at the one below, the last ends it.
             6 => {
@@ -1161,6 +1164,10 @@ impl Platform for Psx {
                 if bits == 32 {
                     self.spu.write((offset - 0xc00) as usize + 2, (value >> 16) as u16);
                 }
+                // A write through the transfer port can reach the watched address.
+                if self.spu.interrupted() {
+                    self.raise(irq::SPU);
+                }
                 self.dma_asked(memory);
             }
             // The debug ports a development board has in the second expansion region, which a
@@ -1199,6 +1206,9 @@ impl Platform for Psx {
         let started = crate::profile::start();
         self.spu.advance(cycles);
         crate::profile::end(crate::profile::Part::Sound, started);
+        if self.spu.interrupted() {
+            self.raise(irq::SPU);
+        }
         // The GPU that drew what it waited on is ready for the block a channel holds for it.
         self.dma_asked(memory);
         let storage = &mut self.host.storage;
