@@ -106,7 +106,12 @@ impl Chd {
         if let Some(p) = pieces.iter().find(|p| p.frame + u64::from(p.sectors) > frames) {
             return Err(format!("track {} runs past its {frames} frames", p.track.number));
         }
-        Ok((Self { file, hunk_bytes, codecs, map, hunk: None }, pieces))
+        let mut chd = Self { file, hunk_bytes, codecs, map, hunk: None };
+        // A disc whose first sector cannot be read says why here: a read past this gives none.
+        if let Some(first) = pieces.iter().find(|p| p.sectors > 0) {
+            chd.frame(first.frame)?;
+        }
+        Ok((chd, pieces))
     }
 
     /// The frame `n`: a sector's bytes, then its subcode.
@@ -549,7 +554,8 @@ static GF: ([u8; 256], [u8; 256]) = {
     (forward, back)
 };
 
-/// Rebuilds the P and Q parity of a mode 1 sector, over its header, user data and EDC.
+/// Rebuilds the P and Q parity of a sector, over its header, user data and EDC. A mode 2 sector's
+/// counts its header as zeroes, so the sector reads the same wherever on the disc it is.
 pub(crate) fn ecc(sector: &mut [u8]) {
     parity(sector, 86, 24, 2, 86, 0x81c);
     parity(sector, 52, 43, 86, 88, 0x8c8);
@@ -558,11 +564,12 @@ pub(crate) fn ecc(sector: &mut [u8]) {
 fn parity(sector: &mut [u8], majors: usize, minors: usize, major_step: usize, minor_step: usize, to: usize) {
     let (forward, back) = &GF;
     let size = majors * minors;
+    let mode2 = sector[15] == 2;
     for major in 0..majors {
         let mut index = (major >> 1) * major_step + (major & 1);
         let (mut a, mut b) = (0u8, 0u8);
         for _ in 0..minors {
-            let byte = sector[12 + index];
+            let byte = if mode2 && index < 4 { 0 } else { sector[12 + index] };
             index += minor_step;
             if index >= size {
                 index -= size;
@@ -713,5 +720,29 @@ pub(crate) mod writer {
         out.extend(meta);
         out.extend(map);
         (dropped, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The parity of a mode 2 sector is the same at any address, its header counted as zeroes,
+    /// and the one a mode 1 sector of a zero header but for its mode has not; a mode 1 sector's
+    /// is of its address too.
+    #[test]
+    fn a_mode_2_sectors_parity_leaves_its_header_out() {
+        let sector = |mode: u8, second: u8| {
+            let mut sector: Vec<u8> = (0..2352u32).map(|n| (n * 7 + n / 256) as u8).collect();
+            sector[12..16].copy_from_slice(&[0, second, 0x16, mode]);
+            super::ecc(&mut sector);
+            sector[0x81c..].to_vec()
+        };
+        assert_eq!(sector(2, 0x02), sector(2, 0x59));
+        assert_eq!(sector(2, 0x02), {
+            let mut zero: Vec<u8> = (0..2352u32).map(|n| (n * 7 + n / 256) as u8).collect();
+            zero[12..16].fill(0);
+            super::ecc(&mut zero);
+            zero[0x81c..].to_vec()
+        });
+        assert_ne!(sector(1, 0x02), sector(1, 0x59));
     }
 }
