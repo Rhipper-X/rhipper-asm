@@ -110,6 +110,11 @@ const KNOWN: &[(&str, &str)] = &[
         "the decoder's status a word at a time depends on how long the console takes to decode a block (it says block 4 and \
          empty where ours has block 1 out), and its addresses are of another build",
     ),
+    (
+        "timer_dump",
+        "its log is of a modified board, as its first lines say: the processor's RTS pin clocks timer 0 in place of the GPU's dot \
+         clock, which on any other console runs by itself",
+    ),
 ];
 /// The differences a failure names.
 const SHOWN: usize = 10;

@@ -693,6 +693,12 @@ impl Gpu {
         Frame { width: VRAM_WIDTH as u32, height: VRAM_HEIGHT as u32, pixels }
     }
 
+    /// The video clock's cycles in a dot of the display mode's width, the dot clock the first
+    /// timer counts.
+    pub fn dot_cycles(&self) -> u64 {
+        if self.display_mode & 0x40 != 0 { 7 } else { [10, 8, 5, 4][(self.display_mode & 3) as usize] }
+    }
+
     /// The size of the picture the display mode shows.
     pub fn resolution(&self) -> (u32, u32) {
         let width = if self.display_mode & 0x40 != 0 {

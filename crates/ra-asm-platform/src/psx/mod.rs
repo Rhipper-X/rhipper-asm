@@ -29,10 +29,16 @@ pub const CACHE_CONTROL: u64 = 0xfffe_0130;
 pub const EXPANSION3: u64 = 0x1fa0_0000;
 pub const EXPANSION3_LEN: u64 = 0x20_0000;
 
-/// The processor's cycles in a second, and in a frame and a scanline of each television system.
+/// The processor's cycles in a second.
 pub const CLOCK: u64 = 33_868_800;
-const NTSC: (u64, u64) = (CLOCK / 60, 263);
-const PAL: (u64, u64) = (CLOCK / 50, 314);
+/// The video clock's cycles in a scanline of each television system, at 11/7 of the processor's,
+/// and of them the part a line shows whatever its width: the rest is the horizontal blank.
+const NTSC_LINE: u64 = 3413;
+const PAL_LINE: u64 = 3406;
+const SHOWN: u64 = 2560;
+/// The processor's cycles in a frame of each television system, and its scanlines.
+const NTSC: (u64, u64) = (263 * NTSC_LINE * 7 / 11, 263);
+const PAL: (u64, u64) = (314 * PAL_LINE * 7 / 11, 314);
 /// The cycles from the last bit of a byte sent to a controller to the controller's acknowledge.
 const JOY_ACK: u64 = 170;
 
@@ -79,10 +85,89 @@ struct Timer {
     /// The upper half of the word last written to the target, which no counting reads and a
     /// read of the whole word gives back.
     above_target: u32,
-    /// The cycles counted toward the next tick of a divided clock.
+    /// The cycles counted toward the next tick of a divided clock (of the video clock's, at eleven
+    /// a cycle, for the dot clock).
     fraction: u64,
     /// A one-shot timer raised its interrupt.
     fired: bool,
+    /// The ticks of its clock the counter keeps its value for: a write holds it two, and a reset
+    /// at the target holds zero two.
+    hold: u64,
+    /// The counter shows its target, and the next tick resets it.
+    reached: bool,
+    /// A timer that paused until its blank came runs free since.
+    free: bool,
+}
+
+impl Timer {
+    /// Moves the counter on by `ticks` of its clock; whether it raised its interrupt.
+    fn count(&mut self, mut ticks: u64) -> bool {
+        let mut raised = false;
+        while ticks > 0 {
+            if self.hold > 0 {
+                let held = ticks.min(self.hold);
+                self.hold -= held;
+                ticks -= held;
+            } else if self.reached {
+                // At the target the counter goes round in the target and two ticks, the target's
+                // hit in each: rounds past the first change only what a toggle keeps.
+                let round = u64::from(self.target) + 2;
+                if ticks > round && self.target < 0xffff {
+                    let rounds = (ticks - 1) / round;
+                    ticks -= rounds * round;
+                    self.mode |= 1 << 11;
+                    if self.mode & 0x10 != 0 {
+                        for _ in 0..2 - rounds % 2 {
+                            raised |= self.request();
+                        }
+                    }
+                    continue;
+                }
+                self.reached = false;
+                self.value = 0;
+                self.hold = 1;
+                ticks -= 1;
+            } else if self.value == 0xffff {
+                // An overflow keeps zero for one tick only.
+                self.value = 0;
+                ticks -= 1;
+            } else {
+                let to_target = if self.target > self.value { self.target - self.value } else { 0xffff };
+                let step = ticks.min(u64::from(to_target.min(0xffff - self.value)));
+                self.value += step as u32;
+                ticks -= step;
+                if self.value == self.target {
+                    self.mode |= 1 << 11;
+                    self.reached = self.mode & 0x08 != 0;
+                    if self.mode & 0x10 != 0 {
+                        raised |= self.request();
+                    }
+                }
+                if self.value == 0xffff {
+                    self.mode |= 1 << 12;
+                    if self.mode & 0x20 != 0 {
+                        raised |= self.request();
+                    }
+                }
+            }
+        }
+        raised
+    }
+
+    /// A condition of the interrupt met: whether the line goes up. A one-shot timer requests once
+    /// a write of its mode; a toggling one inverts its request bit, and the line goes up as the
+    /// bit goes to zero; a pulse leaves the bit set.
+    fn request(&mut self) -> bool {
+        if self.fired && self.mode & 0x40 == 0 {
+            return false;
+        }
+        self.fired = true;
+        if self.mode & 0x80 == 0 {
+            return true;
+        }
+        self.mode ^= 1 << 10;
+        self.mode & (1 << 10) == 0
+    }
 }
 
 /// What a transfer of the controller port speaks to: the first byte is its address.
@@ -206,48 +291,89 @@ impl Psx {
     // region The timers
 
     fn timers(&mut self, cycles: u64) {
-        let line = self.system().0 / self.system().1;
+        let from = self.clock.now();
         for n in 0..3 {
-            let timer = &mut self.timers[n];
-            let source = (timer.mode >> 8) & 3;
-            // The dot clock at 320 pixels, a scanline, an eighth of the system clock.
-            let divisor = match (n, source) {
-                (0, 1 | 3) => 5,
-                (1, 1 | 3) => line,
-                (2, 2 | 3) => 8,
-                _ => 1,
-            };
-            // The third timer's two stopped synchronization modes.
-            if n == 2 && timer.mode & 1 != 0 && matches!((timer.mode >> 1) & 3, 0 | 3) {
-                continue;
-            }
-            timer.fraction += cycles;
-            let mut ticks = timer.fraction / divisor;
-            timer.fraction %= divisor;
-            let mut interrupt = false;
-            while ticks > 0 {
-                let to_target = if timer.value < timer.target { u64::from(timer.target - timer.value) } else { u64::MAX };
-                let step = ticks.min(to_target).min(u64::from(0x1_0000 - timer.value));
-                timer.value += step as u32;
-                ticks -= step;
-                if timer.value == timer.target {
-                    timer.mode |= 1 << 11;
-                    interrupt |= timer.mode & 0x10 != 0;
-                    if timer.mode & 0x08 != 0 {
-                        timer.value = 0;
-                    }
-                }
-                if timer.value == 0x1_0000 {
-                    timer.mode |= 1 << 12;
-                    interrupt |= timer.mode & 0x20 != 0;
-                    timer.value = 0;
-                }
-            }
-            if interrupt && (timer.mode & 0x40 != 0 || !timer.fired) {
-                timer.fired = true;
+            if self.timer_run(n, from, from + cycles) {
                 self.raise(irq::TIMER0 << n);
             }
         }
+    }
+
+    /// Runs timer `n` from cycle `from` to `to`; whether it raised its interrupt. The first two
+    /// synchronize with a blank, the horizontal and the vertical: they pause in it or outside
+    /// it, reset as it starts, or wait for it once and then run free.
+    fn timer_run(&mut self, n: usize, from: u64, to: u64) -> bool {
+        let sync = (self.timers[n].mode >> 1) & 3;
+        // The third timer's two stopped synchronization modes.
+        if n == 2 && self.timers[n].mode & 1 != 0 && matches!(sync, 0 | 3) {
+            return false;
+        }
+        let mut raised = false;
+        let mut at = from;
+        while at < to {
+            let gated = n < 2 && self.timers[n].mode & 1 != 0 && !self.timers[n].free;
+            let (inside, edge) = if gated { self.blank(n == 1, at) } else { (false, to) };
+            let end = edge.min(to);
+            // The clock runs whether or not the counter takes its ticks.
+            let ticks = self.ticks(n, at, end);
+            let timer = &mut self.timers[n];
+            if !gated || matches!((sync, inside), (0, false) | (1, _) | (2, true)) {
+                raised |= timer.count(ticks);
+            }
+            // A blank starts at the edge of a span outside it. The console's counter reads zero
+            // outside the blank in the mode that counts only in it: it resets as the blank ends too.
+            if gated && end == edge {
+                match (sync, inside) {
+                    (1 | 2, false) | (2, true) => (timer.value, timer.reached) = (0, false),
+                    (3, false) => timer.free = true,
+                    _ => {}
+                }
+            }
+            at = end;
+        }
+        raised
+    }
+
+    /// Whether cycle `at` is in a blank, the vertical or else the horizontal, and the cycle of
+    /// the blank's next edge. A frame starts with the vertical blank, its lines 240 on as
+    /// [`Self::line`] counts them, and each line with the horizontal.
+    fn blank(&self, vertical: bool, at: u64) -> (bool, u64) {
+        let (frame, lines) = self.system();
+        let into = (at - self.blank_at) % frame;
+        let start = at - into;
+        if vertical {
+            let end = ((lines - 240) * frame).div_ceil(lines);
+            return if into < end { (true, start + end) } else { (false, start + frame) };
+        }
+        // In the frame's cycles times its lines, a line is a frame long.
+        let line_clocks = if lines == NTSC.1 { NTSC_LINE } else { PAL_LINE };
+        let blank = frame * (line_clocks - SHOWN) / line_clocks;
+        let (line, within) = ((into * lines) / frame, (into * lines) % frame);
+        let edge = if within < blank { line * frame + blank } else { (line + 1) * frame };
+        (within < blank, start + edge.div_ceil(lines))
+    }
+
+    /// The ticks of timer `n`'s clock from cycle `from` to `to`.
+    fn ticks(&mut self, n: usize, from: u64, to: u64) -> u64 {
+        let source = (self.timers[n].mode >> 8) & 3;
+        let (divisor, scale) = match (n, source) {
+            // The dot clock: the video clock's, eleven for seven of the processor's, a dot as
+            // wide as the display's width makes it.
+            (0, 1 | 3) => (7 * self.gpu.dot_cycles(), 11),
+            // The horizontal blanks that start in the span, one a line.
+            (1, 1 | 3) => {
+                let (frame, lines) = self.system();
+                let line = |at: u64| (at - self.blank_at) * lines / frame;
+                return line(to) - line(from);
+            }
+            (2, 2 | 3) => (8, 1),
+            _ => return to - from,
+        };
+        let timer = &mut self.timers[n];
+        timer.fraction += (to - from) * scale;
+        let ticks = timer.fraction / divisor;
+        timer.fraction %= divisor;
+        ticks
     }
 
     fn timer_read(&mut self, offset: u64) -> u32 {
@@ -267,11 +393,13 @@ impl Psx {
     fn timer_write(&mut self, offset: u64, value: u32) {
         let timer = &mut self.timers[(offset >> 4) as usize % 3];
         match offset & 0xc {
-            0 => timer.value = value & 0xffff,
+            0 => (timer.value, timer.reached, timer.hold) = (value & 0xffff, false, 2),
             4 => {
                 timer.mode = (value & 0x3ff) | (1 << 10);
-                timer.value = 0;
+                (timer.value, timer.reached, timer.hold) = (0, false, 2);
                 timer.fired = false;
+                // A timer that waits for its blank once waits again.
+                timer.free = false;
             }
             _ => (timer.target, timer.above_target) = (value & 0xffff, value & 0xffff_0000),
         }
@@ -1121,13 +1249,64 @@ mod tests {
         let (mut psx, mut ram, _) = machine();
         psx.write(&mut ram, PORTS + 0x128, 32, 100);
         psx.write(&mut ram, PORTS + 0x124, 32, 0x0258);
-        psx.advance(&mut ram, 8 * 99).unwrap();
+        // The write of the mode holds the counter for two of its ticks.
+        psx.advance(&mut ram, 8 * (2 + 99)).unwrap();
         assert_eq!(psx.read(&mut ram, PORTS + 0x120, 32), 99);
         assert_eq!(psx.read(&mut ram, PORTS + 0x070, 32) & u64::from(irq::TIMER0 << 2), 0);
-        psx.advance(&mut ram, 8 * 2).unwrap();
-        assert_eq!(psx.read(&mut ram, PORTS + 0x120, 32), 1, "the target resets it");
+        psx.advance(&mut ram, 8).unwrap();
+        assert_eq!(psx.read(&mut ram, PORTS + 0x120, 32), 100, "the counter shows its target");
         assert_ne!(psx.read(&mut ram, PORTS + 0x070, 32) & u64::from(irq::TIMER0 << 2), 0);
+        psx.advance(&mut ram, 8 * 3).unwrap();
+        assert_eq!(psx.read(&mut ram, PORTS + 0x120, 32), 1, "the target resets it, and zero holds two ticks");
         assert_ne!(psx.read(&mut ram, PORTS + 0x124, 32) & (1 << 11), 0);
         assert_eq!(psx.read(&mut ram, PORTS + 0x124, 32) & (1 << 11), 0, "the flag clears when read");
+    }
+
+    /// The hardware documentation's own example: a target of one with the reset at it reads
+    /// 0, 0, 1 over and over, tick by tick or many ticks at once.
+    #[test]
+    fn a_timer_with_a_target_of_one_reads_zero_twice() {
+        for step in [1, 2, 7] {
+            let (mut psx, mut ram, _) = machine();
+            psx.write(&mut ram, PORTS + 0x128, 32, 1);
+            psx.write(&mut ram, PORTS + 0x124, 32, 0x0208);
+            for tick in (step..=30).step_by(step) {
+                psx.advance(&mut ram, 8 * step as u64).unwrap();
+                assert_eq!(psx.read(&mut ram, PORTS + 0x120, 32), u64::from(tick % 3 == 0), "after {tick} ticks by {step}");
+            }
+        }
+    }
+
+    /// The first timer against the horizontal blank and the second against the vertical, in each
+    /// mode, over the processor's clock. A frame starts with both blanks, so the run starts in one.
+    #[test]
+    fn a_timer_synchronizes_with_its_blank() {
+        // A line in the processor's cycles, and its blank, each up to the first whole cycle after it.
+        let line = NTSC.0.div_ceil(NTSC.1);
+        let line_blank = (NTSC.0 * (NTSC_LINE - SHOWN) / NTSC_LINE).div_ceil(NTSC.1);
+        let frame_blank = (23 * NTSC.0).div_ceil(NTSC.1);
+        for (port, blank, period) in [(0x100, line_blank, line), (0x110, frame_blank, NTSC.0)] {
+            // Read 100 cycles into the first blank, 100 past its end and 100 into the next. The
+            // write of the mode holds the counter for the first two cycles it counts.
+            let cases = [
+                // Paused in the blank: it counts from the blank's end to the next one's start.
+                (0, [0, 100 - 2, period - blank - 2]),
+                // Reset as the blank starts: the first started with the run.
+                (1, [100 - 2, blank + 100 - 2, 100]),
+                // Counts in the blank alone and reads zero outside it.
+                (2, [100 - 2, 0, 100]),
+                // Waits for a blank to start, the next one, and runs free from there.
+                (3, [0, 0, 100 - 2]),
+            ];
+            for (sync, values) in cases {
+                let (mut psx, mut ram, _) = machine();
+                psx.write(&mut ram, PORTS + port + 4, 32, sync << 1 | 1);
+                for (cycles, value) in [100, blank, period - blank].into_iter().zip(values) {
+                    psx.advance(&mut ram, cycles).unwrap();
+                    let read = psx.read(&mut ram, PORTS + port, 32);
+                    assert_eq!(read, value & 0xffff, "timer at {port:#x}, mode {sync}, {cycles} cycles on");
+                }
+            }
+        }
     }
 }
