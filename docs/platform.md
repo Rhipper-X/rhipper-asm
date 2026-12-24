@@ -276,7 +276,11 @@ video memory has been still for some frames (or a cap in frames), and its row of
 timing tolerance) may only get better; `RA_PS1=write` rewrites it. The pictures compare at 15
 bits, five bits a channel; a 24-bit reference is the same picture of the words, its colours laid
 three bytes across one and a half words, so it compares the bytes and names them, never as
-colours (the mask bit is in no picture). `exact::<area>_<name>`,
+colours (the mask bit is in no picture). No pixel is skipped: where a reference shows an earlier
+build that cleared to another colour, a table in the test (`CLEARED`, with its reason) takes the
+console's picture outside the displayed part as the colour this build clears to, and the run's
+pixels there are compared with it (`gpu/transparency`: the build clears the video memory black,
+the console's picture is white outside the 320 by 240 shown). `exact::<area>_<name>`,
 ignored, holds one program to the console and names its first differences; every run leaves its
 text, picture and differences under `out/ps1/<area>_<name>/`. The `suite` profile is release
 without its link-time optimization, for an interpreter at speed that links in seconds.

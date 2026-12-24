@@ -29,7 +29,7 @@ gpu_quad                                 -       0   yes    ok    0%
 gpu_rectangles                           -    1548    no    ok    0%
 gpu_texture_flip                         -       0   yes    ok    0%
 gpu_texture_overflow                     -       0   yes    ok    0%
-gpu_transparency                         -  447488    no    ok    0%
+gpu_transparency                         -       0   yes    ok    0%
 gpu_triangle                             -   26162    no    ok    0%
 gpu_uv_interpolation                     -   23616    no    ok    0%
 gpu_version_detect                       -       -     -    ok    0%

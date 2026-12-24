@@ -61,6 +61,17 @@ const BANNER: &[&str] =
 /// console did.
 const RULES: &[(&str, &str)] =
     &[("mdec_readDecodedDma(addr=", "the buffer it reads into is on the stack, whose address moves with the program's build")];
+/// The pictures whose console reference, outside the displayed part at the top left, is taken as
+/// the colour the program's build clears the video memory to, with the part's width and height,
+/// that colour's word and the reason: the reference is of an earlier build that cleared to another
+/// colour, and the run's pixels there are still compared, with the colour this build leaves.
+const CLEARED: &[(&str, (u32, u32), u16, &str)] = &[(
+    "gpu_transparency",
+    (320, 240),
+    0,
+    "the console's picture is white outside the display, of an earlier build; this one clears the whole video memory to black \
+     before its loop (`clearScreen`, four fills of colour word 0x02000000) and draws nothing outside the displayed 320 by 240",
+)];
 /// The whole lines a program prints that its log is too old to have, by the program's id: the
 /// released programs were built after their logs, with tests and a total the logs never printed.
 /// Each is forgiven once, and only to its own program.
@@ -555,6 +566,29 @@ fn tolerance(id: &str) -> u32 {
     TOLERANCES.iter().find(|(program, _)| *program == id).map_or(0, |(_, tolerance)| *tolerance)
 }
 
+/// The word the console's picture of the program `id` is taken to hold at (`x`, `y`), where its
+/// reference holds `console`: outside the part [`CLEARED`] names, the colour the build clears to.
+fn console_word(id: &str, (x, y): (usize, usize), console: u16) -> u16 {
+    match CLEARED.iter().find(|(program, ..)| *program == id) {
+        Some(&(_, (width, height), cleared, _)) if x >= width as usize || y >= height as usize => cleared,
+        _ => console,
+    }
+}
+
+/// The pixels where the run's picture of the program `id` differs from the console's, both
+/// `width` wide: each place, the run's word and the console's.
+fn differing(id: &str, width: usize, ours: &[u32], theirs: &[u32]) -> Vec<((usize, usize), u16, u16)> {
+    ours.iter()
+        .zip(theirs)
+        .enumerate()
+        .map(|(n, (a, b))| {
+            let at = (n % width, n / width);
+            (at, word(*a), console_word(id, at, word(*b)))
+        })
+        .filter(|(_, now, console)| now != console)
+        .collect()
+}
+
 /// The frames the last run of the program `id` took, from what it left under `out/ps1/<id>/`.
 fn last_frames(id: &str) -> Option<u64> {
     let ran = std::fs::read_to_string(out(id).join("run.txt")).ok()?;
@@ -640,23 +674,17 @@ fn measure(program: &Program, tolerance: u32) -> Measured {
             return ours.pixels.len();
         }
         let bytes = path.file_name().is_some_and(|name| name.to_string_lossy().contains("24bit"));
-        let (width, mut differ) = (ours.width as usize, 0);
-        for (n, (a, b)) in ours.pixels.iter().zip(&theirs.pixels).enumerate() {
-            let (now, console) = (word(*a), word(*b));
-            if now != console {
-                if differ < SHOWN {
-                    let (x, y) = (n % width, n / width);
-                    differences.push(if bytes {
-                        let ([low, high], [console_low, console_high]) = (now.to_le_bytes(), console.to_le_bytes());
-                        format!("word ({x}, {y}): bytes {low:02x} {high:02x}, the console {console_low:02x} {console_high:02x}")
-                    } else {
-                        format!("pixel ({x}, {y}): {:?}, the console {:?}", five(*a), five(*b))
-                    });
-                }
-                differ += 1;
-            }
+        let differ = differing(&program.id, ours.width as usize, &ours.pixels, &theirs.pixels);
+        let channels = |word: u16| [word & 31, (word >> 5) & 31, (word >> 10) & 31];
+        for &((x, y), now, console) in differ.iter().take(SHOWN) {
+            differences.push(if bytes {
+                let ([low, high], [console_low, console_high]) = (now.to_le_bytes(), console.to_le_bytes());
+                format!("word ({x}, {y}): bytes {low:02x} {high:02x}, the console {console_low:02x} {console_high:02x}")
+            } else {
+                format!("pixel ({x}, {y}): {:?}, the console {:?}", channels(now), channels(console))
+            });
         }
-        differ
+        differ.len()
     });
     let text_exact = lines.is_none_or(|(_, _, exact)| exact);
     let exact = (lines.is_some() || pixels.is_some()).then_some(text_exact && pixels.is_none_or(|p| p == 0));
@@ -760,9 +788,37 @@ fn exact(id: &str) {
 /// The board's own rules, which need no suite.
 mod rules {
     use super::{
-        CAP, CAP_UNREFERENCED, Captured, JOBS, Pair, PathBuf, Program, QUIET, STILL, against, align, board_path, committed, compare, end,
-        expected_frames, lines, processes, same, tolerance, unoptimized, unrecorded,
+        CAP, CAP_UNREFERENCED, CLEARED, Captured, JOBS, Pair, PathBuf, Program, QUIET, STILL, VRAM, against, align, board_path, committed,
+        compare, differing, end, expected_frames, lines, processes, same, tolerance, unoptimized, unrecorded,
     };
+
+    /// Nothing of a picture is skipped: outside its displayed part the console's picture of a
+    /// program [`CLEARED`] names is taken as the colour its build clears to, so a pixel of the run's
+    /// there that is not that colour differs; every other program's picture compares as it is.
+    #[test]
+    fn a_picture_outside_the_display_is_the_colour_its_build_clears_to() {
+        let (width, height) = (VRAM.0 as usize, VRAM.1 as usize);
+        let (black, white) = (0, 0x00ff_ffff);
+        let console: Vec<u32> = (0..width * height).map(|n| if n % width < 320 && n / width < 240 { black } else { white }).collect();
+        let mut ours = vec![black; width * height];
+        assert!(differing("gpu_transparency", width, &ours, &console).is_empty());
+        ours[300 * width + 400] = white;
+        assert_eq!(differing("gpu_transparency", width, &ours, &console), [((400, 300), 0x7fff, 0)]);
+        ours[10 * width + 10] = white;
+        assert_eq!(
+            differing("gpu_transparency", width, &ours, &console).len(),
+            2,
+            "a pixel inside the display compares with the console's"
+        );
+        let whole = differing("gpu_clipping", width, &ours, &console);
+        assert_eq!(whole.len(), width * height - 320 * 240, "another program's picture compares as it is");
+        for (id, (part_width, part_height), _, why) in CLEARED {
+            assert!(
+                *part_width <= VRAM.0 && *part_height <= VRAM.1 && !why.is_empty(),
+                "{id}'s part lies in the video memory and says why"
+            );
+        }
+    }
 
     fn text(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|&line| line.to_owned()).collect()
