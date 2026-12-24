@@ -804,7 +804,12 @@ fn instance(code: Code, rng: &mut Rng, arena: &Arena) -> Option<(Instruction, Pi
             if ins.op0_kind() == OpKind::Memory && ins.op1_kind() == OpKind::Register =>
         {
             let offset = (rng.below(0x4000) as i64 - 0x2000) as u64;
-            pins.push((ins.op1_register().full_register(), offset));
+            // The register that is the operand's index too keeps the index's value, a small offset:
+            // scaled, the other would reach past the buffer, into the state the arena holds.
+            let register = ins.op1_register().full_register();
+            if register != ins.memory_index() {
+                pins.push((register, offset));
+            }
         }
         _ => {}
     }
