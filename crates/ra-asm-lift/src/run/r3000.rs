@@ -55,7 +55,13 @@ const BUS_DATA: u32 = 7;
 const SYSCALL: u32 = 8;
 const BREAK: u32 = 9;
 const RESERVED: u32 = 10;
+const UNUSABLE: u32 = 11;
 const OVERFLOW: u32 = 12;
+/// The cause register's field of the coprocessor an unusable one's exception names: an exception
+/// code carries it in the same bits.
+const UNIT: u32 = 0x3000_0000;
+/// The bits of an exception code that are the code itself.
+const CODE: u32 = 0x1f;
 
 /// What a run keeps of the processor beside the `%State`.
 pub(super) struct Processor {
@@ -336,6 +342,11 @@ fn is_branch(word: u32) -> bool {
         1..=7 => true,
         _ => false,
     }
+}
+
+/// Whether `pc` is in the scratchpad, through whatever segment names it.
+fn in_scratchpad(pc: u32) -> bool {
+    (pc & 0x1fff_ffff) >> 10 == 0x1f80_0000 >> 10
 }
 
 fn sext(word: u32) -> u64 {
@@ -682,11 +693,12 @@ impl Runtime<'_> {
                 self.psx_tty(vm, &cpu, current & 0xff)?;
             }
             let word = match fetch(vm, current) {
-                Ok(word) if current & 3 == 0 || !kernel => word,
+                Ok(word) if (current.trailing_zeros() >= 2 && !in_scratchpad(current)) || !kernel => word,
                 // Over a kernel, an address that holds no instruction is the processor's
-                // exception: an address error for one that is no word's, a bus error else.
+                // exception: an address error for one that is no word's, a bus error else. The
+                // scratchpad is the data cache's, which the instruction fetch does not reach.
                 Ok(_) | Err(Stop::Fault(_)) if kernel => {
-                    let code = if current & 3 == 0 { BUS_CODE } else { ADDRESS_LOAD };
+                    let code = if current.trailing_zeros() >= 2 { BUS_CODE } else { ADDRESS_LOAD };
                     self.r3000_bad(vm, state, &mut cpu, code, current, current, false)?;
                     (slot, jumped, arrived) = (false, None, None);
                     continue;
@@ -944,8 +956,9 @@ impl Runtime<'_> {
         self.r3000_raise(vm, state, cpu, code, current, in_slot)
     }
 
-    /// The processor takes the exception `code` at `address` (`slot` when the instruction is in
-    /// a branch's delay slot and `address` is the branch): the cause and the return address into
+    /// The processor takes the exception `code` (with the unusable coprocessor's number in its
+    /// [`UNIT`] bits) at `address` (`slot` when the instruction is in a branch's delay slot and
+    /// `address` is the branch): the cause and the return address into
     /// coprocessor 0, the status register's mode pushed, and the code at the vector run until it
     /// jumps back to one of `returns`, the addresses the code the exception was taken in goes on
     /// from. The result is the one it jumped back to; a handler that leaves for another address
@@ -959,6 +972,7 @@ impl Runtime<'_> {
         slot: bool,
         returns: [Option<u32>; 2],
     ) -> Result<u32, Stop> {
+        let (code, unit) = (code & CODE, code & UNIT);
         stats::trail(|| format!("exception {code} at {address:#x} slot {slot} returns {returns:x?}"));
         if ra_asm_platform::tracing() && !matches!(code, INTERRUPT | SYSCALL) {
             eprintln!("psx: the exception {code} at {address:#x}{}", if slot { ", in a delay slot" } else { "" });
@@ -969,7 +983,7 @@ impl Runtime<'_> {
         let cop0 = self.processor()?.cop0;
         let status = vm.memory.read_u64(cop0 + 8 * SR)? as u32;
         let cause = vm.memory.read_u64(cop0 + 8 * CAUSE)? as u32;
-        vm.memory.write_u64(cop0 + 8 * CAUSE, sext((cause & 0xff00) | (code << 2) | (u32::from(slot) << 31)))?;
+        vm.memory.write_u64(cop0 + 8 * CAUSE, sext((cause & 0xff00) | (code << 2) | unit | (u32::from(slot) << 31)))?;
         vm.memory.write_u64(cop0 + 8 * EPC, sext(address))?;
         vm.memory.write_u64(cop0 + 8 * SR, sext((status & !0x3f) | ((status << 2) & 0x3f)))?;
         // The vectors of a kernel that has not set up the RAM's yet are the ROM's.
@@ -1003,13 +1017,14 @@ impl Runtime<'_> {
     }
 
     /// The exception `code` lifted code raised at `address`: `code`'s ninth bit says the
-    /// instruction is in the delay slot of the branch at `address`. Lifted code goes on after
-    /// the instruction alone, and after one in a slot not at all: a handler that returns to
-    /// the instruction itself, or into a slot's branch, has the processor run it.
+    /// instruction is in the delay slot of the branch at `address`, and its [`UNIT`] bits name
+    /// an unusable coprocessor. Lifted code goes on after the instruction alone, and after one
+    /// in a slot not at all: a handler that returns to the instruction itself, or into a slot's
+    /// branch, has the processor run it.
     pub(super) fn psx_raised(&mut self, vm: &mut Vm<'_>, state: u64, code: u32, address: u32) -> Result<(), Stop> {
         let slot = code & 0x100 != 0;
         let returns = if slot { [None, None] } else { [Some(address.wrapping_add(4)), None] };
-        self.psx_exception(vm, state, code & 0x1f, address, slot, returns).map(|_| ())
+        self.psx_exception(vm, state, code & (UNIT | CODE), address, slot, returns).map(|_| ())
     }
 
     /// The interrupt line's level into the cause register of a kernel's run, and whether the
@@ -1100,6 +1115,12 @@ impl Runtime<'_> {
             unsafe { std::ptr::copy_nonoverlapping(kept.as_ptr(), ram.0, ram.1) };
         }
         self.psx_line(vm)
+    }
+
+    /// Coprocessor 0's status register.
+    fn r3000_status(&mut self, vm: &mut Vm<'_>) -> Result<u32, Stop> {
+        let cop0 = self.processor()?.cop0;
+        Ok(vm.memory.read_u64(cop0 + 8 * SR)? as u32)
     }
 
     fn gte_slot(&mut self, vm: &mut Vm<'_>, slot: u32) -> Result<u32, Stop> {
@@ -1195,6 +1216,22 @@ impl Runtime<'_> {
                     Err(stop) => return Err(stop),
                 }
             };
+        }
+        // An instruction of a coprocessor (`cop0` to `cop3`, their loads and stores) of a unit
+        // the status register's `CU` bits leave off raises coprocessor unusable with the unit's
+        // number, before anything it would do; coprocessor 0's own moves run in the kernel mode
+        // whatever its bit says. Of a unit left on that the console lacks (1 and 3, and the loads
+        // and stores of 0) the instruction does nothing.
+        if matches!(op, 16..=19 | 48..=51 | 56..=59) && self.processor()?.kernel {
+            let unit = op & 3;
+            let on = self.r3000_status(vm)? & (1 << (28 + unit)) != 0;
+            if !on && op != 16 {
+                self.r3000_raise(vm, state, cpu, UNUSABLE | (unit << 28), current, in_slot)?;
+                return Ok(None);
+            }
+            if unit & 1 == 1 || matches!(op, 48 | 56) {
+                return Ok(None);
+            }
         }
         match op {
             0 => match funct {
@@ -1319,6 +1356,8 @@ impl Runtime<'_> {
                         vm.memory.write_u64(cop0 + 8 * SR, sext((status & !0xf) | ((status >> 2) & 0xf)))?;
                         cpu.rfe = true;
                     }
+                    // An operation coprocessor 0 does not have, with the unit on, does nothing.
+                    _ if self.r3000_status(vm)? & (1 << 28) != 0 => {}
                     _ => self.r3000_raise(vm, state, cpu, RESERVED, current, in_slot)?,
                 }
             }

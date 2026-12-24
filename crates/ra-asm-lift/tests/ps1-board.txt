@@ -10,8 +10,8 @@ cdrom_getloc                          3/44       -    no    ok    0%
 cdrom_terminal                           -       -     -    ok    0%
 cdrom_timing                          2/19       -    no    ok   10%
 cpu_access_time                       4/22       -    no    ok   10%
-cpu_code_in_io                        9/10       -    no    ok    0%
-cpu_cop                              11/19       -    no    ok    0%
+cpu_code_in_io                       10/10       -   yes    ok    0%
+cpu_cop                              19/19       -   yes    ok    0%
 cpu_io_access_bitwidth               31/64       -    no    ok    0%
 dma_chain_looping                     6/10       -    no    ok   10%
 dma_chopping                         1/132       -    no    ok   10%

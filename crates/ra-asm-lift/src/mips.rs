@@ -1061,6 +1061,26 @@ impl Lifter<'_, '_> {
         self.m.b.call(block, crate::state::psx_exception_type(), Callee::Direct(crate::state::PSX_EXCEPTION.into()), args, "");
     }
 
+    /// Over a kernel, the R3000's check before an instruction of coprocessor `unit`: with the
+    /// unit's bit of the status register's `CU` clear, the instruction raises coprocessor
+    /// unusable with the unit's number in the cause, and the rest of the function is the
+    /// processor's from the next instruction. The result is the block where the unit is usable.
+    fn usable(&mut self, block: BlockId, unit: u8, ip: u64) -> BlockId {
+        if !self.kernel {
+            return block;
+        }
+        let p = self.cop0_ptr(block, STATUS);
+        let status = self.m.b.load(block, Type::I64, p, "status");
+        let bit = self.m.b.bin(block, BinOp::And, Type::I64, status, 1i64 << (28 + unit), "status.cu");
+        let off = self.m.b.icmp(block, ICond::Eq, Type::I64, bit, 0i64, "unusable");
+        let bad = self.m.b.block(&format!("unusable_{ip:x}"));
+        let ok = self.m.b.block(&format!("usable_{ip:x}"));
+        self.m.b.terminate(block, Terminator::CondBr { cond: off.into(), then: bad, els: ok });
+        self.exception(bad, 0b1011 | (i64::from(unit) << 28), ip);
+        self.give_up(bad, ip.wrapping_add(4));
+        ok
+    }
+
     /// The address a load or a store names: base plus the signed offset, at 32 bits. On a base
     /// built on a `lui`, the offset is the lower half of a constant address, which in standalone
     /// mode is its data global's.
@@ -1108,8 +1128,10 @@ impl Lifter<'_, '_> {
         }
         match w.op() {
             0 => return self.special(block, w, ip),
-            // The R3000 has no FPU.
-            17 | 49 | 53 | 57 | 61 if self.r3000 => return self.unsupported(block, w, ip),
+            // The R3000 has no FPU and no coprocessor 3, and coprocessor 0 has no loads and stores:
+            // what those words do is the status register's to say, which the run's processor reads.
+            // The other opcodes of the range are MIPS III's, which it lacks.
+            17 | 19 | 48 | 49 | 51..=57 | 59..=63 if self.r3000 => return self.unsupported(block, w, ip),
             18 | 50 | 58 if self.r3000 => return self.cop2(block, w, ip),
             31 if self.allegrex => return self.special3(block, w, ip),
             // The Allegrex gives coprocessor 2, its loads and stores, and the doubleword opcodes
@@ -1998,6 +2020,7 @@ impl Lifter<'_, '_> {
     /// function with the GTE's registers and the command word; `mfc2`, `cfc2`, `mtc2`, `ctc2`,
     /// `lwc2` and `swc2` move a register.
     fn cop2(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
+        let block = self.usable(block, 2, ip);
         let (rt, rd) = (w.rt(), w.rd());
         match (w.op(), w.rs()) {
             (18, 16..=31) => {
