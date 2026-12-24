@@ -353,7 +353,7 @@ impl Gpu {
             0x80..=0x9f => self.copy(w[1], w[2], w[3]),
             0xa0..=0xbf => self.load = Some(Transfer::new(w[1], w[2])),
             0xc0..=0xdf => self.store = Some(Transfer::new(w[1], w[2])),
-            0xe1 => self.mode = (self.mode & !0xfff) | (w[0] & self.page_bits(0xfff)),
+            0xe1 => self.mode = (self.mode & !0x3fff) | (w[0] & self.page_bits(0x3fff)),
             0xe2 => self.window = [w[0] & 0x1f, (w[0] >> 5) & 0x1f, (w[0] >> 10) & 0x1f, (w[0] >> 15) & 0x1f],
             0xe3 => {
                 self.area.left = (w[0] & 0x3ff) as i32;
@@ -385,14 +385,24 @@ impl Gpu {
         }
     }
 
-    /// `GP0(80)`: a rectangle of the video memory copied to another place of it.
+    /// `GP0(80)`: a rectangle of the video memory copied to another place of it. The GPU reads a
+    /// row into a buffer and writes it before it reads the next, so a copy one row down repeats
+    /// its first row where the rows overlap, as the console's picture shows; a row wider than the
+    /// buffer goes through it in pieces.
     fn copy(&mut self, from: u32, to: u32, wh: u32) {
+        const BUFFER: u32 = 128;
         let (mut source, mut target) = (Transfer::new(from, wh), Transfer::new(to, wh));
-        let pixels: Vec<u16> = (0..source.pixels()).map(|_| self.vram[source.next()]).collect();
-        for pixel in pixels {
-            let at = target.next();
-            if !(self.check_mask && self.vram[at] & 0x8000 != 0) {
-                self.vram[at] = pixel | (u16::from(self.set_mask) << 15);
+        let mut buffer = [0u16; BUFFER as usize];
+        while source.at < source.pixels() {
+            let piece = &mut buffer[..(source.width - source.at % source.width).min(BUFFER) as usize];
+            for pixel in piece.iter_mut() {
+                *pixel = self.vram[source.next()];
+            }
+            for &pixel in piece.iter() {
+                let at = target.next();
+                if !(self.check_mask && self.vram[at] & 0x8000 != 0) {
+                    self.vram[at] = pixel | (u16::from(self.set_mask) << 15);
+                }
             }
         }
     }
@@ -450,9 +460,14 @@ impl Gpu {
         let corner = self.vertex(w[1], rgb_of(w[0]), uv);
         let shade =
             Shade { textured, raw: textured && command & 0x01 != 0, semi: command & 0x02 != 0, shaded: false, clut: (uv >> 16) as u16 };
+        // The flip bits of `GP0(E1)` turn a rectangle's texture, and no other primitive's: a
+        // flipped axis counts its coordinate down, and across from the odd one of its pair.
+        let (flip_x, flip_y) = (self.mode & 0x1000 != 0, self.mode & 0x2000 != 0);
+        let (first_u, step_u) = if flip_x { (corner.uv[0] | 1, -1) } else { (corner.uv[0], 1) };
+        let step_v = if flip_y { -1 } else { 1 };
         let mut pixels = Vec::new();
         raster::rect(Rect::new(corner.x, corner.y, corner.x + width, corner.y + height), self.area, |x, y, u, v| {
-            pixels.push((x, y, [(corner.uv[0] + u) & 0xff, (corner.uv[1] + v) & 0xff]));
+            pixels.push((x, y, [(first_u + step_u * u) & 0xff, (corner.uv[1] + step_v * v) & 0xff]));
         });
         for (x, y, uv) in pixels {
             self.pixel(x, y, corner.rgb, uv, shade);
@@ -688,6 +703,33 @@ mod tests {
         assert_ne!(gpu.status(0, 0) & (1 << 27), 0, "ready to send");
         assert_eq!((gpu.read(), gpu.read()), (0x2222_1111, 0x4444_3333));
         assert_eq!(gpu.status(0, 0) & (1 << 27), 0);
+    }
+
+    #[test]
+    fn a_copy_one_row_down_repeats_its_first_row() {
+        let mut gpu = gpu();
+        for word in [0xa000_0000, 0x0000_0010, 0x0002_0002, 0x0002_0001, 0x0004_0003] {
+            gpu.gp0(word);
+        }
+        for word in [0x8000_0000, 0x0000_0010, 0x0001_0010, 0x0002_0002] {
+            gpu.gp0(word);
+        }
+        assert_eq!((at(&gpu, 16, 1), at(&gpu, 17, 1)), (1, 2));
+        assert_eq!((at(&gpu, 16, 2), at(&gpu, 17, 2)), (1, 2), "the second row read what the first wrote");
+    }
+
+    #[test]
+    fn a_flipped_rectangle_counts_its_texture_down_from_the_odd_texel() {
+        let mut gpu = gpu();
+        // A 15-bit texture at page (64, 0): the texels 1, 2, 3, 4.
+        for word in [0xa000_0000, 0x0000_0040, 0x0001_0004, 0x0002_0001, 0x0004_0003] {
+            gpu.gp0(word);
+        }
+        gpu.gp0(0xe100_1101);
+        for word in [0x6500_0000, 0x0008_0000, 0x0000_0002, 0x0001_0004] {
+            gpu.gp0(word);
+        }
+        assert_eq!((at(&gpu, 0, 8), at(&gpu, 1, 8), at(&gpu, 2, 8), at(&gpu, 3, 8)), (4, 3, 2, 1));
     }
 
     #[test]
