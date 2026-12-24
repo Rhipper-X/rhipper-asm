@@ -69,6 +69,13 @@ pub trait Audio {
 pub trait Input {
     /// The controller in `port`, counted from zero; `None` for an empty port.
     fn pad(&mut self, port: usize) -> Option<pad::State>;
+
+    /// The levels the program set the two motors of the pad in `port` to, the large one's then
+    /// the small one's, from 0 (still) to `ff`: each time they change. A host without them
+    /// ignores it.
+    fn rumble(&mut self, port: usize, motors: [u8; 2]) {
+        let _ = (port, motors);
+    }
 }
 
 /// The program's console: the BIOS's TTY, the kernel's serial port.
@@ -155,6 +162,8 @@ pub struct Captured {
     pub live: bool,
     /// The input script: from the frame of each entry on, the pad of its port holds its state.
     pub script: Vec<(u64, usize, pad::State)>,
+    /// Each port's motors as the program last set them, the large one's level then the small one's.
+    pub motors: [[u8; 2]; 2],
     /// The video memory at the last frame, once [`Capture::keep_video_memory`] asked for it.
     pub video_memory: Option<Vec<u16>>,
     /// Ends the run at the frame it first says so, asked after each frame with what was kept: a
@@ -322,6 +331,12 @@ impl Input for Capture {
         match scripted {
             Some((.., state)) => Some(*state),
             None => (port == 0).then(pad::State::default),
+        }
+    }
+
+    fn rumble(&mut self, port: usize, motors: [u8; 2]) {
+        if let Some(kept) = self.lock().motors.get_mut(port) {
+            *kept = motors;
         }
     }
 }

@@ -360,7 +360,7 @@ impl Window {
             ((v + 0x8000) >> 8) as u8
         };
         let [lx, ly, rx, ry] = state.thumbs;
-        Some(pad::State { buttons, sticks: [axis(rx, false), axis(ry, true), axis(lx, false), axis(ly, true)] })
+        Some(pad::State { buttons, sticks: [axis(rx, false), axis(ry, true), axis(lx, false), axis(ly, true)], mode: false })
     }
 
     fn close_wave(&mut self) {

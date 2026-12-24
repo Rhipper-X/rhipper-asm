@@ -498,7 +498,11 @@ impl Psx {
         let (answer, acknowledged) = match addressed {
             Addressed::Pad => {
                 let state = self.host.input.pad(port);
-                self.joy.ports[port].exchange(state, byte)
+                let answer = self.joy.ports[port].exchange(state, byte);
+                if let Some(motors) = self.joy.ports[port].motors() {
+                    self.host.input.rumble(port, motors);
+                }
+                answer
             }
             Addressed::Card => {
                 // The card in the slot is a file of the host's, looked for when first spoken to.
@@ -522,10 +526,12 @@ impl Psx {
 
     fn joy_control(&mut self, value: u16) {
         if value & 0x40 != 0 {
-            // The port's registers reset; what a card remembers is the card's.
+            // The port's registers reset; what a card or a pad remembers is its own.
             let mut slots = std::mem::take(&mut self.joy.slots);
             slots.iter_mut().for_each(card::Slot::deselect);
-            self.joy = Joy { slots, ..Joy::default() };
+            let mut ports = std::mem::take(&mut self.joy.ports);
+            ports.iter_mut().for_each(pad::Port::deselect);
+            self.joy = Joy { ports, slots, ..Joy::default() };
             self.clock.cancel(|event| matches!(event, Event::JoyByte | Event::JoyAck));
             return;
         }
