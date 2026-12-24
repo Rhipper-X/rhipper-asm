@@ -18,7 +18,8 @@
 //!
 //! [`nativize`] rewrites the module so, and [`source`] writes the C beside it: the calls above,
 //! the table of the functions by their addresses, the ROM's bytes and the `main` that hands
-//! them all to the run.
+//! them all to the run. [`tables`] writes what the run reads of the lift, which [`start`] gives
+//! back as the port starts, so the port does not lift its programs again.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -166,10 +167,188 @@ fn ticks(function: &mut Function) {
     }
 }
 
+/// The mark a port's tables start with, with the version of their layout.
+const TABLES: &[u8; 8] = b"ra-tab01";
+
+/// What the run of a port reads of the lift, for [`start`] to give back without lifting again:
+/// the address width and the instruction set, the functions by their addresses, the entry, the
+/// code the program copies into RAM with its functions' ranges, the loads the run's clock hides
+/// cycles of, and the machine-level module as its text, which the run interprets where the port
+/// has no compiled code. Written before [`nativize`], from the module the run runs.
+pub fn tables(lifted: &Lifted) -> Vec<u8> {
+    let mut out = TABLES.to_vec();
+    put(&mut out, u64::from(lifted.bits));
+    put(&mut out, isa_code(lifted.isa));
+    put(&mut out, u64::from(lifted.standalone));
+    match lifted.entry {
+        Some(entry) => {
+            put(&mut out, 1);
+            put(&mut out, entry);
+        }
+        None => put(&mut out, 0),
+    }
+    put(&mut out, lifted.functions.len() as u64);
+    for (&address, name) in &lifted.functions {
+        put(&mut out, address);
+        put_bytes(&mut out, name.as_bytes());
+    }
+    let windows: std::collections::BTreeMap<u64, u8> = lifted.windows.iter().map(|(&at, &window)| (at, window)).collect();
+    put(&mut out, windows.len() as u64);
+    for (at, window) in windows {
+        put(&mut out, at);
+        put(&mut out, u64::from(window));
+    }
+    put(&mut out, lifted.resident.len() as u64);
+    for part in &lifted.resident {
+        put(&mut out, part.tag);
+        put(&mut out, part.start);
+        put_bytes(&mut out, &part.bytes);
+        put(&mut out, part.functions.len() as u64);
+        for (&entry, ranges) in &part.functions {
+            put(&mut out, entry);
+            put(&mut out, ranges.len() as u64);
+            for &(start, end) in ranges {
+                put(&mut out, start);
+                put(&mut out, end);
+            }
+        }
+        put(&mut out, part.continuations.len() as u64);
+        for &at in &part.continuations {
+            put(&mut out, at);
+        }
+    }
+    put_bytes(&mut out, lifted.module.to_ll().as_bytes());
+    out
+}
+
+/// The lift a port's run runs, from the [`tables`] the port holds: no lift runs.
+pub fn start(tables: &[u8]) -> anyhow::Result<Lifted> {
+    let mut r = Reader { bytes: tables };
+    anyhow::ensure!(r.take(TABLES.len())? == TABLES, "the port holds no tables of this run's");
+    let bits = u32::try_from(r.word()?)?;
+    let isa = match r.word()? {
+        0 => crate::Isa::X86,
+        1 => crate::Isa::Arm64,
+        2 => crate::Isa::Arm32,
+        3 => crate::Isa::Mips,
+        4 => crate::Isa::MipsN32,
+        other => anyhow::bail!("the port's tables name an instruction set {other} the run does not know"),
+    };
+    let standalone = r.word()? != 0;
+    let entry = if r.word()? == 0 { None } else { Some(r.word()?) };
+    let mut functions = std::collections::BTreeMap::new();
+    for _ in 0..r.word()? {
+        let address = r.word()?;
+        functions.insert(address, r.text()?.to_owned());
+    }
+    let mut windows = HashMap::new();
+    for _ in 0..r.word()? {
+        let at = r.word()?;
+        windows.insert(at, u8::try_from(r.word()?)?);
+    }
+    let mut resident = Vec::new();
+    for _ in 0..r.word()? {
+        let (tag, from) = (r.word()?, r.word()?);
+        let bytes = r.bytes()?.to_vec();
+        let mut functions = std::collections::BTreeMap::new();
+        for _ in 0..r.word()? {
+            let entry = r.word()?;
+            let mut ranges = Vec::new();
+            for _ in 0..r.word()? {
+                ranges.push((r.word()?, r.word()?));
+            }
+            functions.insert(entry, ranges);
+        }
+        let mut continuations = BTreeSet::new();
+        for _ in 0..r.word()? {
+            continuations.insert(r.word()?);
+        }
+        resident.push(crate::Resident { tag, start: from, bytes, functions, continuations });
+    }
+    let module = ra_asm_ir::parse::parse(r.text()?).map_err(|e| anyhow::anyhow!("the port's module does not read back: {e}"))?;
+    anyhow::ensure!(r.bytes.is_empty(), "the port's tables go on past their end");
+    Ok(Lifted {
+        module,
+        imports: BTreeSet::new(),
+        functions,
+        runtime: std::collections::BTreeMap::new(),
+        thunks: std::collections::BTreeMap::new(),
+        eh: false,
+        entry,
+        roots: BTreeSet::new(),
+        wrappers: BTreeSet::new(),
+        fastcall: BTreeSet::new(),
+        sysv: false,
+        data: Vec::new(),
+        vtables: Vec::new(),
+        host_objects: false,
+        standalone,
+        bits,
+        isa,
+        x87: crate::X87Unit::Double,
+        relocated: std::collections::HashSet::new(),
+        traced_calls: std::collections::BTreeMap::new(),
+        initializer_tables: Vec::new(),
+        bound: HashMap::new(),
+        attach: Vec::new(),
+        devices: None,
+        resident,
+        windows,
+        warnings: Vec::new(),
+    })
+}
+
+fn isa_code(isa: crate::Isa) -> u64 {
+    match isa {
+        crate::Isa::X86 => 0,
+        crate::Isa::Arm64 => 1,
+        crate::Isa::Arm32 => 2,
+        crate::Isa::Mips => 3,
+        crate::Isa::MipsN32 => 4,
+    }
+}
+
+fn put(out: &mut Vec<u8>, word: u64) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// The tables [`start`] reads, from their front.
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
+        anyhow::ensure!(self.bytes.len() >= n, "the port's tables end early");
+        let (head, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        Ok(head)
+    }
+
+    fn word(&mut self) -> anyhow::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into()?))
+    }
+
+    fn bytes(&mut self) -> anyhow::Result<&'a [u8]> {
+        let n = usize::try_from(self.word()?)?;
+        self.take(n)
+    }
+
+    fn text(&mut self) -> anyhow::Result<&'a str> {
+        Ok(std::str::from_utf8(self.bytes()?)?)
+    }
+}
+
 /// The C source beside the compiled module of `lifted`: the program's calls on the run, the
-/// table of its functions by their addresses, the image's bytes (`image.bin`, embedded) and the
-/// `main` that gives them to the run. `module` is the module [`nativize`] made.
-pub fn source(lifted: &Lifted, loaded: &[crate::Loaded]) -> String {
+/// table of its functions by their addresses, the image's bytes (`image.bin`, embedded), the
+/// run's [`tables`] (`tables.bin`, embedded) and the `main` that gives them to the run. `module`
+/// is the module [`nativize`] made.
+pub fn source(lifted: &Lifted) -> String {
     let module = &lifted.module;
     let mut out = String::new();
     let _ = writeln!(out, "// Generated by ras port. What ties the compiled program to its run: build with");
@@ -219,31 +398,6 @@ pub fn source(lifted: &Lifted, loaded: &[crate::Loaded]) -> String {
         let _ = writeln!(out, "    {{ \"{name}\", {name} }},");
     }
     let _ = writeln!(out, "    {{ 0, 0 }}\n}};");
-    // The programs the console loads that were lifted with it: each one's file
-    // (`loaded-<n>.bin`, embedded) and the entries it was lifted with, for the run to lift it
-    // the same.
-    for (n, program) in loaded.iter().enumerate() {
-        let _ = writeln!(out, "static const unsigned char ra_loaded_{n}[] = {{\n#embed \"loaded-{n}.bin\"\n}};");
-        let entries: Vec<String> = program.entries.iter().map(|a| format!("{a:#x}ull")).collect();
-        let _ = writeln!(
-            out,
-            "static const uint64_t ra_entries_{n}[] = {{ {} }};",
-            if entries.is_empty() { "0".to_owned() } else { entries.join(", ") }
-        );
-        let continuations: Vec<String> = program.continuations.iter().map(|a| format!("{a:#x}ull")).collect();
-        let list = if continuations.is_empty() { "0".to_owned() } else { continuations.join(", ") };
-        let _ = writeln!(out, "static const uint64_t ra_continuations_{n}[] = {{ {list} }};");
-    }
-    let _ = writeln!(out, "static const ra_loaded ra_loaded_programs[] = {{");
-    for (n, program) in loaded.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "    {{ ra_loaded_{n}, sizeof ra_loaded_{n}, ra_entries_{n}, {}, ra_continuations_{n}, {} }},",
-            program.entries.len(),
-            program.continuations.len()
-        );
-    }
-    let _ = writeln!(out, "    {{ 0, 0, 0, 0, 0, 0 }}\n}};");
     out.push_str(MAIN);
     out
 }
@@ -253,7 +407,6 @@ const PRELUDE: &str = r#"#include <stdint.h>
 
 typedef struct ra_function { uint64_t address; void (*code)(void *state); } ra_function;
 typedef struct ra_global { const char *name; void *at; } ra_global;
-typedef struct ra_loaded { const unsigned char *image; uint64_t image_size; const uint64_t *entries; uint64_t entry_count; const uint64_t *continuations; uint64_t continuation_count; } ra_loaded;
 // The run's entries, which the run fills in before it calls the program.
 typedef struct ra_host {
     uint64_t (*load)(uint64_t address, uint64_t bytes);
@@ -290,7 +443,8 @@ typedef struct ra_port {
     const char *const *imports;
     const ra_global *globals;
     ra_host_t *host;
-    const ra_loaded *loaded;
+    const unsigned char *tables;
+    uint64_t tables_size;
 } ra_port;
 __declspec(dllimport) int ra_port_main(const ra_port *port, int argc, char **argv);
 
@@ -345,14 +499,17 @@ void ra_step(uint64_t instructions) { ra_host.steps += instructions; }
 
 "#;
 
-/// The image's bytes and the entry.
+/// The image's bytes, the run's tables and the entry.
 const MAIN: &str = r#"
 static const unsigned char ra_image[] = {
 #embed "image.bin"
 };
+static const unsigned char ra_tables[] = {
+#embed "tables.bin"
+};
 
 int main(int argc, char **argv) {
-    const ra_port port = { ra_image, sizeof ra_image, ra_functions, ra_imports, ra_globals, &ra_host, ra_loaded_programs };
+    const ra_port port = { ra_image, sizeof ra_image, ra_functions, ra_imports, ra_globals, &ra_host, ra_tables, sizeof ra_tables };
     return ra_port_main(&port, argc, argv);
 }
 "#;

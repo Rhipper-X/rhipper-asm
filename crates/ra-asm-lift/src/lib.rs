@@ -113,7 +113,7 @@ pub struct Lifted {
 
 /// Code a program copies into RAM, lifted from where the program keeps it: a function of it is
 /// the code at its address only while the RAM there holds the bytes it was lifted from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resident {
     /// What the addresses of its functions carry in [`Lifted::functions`]: zero, or a multiple of
     /// [`DISPLACED`] of a program another one runs at the place of.
@@ -876,6 +876,8 @@ fn lift_on(
     threads: Option<usize>,
     freeze: bool,
 ) -> Lifted {
+    #[cfg(test)]
+    LIFTS.with(|lifts| lifts.set(lifts.get() + 1));
     // The program first: its tables lead, and a second image's join them.
     let images: Vec<(&Image, &Analysis<'_>)> =
         std::iter::once((image, analysis)).chain(with.iter().map(|c| (c.image, c.analysis))).collect();
@@ -1249,6 +1251,12 @@ fn bind_imports(images: &[(&Image, &Analysis<'_>)], with: &[Companion<'_>]) -> H
         }
     }
     bound
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lifts this thread ran: what a test of a path that lifts nothing reads.
+    static LIFTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The fewest functions a lift spreads over threads: below it a thread costs more than it saves.

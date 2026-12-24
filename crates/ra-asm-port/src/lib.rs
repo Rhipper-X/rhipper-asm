@@ -4,8 +4,9 @@
 //! the program as `ras run` runs it, on the same machine of its console, with the compiled
 //! functions in place of their IR.
 //!
-//! The run lifts the image again as it starts: the lift is what names the functions, says which
-//! of them are code the program copies into RAM, and holds the IR of a function the port has no
+//! The run reads the lift the port was made with from the port's tables
+//! ([`ra_asm_lift::port::start`]) and lifts nothing: the tables name the functions, say which of
+//! them are code the program copies into RAM, and hold the IR of a function the port has no
 //! compiled code for.
 
 use std::ffi::{CStr, c_char, c_int};
@@ -15,7 +16,6 @@ use ra_asm_ir::interp::native::{self, Code};
 use ra_asm_ir::interp::{Stop, Value};
 use ra_asm_ir::types::FnType;
 use ra_asm_lift::run::{Capture, Console, Native, Options};
-use ra_asm_lift::{LiftOptions, RaiseLevel, Whole, X87Unit};
 
 /// A compiled function with the address the program has it at; the table ends at one of no
 /// code.
@@ -109,22 +109,9 @@ pub struct Port {
     pub imports: *const *const c_char,
     pub globals: *const Global,
     pub host: *mut Host,
-    /// The programs the console loads that the port has compiled functions of; the table ends
-    /// at one of no image.
-    pub loaded: *const LoadedProgram,
-}
-
-/// A program the console loads into RAM, as the port was made with it: its file's bytes and
-/// the entries of its functions a run found.
-#[repr(C)]
-pub struct LoadedProgram {
-    pub image: *const u8,
-    pub image_size: u64,
-    pub entries: *const u64,
-    pub entry_count: u64,
-    /// Those of the entries that are where a context the program switched away from goes on.
-    pub continuations: *const u64,
-    pub continuation_count: u64,
+    /// What the run reads of the lift the port was made with ([`ra_asm_lift::port::tables`]).
+    pub tables: *const u8,
+    pub tables_size: u64,
 }
 
 /// The runtime's functions the port calls, by number: each one's name and type, from the lift.
@@ -370,22 +357,12 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     };
     let mut image = ra_asm_pe::Image::parse(image)?;
     image.path = std::env::current_exe().ok();
-    // The programs the console loads that the port has compiled functions of, each with the
-    // entries the port was made with: the table ends at one of no image.
-    let mut loaded = Vec::new();
-    // SAFETY: the port's table, as its `main` wrote it.
-    unsafe {
-        let mut at = port.loaded;
-        while !at.is_null() && !(*at).image.is_null() {
-            let bytes = std::slice::from_raw_parts((*at).image, (*at).image_size as usize).to_vec();
-            let entries = std::slice::from_raw_parts((*at).entries, (*at).entry_count as usize);
-            let continuations = std::slice::from_raw_parts((*at).continuations, (*at).continuation_count as usize);
-            loaded.push(ra_asm_lift::Loaded::new(bytes, &format!("loaded-{}.exe", loaded.len()), entries, continuations)?);
-            at = at.add(1);
-        }
-    }
-    let whole = Whole::lift_with(&image, &loaded, LiftOptions { standalone: false, x87: X87Unit::Double }, RaiseLevel::Machine)?;
-    let declared = |name: &str| whole.lifted.module.declarations.iter().find(|d| d.name == name).map(|d| d.ty.clone());
+    // SAFETY: the port's tables, as its `main` embedded them.
+    let tables = unsafe { std::slice::from_raw_parts(port.tables, port.tables_size as usize) };
+    let lifted = ra_asm_lift::port::start(tables)?;
+    // Every function of the machine level takes the state alone: the run calls none by a signature.
+    let signatures = std::collections::HashMap::new();
+    let declared = |name: &str| lifted.module.declarations.iter().find(|d| d.name == name).map(|d| d.ty.clone());
     let imports: Vec<(String, FnType)> = imports
         .into_iter()
         .map(|name| {
@@ -418,11 +395,11 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         // SAFETY: the port's record of the run's entries, which nothing reads before the run.
         let host = unsafe { &mut *port.host };
         host.ram = Ram { at: 0x8000_0000, segments: 0b0011_0001, fold: 0x1fff_ffff, limit: 0x80_0000, wrap: 0x1f_ffff };
-        for (watched, part) in host.watched.iter_mut().zip(&whole.lifted.resident) {
+        for (watched, part) in host.watched.iter_mut().zip(&lifted.resident) {
             let (start, len) = part.code();
             *watched = [start & 0x1f_ffff, len];
         }
-        if whole.lifted.resident.len() > host.watched.len() {
+        if lifted.resident.len() > host.watched.len() {
             host.ram.limit = 0;
         }
     }
@@ -438,7 +415,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     }
     ra_asm_lift::run::phase_sampler();
     let started = std::time::Instant::now();
-    let outcome = ra_asm_lift::run::run(&image, &whole.lifted, &whole.signatures, &options)?;
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options)?;
     if arguments.stats {
         let seconds = started.elapsed().as_secs_f64();
         eprintln!("ra: {} instructions in {seconds:.2} s, {:.1} million a second", outcome.steps, outcome.steps as f64 / seconds / 1e6);

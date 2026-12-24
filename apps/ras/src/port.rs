@@ -1,9 +1,10 @@
 //! `ras port`: a console program as a program of this machine. The image is lifted whole at the
 //! machine level (a ROM with the programs it keeps for RAM), the module is written for a
-//! compiler (`program.ll`) with the C that ties it to the run (`port.c`) and the image's bytes
-//! (`image.bin`), the run's library is put beside them, and clang builds the three into an
-//! executable that runs the program on its console's machine, as `ras run` does, with the
-//! compiled functions in place of their IR.
+//! compiler (`program.ll`) with the C that ties it to the run (`port.c`), the image's bytes
+//! (`image.bin`) and what the run reads of the lift (`tables.bin`), the run's library is put
+//! beside them, and clang builds them into an executable that runs the program on its console's
+//! machine, as `ras run` does, with the compiled functions in place of their IR and no lift as
+//! it starts.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -101,17 +102,17 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
         }
         crate::run::report_images(&whole);
     }
-    ra_asm_lift::port::nativize(&mut whole.lifted.module);
     std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
     let write = |name: &str, bytes: &[u8]| {
         std::fs::write(out.join(name), bytes).with_context(|| format!("cannot write {}", out.join(name).display()))
     };
+    // What the run reads of the lift, of the module it interprets: before the module is made
+    // ready for the compiler.
+    write("tables.bin", &ra_asm_lift::port::tables(&whole.lifted))?;
+    ra_asm_lift::port::nativize(&mut whole.lifted.module);
     write("program.ll", whole.lifted.module.to_ll().as_bytes())?;
-    write("port.c", ra_asm_lift::port::source(&whole.lifted, &loaded).as_bytes())?;
+    write("port.c", ra_asm_lift::port::source(&whole.lifted).as_bytes())?;
     write("image.bin", image.file())?;
-    for (n, program) in loaded.iter().enumerate() {
-        write(&format!("loaded-{n}.bin"), program.image.file())?;
-    }
     let library = library_dir()?;
     for name in [LIBRARY, IMPORT_LIBRARY] {
         std::fs::copy(library.join(name), out.join(name)).with_context(|| format!("cannot copy {name} into {}", out.display()))?;

@@ -279,7 +279,7 @@ enum Command {
     },
     /// A console's program as a program of this machine: the image lifted whole (a ROM with the
     /// programs it keeps for RAM), compiled, and linked with its console's machine. Writes
-    /// `program.ll`, `port.c` and `image.bin` into `--out`, puts the run's library beside them
+    /// `program.ll`, `port.c`, `image.bin` and `tables.bin` into `--out`, puts the run's library beside them
     /// and builds the executable with clang; it runs as `ras run` does, its functions compiled.
     Port {
         pe: PathBuf,

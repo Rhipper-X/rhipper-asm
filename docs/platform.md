@@ -165,7 +165,7 @@ level is the one a kernel needs: an interrupt and a thread switch save and resto
 state, which only that level keeps in memory.
 
 ```
-ras port bios.bin --out rebio      program.ll, port.c, image.bin, the run's library, rebio.exe
+ras port bios.bin --out rebio      program.ll, port.c, image.bin, tables.bin, the run's library, rebio.exe
 rebio.exe                          a window; --disc, --files, --headless, --frames, --frame-dir
 ```
 
