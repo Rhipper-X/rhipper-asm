@@ -511,8 +511,9 @@ static ra_host_t ra_host;
 
 // Where the `bytes` at `address` are when they are RAM the program reads itself: an aligned
 // access that lies in the RAM through a segment that reaches it. Null for any other, which the
-// run answers.
+// run answers, one of this machine among them: the console's are zero or sign extended.
 static inline unsigned char *ra_ram(uint64_t address, uint64_t bytes) {
+    if (address >> 32 && address != (uint64_t)(int64_t)(int32_t)address) return 0;
     uint32_t a = (uint32_t)address;
     uint64_t place = a & ra_host.fold;
     if (!((ra_host.segments >> (a >> 29)) & 1) || place >= ra_host.ram_limit || (a & (bytes - 1))) return 0;

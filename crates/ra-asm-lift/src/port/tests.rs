@@ -3,6 +3,37 @@
 use crate::tests::{AT, exe, program, rom};
 use crate::{LiftOptions, Loaded, RaiseLevel, Whole};
 
+/// The program's own accesses take an address of the console, zero or sign extended, to its RAM,
+/// and leave the run an address of this machine, whatever its low half looks like: Windows picks
+/// where a port is loaded, and its own data can lie where that half reads as the console's.
+#[test]
+fn an_address_of_this_machine_is_not_the_consoles_ram() {
+    let main = r"
+int main(void) {
+    ra_host.ram = 0x10000;
+    ra_host.segments = 0x31;
+    ra_host.fold = 0x1fffffff;
+    ra_host.ram_limit = 0x800000;
+    ra_host.ram_wrap = 0x1fffff;
+    unsigned char *there = (unsigned char *)(uintptr_t)0x11000;
+    if (ra_ram(0x80001000u, 4) != there || ra_ram(0xffffffff80001000u, 4) != there) return 1;
+    if (ra_ram(0x1000u, 4) != there || ra_ram(0xffffffffa0201000u, 4) != there) return 2;
+    if (ra_ram(0x7ff7a0001000u, 4) || ra_ram(0x7ff780001000u, 4) || ra_ram(0x7ff700001000u, 4)) return 3;
+    return 0;
+}
+";
+    let dir = std::env::temp_dir().join(format!("ra-port-address-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let (source, exe) = (dir.join("address.c"), dir.join("address.exe"));
+    std::fs::write(&source, format!("{}{main}", super::PRELUDE)).expect("the source is written");
+    let built = std::process::Command::new("clang").args(["-O2", "-std=c23", "-w"]).arg(&source).arg("-o").arg(&exe).output();
+    let built = built.expect("clang runs");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let ran = std::process::Command::new(&exe).status().expect("the program runs");
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+    assert_eq!(ran.code(), Some(0));
+}
+
 /// The tables a port holds give its run the lift the port was made with, the ROM's shell, a
 /// loaded program and a record among its programs in RAM: the functions, the entry, each
 /// program in RAM with its tag and its functions' ranges, the windows and the module. Reading
