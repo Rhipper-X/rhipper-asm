@@ -950,6 +950,15 @@ impl Platform for Psx {
         self.load_time(address, bits) - 1
     }
 
+    /// A write takes the bus for the time a read takes, and the access after a write to the RAM
+    /// waits one cycle more where `DRAM_CTRL` sets its consecutive-access waitstate (bit 7, set
+    /// in the BIOS's 0xb88).
+    fn store_cycles(&self, address: u64, bits: u32) -> u64 {
+        let control = self.kept.get(&(PORTS + 0x60)).copied().unwrap_or(0xb88);
+        let waitstate = matches!(address & 0x1fff_ffff, 0..0x80_0000) && control & (1 << 7) != 0;
+        self.load_time(address, bits) + u64::from(waitstate)
+    }
+
     fn read(&mut self, _memory: &mut dyn Memory, register: u64, bits: u32) -> u64 {
         if register == CACHE_CONTROL {
             return u64::from(self.kept.get(&register).copied().unwrap_or(0));

@@ -76,14 +76,15 @@ struct Loads {
 }
 
 /// The memory's counts of the program's loads as the clock last took them: from the RAM, from the
-/// ROM by width, and from the devices; and the cycles of the RAM's and the ROM's the instructions
-/// after them hid.
+/// ROM by width, and from the devices; the cycles of the RAM's and the ROM's the instructions
+/// after them hid; and the cycles the program waited for its write queue.
 #[derive(Clone, Copy, Default)]
 struct Taken {
     ram: u64,
     rom: [u64; 4],
     devices: Loads,
     hidden: u64,
+    waited: u64,
 }
 
 /// The program's time as the machine's clock has taken it: the instructions and the loads counted
@@ -108,6 +109,7 @@ fn now(vm: &Vm<'_>) -> Now {
         loads: vm.memory.loads(),
         timed_loads: vm.memory.timed_loads(),
         hidden: vm.memory.hidden(),
+        waited: vm.memory.waited(),
         window: 0,
     }
 }
@@ -119,7 +121,7 @@ impl Clock {
     /// the processor all count their instructions into the run and load through its memory, so
     /// this is the one count of their time. What of a load the instructions after it ran beside
     /// is no time of the program's: the memory counts it as it loads, and a device's load leaves
-    /// it out of its cycles.
+    /// it out of its cycles. The memory counts too what the program waited for its write queue.
     fn spent(&mut self, platform: &dyn Platform, now: Now) -> u64 {
         let devices = self.devices;
         let from_devices = devices.count - self.taken.devices.count;
@@ -130,14 +132,21 @@ impl Clock {
         let instructions = now.instructions.saturating_sub(self.counted);
         let mut cycles = instructions * platform.instruction_cycles()
             + from_ram * platform.load_cycles(self.ram, 32)
-            + (devices.cycles - self.taken.devices.cycles);
+            + (devices.cycles - self.taken.devices.cycles)
+            + now.waited.saturating_sub(self.taken.waited);
         for ((&loads, taken), bits) in now.timed_loads.iter().zip(self.taken.rom).zip([8, 16, 32, 64]) {
             if loads > taken {
                 cycles += (loads - taken) * platform.load_cycles(self.rom, bits);
             }
         }
         self.counted = self.counted.max(now.instructions);
-        self.taken = Taken { ram: now.loads.max(self.taken.ram), rom: now.timed_loads, devices, hidden: now.hidden.max(self.taken.hidden) };
+        self.taken = Taken {
+            ram: now.loads.max(self.taken.ram),
+            rom: now.timed_loads,
+            devices,
+            hidden: now.hidden.max(self.taken.hidden),
+            waited: now.waited.max(self.taken.waited),
+        };
         cycles.saturating_sub(hidden)
     }
 
@@ -157,9 +166,11 @@ impl Clock {
     }
 
     /// What a load of the RAM, and one of the ROM by width, adds to its instruction on
-    /// `platform` as it is now: the most of it the instructions after the load can hide.
-    fn costs(&self, platform: &dyn Platform) -> (u64, [u64; 4]) {
-        (platform.load_cycles(self.ram, 32), [8, 16, 32, 64].map(|bits| platform.load_cycles(self.rom, bits)))
+    /// `platform` as it is now: the most of it the instructions after the load can hide; and the
+    /// cycles a store to the RAM holds the bus for once it leaves the write queue.
+    fn costs(&self, platform: &dyn Platform) -> (u64, [u64; 4], u64) {
+        let rom = [8, 16, 32, 64].map(|bits| platform.load_cycles(self.rom, bits));
+        (platform.load_cycles(self.ram, 32), rom, platform.store_cycles(self.ram, 32))
     }
 }
 
@@ -470,8 +481,9 @@ impl Machine {
         platform.borrow_mut().start(&mut Guest { memory: &mut vm.memory, image }, ram);
         vm.poll = POLL;
         vm.memory.count_stores(ram.0, ram.1);
-        let (counted, timed) = clock.borrow().costs(&**platform.borrow());
+        let (counted, timed, stored) = clock.borrow().costs(&**platform.borrow());
         vm.memory.hide_loads(counted, timed);
+        vm.memory.queue_stores(stored);
         let r3000 = if name == "psx" { super::r3000::Processor::new(vm, image.psx_kernel()) } else { None };
         Some(Self {
             r3000,
@@ -507,10 +519,12 @@ impl Machine {
     }
 
     /// Tells the memory what a load of the RAM and of the ROM adds now, the most of it the
-    /// instructions after the load hide: a register the program wrote may have changed it.
+    /// instructions after the load hide, and what a store to the RAM holds the bus for: a
+    /// register the program wrote may have changed them.
     fn hide(&self, vm: &mut Vm<'_>) {
-        let (counted, timed) = self.clock.borrow().costs(&**self.platform.borrow());
+        let (counted, timed, stored) = self.clock.borrow().costs(&**self.platform.borrow());
         vm.memory.hide_loads(counted, timed);
+        vm.memory.queue_stores(stored);
     }
 
     /// The level of the console's interrupt line.

@@ -757,6 +757,7 @@ impl<'m> Vm<'m> {
                 let size = self.layout().size(ty);
                 self.memory.instructions = self.instructions;
                 self.memory.load_site = i.address;
+                self.memory.program = true;
                 // A scalar, which most loads are, is read into the stack.
                 if is_scalar(ty) && size <= 16 {
                     let mut bytes = [0u8; 16];
@@ -775,6 +776,9 @@ impl<'m> Vm<'m> {
                 let address = self.eval(f, values, ptr, &Type::Ptr)?.as_u64();
                 let v = self.eval(f, values, value, ty)?;
                 let size = self.layout().size(ty);
+                // The store joins the write queue at its instruction.
+                self.memory.instructions = self.instructions;
+                self.memory.program = true;
                 if is_scalar(ty) && size <= 16 {
                     let mut bytes = [0u8; 16];
                     v.write_bytes(ty, &self.layout(), &mut bytes[..size as usize]);

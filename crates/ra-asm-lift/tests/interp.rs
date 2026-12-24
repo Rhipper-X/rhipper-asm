@@ -1672,34 +1672,51 @@ fn psx_lwl_lwr_of_sio_ctrl_is_no_faulting_load() {
     assert!(wrong.is_empty(), "the serial port's reads differ from the console's on {wrong:?}");
 }
 
-/// The function [`sampler`] calls: it reads the halfword register at `a0` into `t1`, copies `a0`
-/// three times, or (`used`) first `t1`, and returns.
-fn reader(used: bool) -> Vec<u32> {
+/// What [`reader`] does after its read of the register.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// Copies `a0` three times: nothing that waits for the read.
+    Hidden,
+    /// Copies the register read first, which waits for it.
+    Used,
+    /// Stores `a0` to the RAM word before the sampler's copy at `t0`, loads it back and copies
+    /// what it loaded at once.
+    Stored,
+}
+
+/// The function [`sampler`] calls: it reads the halfword register at `a0` into `t1`, does what
+/// `reading` says, and returns.
+fn reader(reading: Reading) -> Vec<u32> {
     const A0: u32 = 4;
+    const T0: u32 = 8;
     const T1: u32 = 9;
     const T6: u32 = 14;
     const T7: u32 = 15;
     const T8: u32 = 24;
-    vec![
-        i_type(0x25, A0, T1, 0),
-        r_type(if used { T1 } else { A0 }, 0, T6, 0, 0x25),
-        r_type(A0, 0, T7, 0, 0x25),
-        r_type(A0, 0, T8, 0, 0x25),
-        r_type(31, 0, 0, 0, 8),
-        0,
-    ]
+    let after = match reading {
+        Reading::Hidden | Reading::Used => [
+            r_type(if matches!(reading, Reading::Used) { T1 } else { A0 }, 0, T6, 0, 0x25),
+            r_type(A0, 0, T7, 0, 0x25),
+            r_type(A0, 0, T8, 0, 0x25),
+        ],
+        Reading::Stored => [i_type(0x2b, T0, A0, 0xfffc), i_type(0x23, T0, T6, 0xfffc), r_type(T6, 0, T7, 0, 0x25)],
+    };
+    let mut words = vec![i_type(0x25, A0, T1, 0)];
+    words.extend(after);
+    words.extend([r_type(31, 0, 0, 0, 8), 0]);
+    words
 }
 
 /// The sampling loop of a program that times itself, as `timers` does, at `at`: the [`reader`]
 /// function, then after it the sampler, which reads the register once and then `SAMPLES` times
 /// more, a call each, and leaves in `$11` the last read less the first.
-fn sampler(at: u64, used: bool) -> Vec<u32> {
+fn sampler(at: u64, reading: Reading) -> Vec<u32> {
     const T1: u32 = 9;
     const S2: u32 = 18;
     const S3: u32 = 19;
     const S4: u32 = 20;
     let jal = 0x0c00_0000 | ((at as u32 >> 2) & 0x03ff_ffff);
-    let mut words = reader(used);
+    let mut words = reader(reading);
     words.extend([
         r_type(31, 0, S4, 0, 0x25),
         i_type(0x0d, 0, S2, SAMPLES),
@@ -1739,19 +1756,30 @@ fn sampled() -> u32 {
 /// the processor runs, count the same.
 #[test]
 fn psx_loop_cost_of_a_timer_read_loop_is_its_instructions_and_reads() {
-    loop_cost(false, sampled());
+    loop_cost(Reading::Hidden, sampled());
 }
 
 /// A timer read whose register the very next instruction reads hides none of its time: the
 /// processor waits there for the load, and each read but the last adds its two cycles.
 #[test]
 fn psx_loop_cost_of_a_read_used_at_once_is_its_whole_time() {
-    loop_cost(true, sampled() + 2 * u32::from(SAMPLES));
+    loop_cost(Reading::Used, sampled() + 2 * u32::from(SAMPLES));
 }
 
-/// Runs [`sampler`] (its read `used` at once or not) lifted and by the processor from its copy in
-/// the RAM, each to count the `expected` cycles between its first read and its last.
-fn loop_cost(used: bool, expected: u32) {
+/// A store to the RAM leaves the processor at once for its write queue, and a load of the RAM
+/// right after it waits until the queue is written: the write takes the bus from the cycle after
+/// the store for the five cycles of an access of the RAM, and the load starts one more after it
+/// (`DRAM_CTRL`'s consecutive-access waitstate), six past its own instruction, and then takes its
+/// own four. The timer read before the store, which a memory access follows, hides none of its
+/// two. Each read but the last is followed by all of it.
+#[test]
+fn psx_loop_cost_of_a_load_after_a_store_waits_for_the_store() {
+    loop_cost(Reading::Stored, sampled() + (2 + 6 + 4) * u32::from(SAMPLES));
+}
+
+/// Runs [`sampler`] (as `reading` says) lifted and by the processor from its copy in the RAM,
+/// each to count the `expected` cycles between its first read and its last.
+fn loop_cost(reading: Reading, expected: u32) {
     use ra_asm_lift::run::{Console, Options};
     const T0: u32 = 8;
     const T2: u32 = 10;
@@ -1762,9 +1790,9 @@ fn loop_cost(used: bool, expected: u32) {
     assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
     let base = image.image_base();
     let copy = 0x8018_0000u64;
-    let lifted_sampler = sampler(base, used);
+    let lifted_sampler = sampler(base, reading);
     let main = base + 4 * lifted_sampler.len() as u64;
-    let entry = 4 * reader(used).len() as u32;
+    let entry = 4 * reader(reading).len() as u32;
 
     // `s1` the ports: no interrupt taken, the second timer counting the system's clock from
     // zero, and `a0` its counter; the sampler copied to the RAM at `t0`.
@@ -1775,7 +1803,7 @@ fn loop_cost(used: bool, expected: u32) {
         i_type(0x0d, S1, A0, 0x1120),
         i_type(0x0f, 0, T0, (copy >> 16) as u16),
     ];
-    for (k, word) in (0u16..).zip(sampler(copy, used)) {
+    for (k, word) in (0u16..).zip(sampler(copy, reading)) {
         setup.extend(want(word));
         setup.push(i_type(0x2b, T0, WANT, 4 * k));
     }

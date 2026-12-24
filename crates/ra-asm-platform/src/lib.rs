@@ -486,6 +486,13 @@ pub trait Platform {
         0
     }
 
+    /// The cycles a store of `bits` at `address` holds the bus for once it leaves the processor's
+    /// write queue, the next access waiting past them; none for a processor with no queue to
+    /// wait for.
+    fn store_cycles(&self, _address: u64, _bits: u32) -> u64 {
+        0
+    }
+
     /// Where a program's stack starts when its image names none, and where the stack of the
     /// machine's calls into the program does, with the room each nested call has: both in the
     /// console's own memory, since a program hands addresses on its stack to the devices (a

@@ -369,13 +369,14 @@ pub(super) fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
 
 /// Tells the memory how many of the instructions after the load `word` at `current` run while it
 /// takes its time, as the lift tells it of its own loads ([`crate::mips::overlap`]): none for a
-/// load in a delay slot, after which the branch's target runs.
+/// load in a delay slot, after which the branch's target runs. The load is the program's, which
+/// waits for the write queue.
 fn overlap(vm: &mut Vm<'_>, word: u32, current: u32, in_slot: bool) {
-    if in_slot {
-        return;
+    if !in_slot {
+        let window = crate::mips::overlap(word, |k| fetch(vm, current.wrapping_add(4 * k)).ok());
+        vm.memory.load_window = window;
     }
-    let window = crate::mips::overlap(word, |k| fetch(vm, current.wrapping_add(4 * k)).ok());
-    vm.memory.load_window = window;
+    vm.memory.program = true;
 }
 
 impl Runtime<'_> {
@@ -1452,12 +1453,15 @@ impl Runtime<'_> {
                 let value = u32::from(bus!(vm.memory.read_u16(at)));
                 cpu.delay(rt, value);
             }
+            // A store joins the write queue.
             40 => {
                 self.psx_drive(at, t);
+                vm.memory.program = true;
                 bus!(vm.memory.write_u8(at, t as u8));
             }
             41 => {
                 self.psx_drive(at, t);
+                vm.memory.program = true;
                 bus!(vm.memory.write_u16(at, t as u16));
             }
             42 | 46 => {
@@ -1471,15 +1475,20 @@ impl Runtime<'_> {
                     (46, 3) => (memory & 0x00ff_ffff) | (t << 24),
                     _ => t,
                 };
+                vm.memory.program = true;
                 bus!(vm.memory.write_u32(at & !3, value));
             }
-            43 => bus!(vm.memory.write_u32(at, t)),
+            43 => {
+                vm.memory.program = true;
+                bus!(vm.memory.write_u32(at, t));
+            }
             50 => {
                 let value = bus!(vm.memory.read_u32(at));
                 self.set_gte_data(vm, rt as u32, value)?;
             }
             58 => {
                 let value = self.gte_data(vm, rt as u32)?;
+                vm.memory.program = true;
                 bus!(vm.memory.write_u32(at, value));
             }
             _ => self.r3000_raise(vm, state, cpu, RESERVED, current, in_slot)?,

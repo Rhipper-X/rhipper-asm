@@ -65,16 +65,21 @@ pub trait Device {
 
 /// How far a program is, as the memory has it at a read: its instructions run so far, the
 /// instruction reading with them, its loads of the ranges the memory counts and the cycles of
-/// them the instructions after them hid ([`Memory::hidden`]); and the instructions after the
-/// load being made that run while it does, as many of its cycles as a device may hide.
+/// them the instructions after them hid ([`Memory::hidden`]), and the cycles it waited for its
+/// write queue ([`Memory::waited`]); and the instructions after the load being made that run
+/// while it does, as many of its cycles as a device may hide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Now {
     pub instructions: u64,
     pub loads: u64,
     pub timed_loads: [u64; 4],
     pub hidden: u64,
+    pub waited: u64,
     pub window: u64,
 }
+
+/// The entries of a processor's write queue.
+const QUEUE: usize = 4;
 
 /// The hash of an instruction's address in [`Memory`]'s windows: one multiply, as the keys are
 /// the program's own code addresses and a load looks one up.
@@ -189,6 +194,16 @@ pub struct Memory {
     pub load_window: u8,
     load_cycles: (u64, [u64; 4]),
     hidden: u64,
+    /// The next access is the program's own load or store, which its write queue orders, as the
+    /// interpreter and the processor's run tell it; the next access takes it.
+    pub program: bool,
+    /// The processor's write queue ([`Memory::queue_stores`]): the cycle each of the last stores
+    /// to the counted range is on the bus until, on the program's time (its instructions and
+    /// the cycles it waited for the queue), a ring whose oldest is at the index; the cycles a
+    /// store holds the bus for, none for no queue; and the cycles the program waited so far.
+    queue: ([u64; QUEUE], usize),
+    store_cycles: u64,
+    waited: u64,
     /// The program's instructions run so far, the one that loads with them, as the run that
     /// loads tells it: what a device's [`Device::reach`] is given.
     pub instructions: u64,
@@ -314,6 +329,43 @@ impl Memory {
         self.hidden
     }
 
+    /// Gives the program's stores to the range [`Memory::count_stores`] named a write queue of
+    /// four, each holding the bus for `cycles` from the cycle after its store: a store goes on
+    /// at once while the queue has room, and a load of the counted or the timed range or of a
+    /// device waits until the queue is written.
+    pub fn queue_stores(&mut self, cycles: u64) {
+        self.store_cycles = cycles;
+    }
+
+    /// The cycles the program waited for its write queue so far.
+    pub fn waited(&self) -> u64 {
+        self.waited
+    }
+
+    /// A store of the program's to the counted range joins the write queue, after waiting for
+    /// the oldest entry's room when all are taken.
+    fn enqueue(&mut self) {
+        if self.store_cycles == 0 {
+            return;
+        }
+        let (ring, oldest) = &mut self.queue;
+        let mut now = self.instructions + self.waited;
+        if ring[*oldest] > now {
+            self.waited += ring[*oldest] - now;
+            now = ring[*oldest];
+        }
+        let newest = ring[(*oldest + QUEUE - 1) % QUEUE];
+        ring[*oldest] = newest.max(now + 1) + self.store_cycles;
+        *oldest = (*oldest + 1) % QUEUE;
+    }
+
+    /// A load of the program's waits until its write queue is written.
+    fn drain(&mut self) {
+        let (ring, oldest) = &self.queue;
+        let newest = ring[(*oldest + QUEUE - 1) % QUEUE];
+        self.waited += newest.saturating_sub(self.instructions + self.waited);
+    }
+
     /// The instructions after the load being read that run while it does: the lift's for the
     /// lifted instruction at `site`, else what the processor's run found.
     fn overlap(&self, site: Option<u64>, found: u8) -> u64 {
@@ -418,14 +470,25 @@ impl Memory {
 
     fn read_as(&mut self, address: u64, buf: &mut [u8], part: bool) -> Result<(), Stop> {
         let (site, found) = (self.load_site.take(), std::mem::take(&mut self.load_window));
+        let program = std::mem::take(&mut self.program);
         if buf.is_empty() {
             return Ok(());
         }
         let address = self.place(address);
         if let Some(at) = self.devices.iter().position(|d| d.holds(address, buf.len() as u64)) {
+            // A device's register is read past the cache as the RAM is, after the queue.
+            if program {
+                self.drain();
+            }
             let window = self.overlap(site, found);
-            let now =
-                Now { instructions: self.instructions, loads: self.loads, timed_loads: self.timed_loads, hidden: self.hidden, window };
+            let now = Now {
+                instructions: self.instructions,
+                loads: self.loads,
+                timed_loads: self.timed_loads,
+                hidden: self.hidden,
+                waited: self.waited,
+                window,
+            };
             let mapped = &mut self.devices[at];
             mapped.device.reach(now);
             if part {
@@ -439,9 +502,15 @@ impl Memory {
             return Ok(());
         }
         if address.wrapping_sub(self.counted.0) < self.counted.1 {
+            if program {
+                self.drain();
+            }
             self.loads += 1;
             self.hidden += self.overlap(site, found).min(self.load_cycles.0);
         } else if address.wrapping_sub(self.timed.0) < self.timed.1 {
+            if program {
+                self.drain();
+            }
             let width = (buf.len().trailing_zeros() as usize).saturating_sub(usize::from(part)).min(3);
             self.timed_loads[width] += 1;
             self.hidden += self.overlap(site, found).min(self.load_cycles.1[width]);
@@ -470,6 +539,7 @@ impl Memory {
 
     /// Writes `bytes` at `address`.
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Stop> {
+        let program = std::mem::take(&mut self.program);
         if bytes.is_empty() {
             return Ok(());
         }
@@ -484,6 +554,9 @@ impl Memory {
         }
         if address.wrapping_sub(self.counted.0) < self.counted.1 {
             self.stores += 1;
+            if program {
+                self.enqueue();
+            }
         }
         for (start, len, written) in &mut self.watched {
             if address < *start + *len && *start < address + bytes.len() as u64 {
@@ -533,11 +606,13 @@ impl Memory {
     }
 
     /// The word at `address` as a processor fetches its instruction: no load of the program's,
-    /// so neither range that counts loads counts it, and the load the next read is keeps its window.
+    /// so neither range that counts loads counts it, the write queue does not order it, and the
+    /// load the next read is keeps its window.
     pub fn fetch_u32(&mut self, address: u64) -> Result<u32, Stop> {
-        let counts = (self.loads, self.timed_loads, self.hidden, self.load_site, self.load_window);
+        let counts = (self.loads, self.timed_loads, self.hidden, self.load_site, self.load_window, self.program);
+        self.program = false;
         let word = self.read_u32(address);
-        (self.loads, self.timed_loads, self.hidden, self.load_site, self.load_window) = counts;
+        (self.loads, self.timed_loads, self.hidden, self.load_site, self.load_window, self.program) = counts;
         word
     }
 
