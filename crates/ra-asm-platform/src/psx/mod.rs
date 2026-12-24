@@ -99,10 +99,9 @@ const DMA_CHOP: u64 = 6;
 /// block, a list one a node.
 #[derive(Debug, Clone)]
 struct Transfer {
-    /// The words of each slice; a list that comes back to a node it passed goes on from `again`
-    /// after its last, without end.
+    /// The words of each slice; none of a list, whose nodes are read as the channel comes to them.
     slices: Vec<u32>,
-    again: Option<usize>,
+    list: bool,
     next: usize,
     /// The cycle the next slice takes the bus at.
     due: u64,
@@ -134,11 +133,6 @@ impl Transfer {
         let hold = self.fraction / 16 + self.overhead;
         self.fraction %= 16;
         self.next += 1;
-        if self.next >= self.slices.len()
-            && let Some(again) = self.again
-        {
-            self.next = again;
-        }
         (hold, self.gap + words * self.gap_word, self.next >= self.slices.len())
     }
 }
@@ -579,7 +573,11 @@ impl Psx {
             _ => (block & 0xffff) * (block >> 16).max(1),
         };
         let (mut ready, mut image) = (Vec::new(), 0..0);
-        let nodes = self.dma_move(memory, channel, words, &mut ready, &mut image);
+        // A list's nodes go to the GPU one by one ([`Self::dma_node`]).
+        let list = channel == 2 && mode == 2;
+        if !list {
+            self.dma_move(memory, channel, words, &mut ready, &mut image);
+        }
         let word = match channel {
             // The CD-ROM controller's and the expansion's buses at the BIOS's delays, the sound
             // unit's at psx-spx's 420h cycles for 100h words.
@@ -590,7 +588,7 @@ impl Psx {
         };
         let mut transfer = Transfer {
             slices: Vec::new(),
-            again: None,
+            list,
             next: 0,
             due: self.clock.now(),
             word,
@@ -604,8 +602,8 @@ impl Psx {
             drains: false,
         };
         let from_gpu = channel == 2 && control & 1 == 0;
-        if let Some((nodes, again)) = nodes {
-            (transfer.slices, transfer.again, transfer.overhead) = (nodes, again, DMA_NODE);
+        if list {
+            transfer.overhead = DMA_NODE;
         } else if mode == 0 && control & (1 << 8) != 0 {
             // Chopped: a window of the channel's words, then one of the processor's cycles, which
             // the console holds to two after a window of more than one word and to thirty-two a
@@ -650,19 +648,39 @@ impl Psx {
         self.transfers[channel] = Some(transfer);
     }
 
-    /// Moves the `words` of `channel`'s transfer between the RAM and its device; a list's nodes
-    /// with their words, header and all, and the node a list that loops comes back to. To the
-    /// GPU, `ready` takes the cycle each block or node may go at, when the commands of those
-    /// before it have left the FIFO, and `image` the words of a block or a burst that are pixels
-    /// of an image load.
-    fn dma_move(
-        &mut self,
-        memory: &mut dyn Memory,
-        channel: usize,
-        words: u32,
-        ready: &mut Vec<u64>,
-        image: &mut std::ops::Range<u64>,
-    ) -> Option<(Vec<u32>, Option<usize>)> {
+    /// Sends the GPU the node of the list its channel has come to, `from` cycles from now: a header
+    /// of the packet's length and the next node's address, then the packet. The address register
+    /// takes the next node's, the end mark after the last, which a program that stops the channel
+    /// to draw something else first reads to go on from there. The node's words, header and all,
+    /// the cycles from now the GPU has room for the next at, and whether it was the last; `None`
+    /// while the RAM cannot be read.
+    fn dma_node(&mut self, memory: &mut dyn Memory, from: u64) -> Option<(u32, u64, bool)> {
+        let address = self.dma[2][0];
+        let mut header = [0; 4];
+        if !memory.read(Self::ram(address), &mut header) {
+            return None;
+        }
+        let header = u32::from_le_bytes(header);
+        if crate::tracing() && std::env::var_os("RA_GPU_TRACE").is_some() {
+            eprintln!("dma: list at {address:08x}, header {header:08x}");
+        }
+        self.gpu.arrive(from);
+        for i in 1..=(header >> 24) {
+            let word = memory.u32(Self::ram(address.wrapping_add(4 * i)));
+            self.gpu.gp0(word);
+        }
+        if self.gpu.take_interrupt() {
+            self.raise(irq::GPU);
+        }
+        self.dma[2][0] = header & 0xff_ffff;
+        Some((1 + (header >> 24), self.gpu.queued(), header & 0x80_0000 != 0))
+    }
+
+    /// Moves the `words` of `channel`'s transfer between the RAM and its device. To the GPU,
+    /// `ready` takes the cycle each block may go at, when the commands of those before it have
+    /// left the FIFO, and `image` the words of a block or a burst that are pixels of an image
+    /// load.
+    fn dma_move(&mut self, memory: &mut dyn Memory, channel: usize, words: u32, ready: &mut Vec<u64>, image: &mut std::ops::Range<u64>) {
         let [base, block, control] = self.dma[channel];
         let now = self.clock.now();
         let from_ram = control & 1 != 0;
@@ -680,36 +698,7 @@ impl Psx {
                     address = address.wrapping_add(step);
                 }
             }
-            // The GPU: a list of packets, each a header of its length and the next one's address,
-            // or a block of words to or from it.
-            2 if (control >> 9) & 3 == 2 => {
-                // A list that comes back to a node it passed never ends: its packets go to the GPU
-                // once, and its time goes round from that node for as long as the channel runs.
-                let (mut nodes, mut seen) = (Vec::new(), std::collections::HashMap::new());
-                ready.push(now);
-                // None is longer than the memory.
-                for _ in 0..0x8_0000 {
-                    if let Some(&again) = seen.get(&address) {
-                        return Some((nodes, Some(again)));
-                    }
-                    seen.insert(address, nodes.len());
-                    let header = memory.u32(Self::ram(address));
-                    if crate::tracing() && std::env::var_os("RA_GPU_TRACE").is_some() {
-                        eprintln!("dma: list at {address:08x}, header {header:08x}");
-                    }
-                    nodes.push(1 + (header >> 24));
-                    for i in 1..=(header >> 24) {
-                        let word = memory.u32(Self::ram(address.wrapping_add(4 * i)));
-                        self.gpu.gp0(word);
-                    }
-                    ready.push(now + self.gpu.queued());
-                    if header & 0x80_0000 != 0 {
-                        break;
-                    }
-                    address = header & 0xff_ffff;
-                }
-                return Some((nodes, None));
-            }
+            // The GPU: a block of words to or from it.
             2 => {
                 // Of the block mode, each block; a burst asks once.
                 let (blocks, size) = ((control >> 9) & 3 == 1, (block & 0xffff).max(1));
@@ -763,14 +752,13 @@ impl Psx {
             }
             _ => {}
         }
-        None
     }
 
     /// The cycles the transfers under way hold the processor off the bus while it runs `cycles`
     /// of its own from now: each slice due in that time takes the bus for its words, the
     /// processor's cycles going on after it, and a transfer's last slice schedules its end. Of two
     /// due at once the higher channel goes first.
-    fn dma_hold(&mut self, cycles: u64) -> u64 {
+    fn dma_hold(&mut self, memory: &mut dyn Memory, cycles: u64) -> u64 {
         let start = self.clock.now();
         let (mut at, mut left, mut held) = (start, cycles, 0);
         loop {
@@ -780,8 +768,29 @@ impl Psx {
             if due - at >= left {
                 break;
             }
+            let node = if self.transfers[channel].as_ref().is_some_and(|transfer| transfer.list) {
+                let Some(node) = self.dma_node(memory, due - start) else { break };
+                Some(node)
+            } else {
+                None
+            };
             left -= due - at;
             let Some(transfer) = self.transfers[channel].as_mut() else { break };
+            if let Some((words, ready, last)) = node {
+                transfer.slices.clear();
+                transfer.slices.push(words);
+                transfer.ready.clear();
+                transfer.next = 0;
+                let (hold, gap, _) = transfer.take();
+                at = due + hold;
+                held += hold;
+                transfer.due = (at + gap).max(start + ready);
+                if last {
+                    self.transfers[channel] = None;
+                    self.clock.after(at - start, Event::Dma(channel as u8));
+                }
+                continue;
+            }
             let words = transfer.slices.get(transfer.next).map_or(0, |&words| u64::from(words));
             let (hold, gap, last) = transfer.take();
             at = due + hold;
@@ -1210,7 +1219,7 @@ impl Platform for Psx {
             return Err(Stop::Exit(0));
         }
         // The processor's cycles and those a transfer held it off the bus in.
-        let cycles = cycles + self.dma_hold(cycles);
+        let cycles = cycles + self.dma_hold(memory, cycles);
         self.gpu.advance(cycles);
         self.timers(cycles);
         let started = crate::profile::start();
@@ -1624,7 +1633,45 @@ mod tests {
         ram.set_u32(RAM + 0x100c, 0x0000_2000);
         psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_100c);
         psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0401);
+        psx.advance(&mut ram, 100).unwrap();
         assert_eq!(psx.gpu.vram[0], 0x7fff);
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "the channel is done");
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a0, 32), 0x00ff_ffff, "its address is the list's end mark");
+    }
+
+    /// A program stops a list while the GPU draws it, sends another and goes on with the first
+    /// from the address register: the nodes the channel had not come to are drawn then, and once.
+    #[test]
+    fn a_list_stopped_on_its_way_goes_on_from_the_address_register() {
+        let (mut psx, mut ram, _) = machine();
+        // Three fills, of two hundred rows, of one block and of another, one node each.
+        for (at, next, fill) in [
+            (0x1000u64, 0x1100, [0x0200_00ffu32, 0, 0x00c8_0100]),
+            (0x1100, 0x1200, [0x0200_ff00, 0x0000_0200, 0x0001_0010]),
+            (0x1200, 0xff_ffff, [0x02ff_0000, 0x0000_0210, 0x0001_0010]),
+        ] {
+            ram.set_u32(RAM + at, 0x0300_0000 | next);
+            for (i, word) in fill.into_iter().enumerate() {
+                ram.set_u32(RAM + at + 4 + 4 * i as u64, word);
+            }
+        }
+        psx.write(&mut ram, PORTS + 0x0f0, 32, 0x0000_0800);
+        psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_1000);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0401);
+        // The second node leaves with the first being drawn; the third waits for it.
+        psx.advance(&mut ram, 100).unwrap();
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0000_0401);
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a0, 32), 0x1200, "the node to come");
+        psx.advance(&mut ram, 100_000).unwrap();
+        assert_eq!((psx.gpu.vram[0], psx.gpu.vram[0x200], psx.gpu.vram[0x210]), (0x001f, 0x03e0, 0), "the third is not drawn");
+        // The program changes a node drawn already and one to come: only the second shows.
+        ram.set_u32(RAM + 0x1104, 0x02ff_ffff);
+        ram.set_u32(RAM + 0x1204, 0x02ff_ffff);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0401);
+        psx.advance(&mut ram, 1000).unwrap();
+        assert_eq!((psx.gpu.vram[0x200], psx.gpu.vram[0x210]), (0x03e0, 0x7fff));
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a0, 32), 0x00ff_ffff);
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32) & (1 << 24), 0, "the channel is done");
     }
 
     /// Blocks of one word to the GPU: each holds the processor off the bus for its word, the

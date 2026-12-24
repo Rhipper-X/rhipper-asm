@@ -359,6 +359,12 @@ impl Gpu {
         self.written %= 16;
     }
 
+    /// The commands to come arrive `from` cycles from now: a GPU done before then starts them as
+    /// they do.
+    pub fn arrive(&mut self, from: u64) {
+        self.busy = self.busy.max(from);
+    }
+
     /// A command taken: it waits in the FIFO behind what the GPU is still drawing, then keeps it
     /// busy for `cycles`.
     fn take_on(&mut self, cycles: u64) {
