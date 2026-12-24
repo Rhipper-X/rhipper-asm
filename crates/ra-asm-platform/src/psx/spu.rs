@@ -26,7 +26,7 @@ struct Voice {
     repeat: usize,
     /// The block's samples, and the three before them for the interpolation.
     samples: [i16; 28],
-    last: i16,
+    last: [i16; 3],
     history: History,
     /// How far into the block the voice is, in 4096ths of a sample.
     counter: u32,
@@ -36,6 +36,9 @@ struct Voice {
     wait: u32,
     /// The program set the loop's start itself: a block's own flag does not move it.
     repeat_set: bool,
+    /// Keyed on, and its first block not read yet, which lets go of the loop's start the program
+    /// set until then: the block's own flag moves it.
+    fresh: bool,
     /// The voice's last output under its envelope, which bends the next voice's pitch when that
     /// one is modulated.
     out: i32,
@@ -117,6 +120,8 @@ pub struct Spu {
     pub out: Vec<[i16; 2]>,
     /// The drive's sound still to mix in, a sample of it to each of the unit's own.
     pub cd: std::collections::VecDeque<[i16; 2]>,
+    /// The samples until the drive's sound starts, once there is some to play.
+    cd_wait: Option<usize>,
     /// The reverb unit: whether this sample is one it steps on, its last output, and where it
     /// stands in its work area.
     reverb_tick: bool,
@@ -171,9 +176,50 @@ const CAPTURE: usize = 0x400;
 /// The volume of the drive's sound, a side each.
 const CD_VOLUME: usize = 0x1b0;
 const STATUS: usize = 0x1ae;
+/// How long the drive's sound is held before it starts, in samples: a sound track's sector.
+const CD_LATENCY: usize = 588;
 /// The volumes now, under their sweeps: the mix's, a side each, and the voices', two a voice.
 const MAIN_VOLUME_NOW: usize = 0x1b8;
 const VOLUME_NOW: usize = 0x200;
+
+/// The weights a voice's four latest decoded samples are summed by, in 0x8000ths, as the hardware
+/// documentation lists them: the oldest's is 0xff less the counter's eight bits below a whole
+/// sample, then 0x1ff less them, 0x100 more, and the newest's those bits themselves.
+#[rustfmt::skip]
+static GAUSS: [i16; 512] = [
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3,
+    3, 4, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 21, 22, 24, 25, 27, 28, 30, 32, 33, 35, 37,
+    39, 41, 44, 46, 48, 51, 53, 56, 58, 61, 64, 67, 70, 73, 77, 80,
+    84, 87, 91, 95, 99, 103, 107, 111, 116, 120, 125, 130, 135, 140, 145, 150,
+    156, 161, 167, 173, 179, 186, 192, 199, 205, 212, 219, 227, 234, 242, 250, 257,
+    266, 274, 283, 291, 300, 309, 319, 328, 338, 348, 358, 369, 379, 390, 401, 412,
+    424, 436, 448, 460, 473, 485, 498, 512, 525, 539, 553, 567, 582, 597, 612, 627,
+    643, 659, 675, 692, 708, 726, 743, 761, 779, 797, 816, 835, 854, 874, 894, 914,
+    935, 956, 977, 999, 1020, 1043, 1066, 1089, 1112, 1136, 1160, 1184, 1209, 1234, 1260, 1286,
+    1312, 1339, 1366, 1394, 1422, 1450, 1479, 1508, 1537, 1567, 1598, 1628, 1660, 1691, 1723, 1756,
+    1789, 1822, 1856, 1890, 1924, 1959, 1995, 2031, 2067, 2104, 2141, 2179, 2217, 2256, 2295, 2334,
+    2374, 2415, 2456, 2497, 2539, 2582, 2624, 2668, 2712, 2756, 2801, 2846, 2892, 2938, 2985, 3032,
+    3079, 3128, 3176, 3225, 3275, 3325, 3376, 3427, 3479, 3531, 3584, 3637, 3691, 3745, 3799, 3855,
+    3910, 3967, 4023, 4081, 4138, 4197, 4255, 4315, 4374, 4435, 4495, 4557, 4619, 4681, 4744, 4807,
+    4871, 4935, 5000, 5065, 5131, 5197, 5264, 5332, 5399, 5468, 5536, 5606, 5676, 5746, 5817, 5888,
+    5959, 6032, 6104, 6177, 6251, 6325, 6400, 6475, 6550, 6626, 6702, 6779, 6856, 6934, 7012, 7091,
+    7170, 7249, 7329, 7409, 7490, 7571, 7653, 7735, 7817, 7900, 7983, 8066, 8150, 8234, 8319, 8404,
+    8489, 8575, 8661, 8748, 8834, 8922, 9009, 9097, 9185, 9273, 9362, 9451, 9541, 9630, 9720, 9811,
+    9901, 9992, 10083, 10174, 10266, 10358, 10450, 10542, 10635, 10727, 10820, 10913, 11007, 11100, 11194, 11288,
+    11382, 11476, 11571, 11665, 11760, 11855, 11950, 12045, 12140, 12236, 12331, 12427, 12522, 12618, 12714, 12809,
+    12905, 13001, 13097, 13193, 13289, 13385, 13481, 13577, 13673, 13769, 13865, 13961, 14056, 14152, 14248, 14343,
+    14439, 14534, 14630, 14725, 14820, 14915, 15010, 15104, 15199, 15293, 15387, 15481, 15575, 15669, 15762, 15855,
+    15948, 16041, 16133, 16226, 16317, 16409, 16500, 16592, 16682, 16773, 16863, 16953, 17042, 17131, 17220, 17308,
+    17396, 17484, 17571, 17658, 17744, 17830, 17916, 18001, 18086, 18170, 18254, 18337, 18420, 18502, 18584, 18665,
+    18746, 18826, 18905, 18985, 19063, 19141, 19219, 19295, 19372, 19447, 19522, 19597, 19671, 19744, 19816, 19888,
+    19959, 20030, 20100, 20169, 20238, 20306, 20373, 20439, 20505, 20570, 20634, 20698, 20760, 20822, 20884, 20944,
+    21004, 21063, 21121, 21178, 21235, 21290, 21345, 21399, 21452, 21505, 21556, 21607, 21657, 21706, 21754, 21801,
+    21848, 21893, 21938, 21982, 22025, 22066, 22107, 22148, 22187, 22225, 22262, 22299, 22334, 22369, 22402, 22435,
+    22467, 22498, 22527, 22556, 22584, 22611, 22637, 22662, 22686, 22709, 22731, 22752, 22772, 22791, 22809, 22826,
+    22842, 22857, 22872, 22885, 22897, 22908, 22918, 22927, 22935, 22942, 22948, 22953, 22957, 22960, 22962, 22963,
+];
 
 impl Spu {
     pub fn new() -> Self {
@@ -186,6 +232,7 @@ impl Spu {
             cycles: 0,
             out: Vec::new(),
             cd: std::collections::VecDeque::new(),
+            cd_wait: None,
             reverb_tick: false,
             reverb_out: [0; 2],
             reverb_at: 0,
@@ -308,7 +355,10 @@ impl Spu {
             let start = usize::from(self.regs[(n * 0x10 + 6) / 2]) * 8;
             let voice = &mut self.voices[n];
             if on {
-                *voice = Voice { at: start, repeat: start, phase: Phase::Attack, counter: 28 << 12, ..Voice::default() };
+                // The loop's start stays as the program left it: a sound whose blocks do not flag
+                // theirs loops to where the register says.
+                let repeat = voice.repeat;
+                *voice = Voice { at: start, repeat, fresh: true, phase: Phase::Attack, counter: 28 << 12, ..Voice::default() };
                 self.endx &= !(1 << n);
             } else if voice.phase != Phase::Off {
                 voice.phase = Phase::Release;
@@ -366,7 +416,7 @@ impl Spu {
             self.reverb_out = self.reverb(echoed.map(|v| v.clamp(-0x8000, 0x7fff)));
         }
         // The drive's sound, at its own volume, when the control register lets it in.
-        let cd = self.cd.pop_front().unwrap_or([0, 0]);
+        let cd = self.cd_sample();
         self.capture_sample(cd);
         if self.regs[CONTROL / 2] & 1 != 0 {
             for side in 0..2 {
@@ -382,6 +432,22 @@ impl Spu {
             (dry + wet).clamp(-0x8000, 0x7fff) as i16
         };
         [side(0), side(1)]
+    }
+
+    /// The drive's sound for this sample. The drive reads a stream's sectors just as fast as they
+    /// play, each a little before or after its time as the run looks at the drive, so a sound
+    /// starts [`CD_LATENCY`] samples after its first sector came: one a little late is not heard.
+    fn cd_sample(&mut self) -> [i16; 2] {
+        if self.cd.is_empty() {
+            self.cd_wait = None;
+            return [0, 0];
+        }
+        let wait = self.cd_wait.get_or_insert(CD_LATENCY);
+        if *wait > 0 {
+            *wait -= 1;
+            return [0, 0];
+        }
+        self.cd.pop_front().unwrap_or([0, 0])
     }
 
     /// Writes this sample to the four capture buffers, which are written whether or not the
@@ -476,7 +542,7 @@ impl Spu {
         }
     }
 
-    /// The voice's sample now, between the two decoded samples its counter lies between, or the
+    /// The voice's sample now, of the four decoded samples about its counter by [`GAUSS`], or the
     /// noise's level in noise mode, and the counter moved on by the pitch, which the voice before
     /// bends when this one is modulated. A voice playing the noise still reads its blocks.
     fn voice_sample(&mut self, n: usize) -> i32 {
@@ -496,7 +562,7 @@ impl Spu {
         let voice = &mut self.voices[n];
         while voice.counter >= 28 << 12 {
             voice.counter -= 28 << 12;
-            voice.last = voice.samples[27];
+            voice.last.copy_from_slice(&voice.samples[25..]);
             // The block the voice reads is matched whole: it reads all sixteen bytes at once.
             let from = voice.at & (RAM_SIZE - 1);
             reached |= watched.is_some_and(|watched| (from..from + 16).contains(&watched));
@@ -506,6 +572,9 @@ impl Spu {
             }
             let (samples, flags) = adpcm::decode(&block, &mut voice.history);
             voice.samples = samples;
+            if std::mem::take(&mut voice.fresh) {
+                voice.repeat_set = false;
+            }
             if flags & adpcm::LOOP_START != 0 && !voice.repeat_set {
                 voice.repeat = voice.at;
             }
@@ -525,11 +594,13 @@ impl Spu {
             0
         } else {
             let index = (voice.counter >> 12) as usize;
-            let fraction = (voice.counter & 0xfff) as i32;
-            let before = i32::from(if index == 0 { voice.last } else { voice.samples[index - 1] });
-            let now = i32::from(voice.samples[index]);
+            let between = (voice.counter >> 4 & 0xff) as usize;
+            // The decoded sample `back` before the one the counter is at.
+            let sample = |back: usize| i32::from(if index >= back { voice.samples[index - back] } else { voice.last[3 + index - back] });
+            let weighed = [(0xff - between, 3), (0x1ff - between, 2), (0x100 + between, 1), (between, 0)]
+                .map(|(weight, back)| (i32::from(GAUSS[weight]) * sample(back)) >> 15);
             voice.counter += pitch;
-            if noise { noise_level } else { before + (now - before) * fraction / 0x1000 }
+            if noise { noise_level } else { weighed.iter().sum() }
         };
         if reached {
             self.reached();
@@ -834,6 +905,7 @@ mod tests {
         let mut spu = loaded();
         // The sound loops: its two blocks, a pass every 56 samples at the pitch of one.
         spu.ram[0x1011] = adpcm::LOOP_END | adpcm::LOOP_REPEAT;
+        spu.write(0x0e, 0x200);
         spu.write(IRQ_ADDRESS, 0x200);
         spu.write(KEY_ON, 1);
         // Not enabled, nothing is raised.
@@ -857,11 +929,70 @@ mod tests {
         // Blocks the voice does not read do not reach it.
         let mut spu = loaded();
         spu.ram[0x1011] = adpcm::LOOP_END | adpcm::LOOP_REPEAT;
+        spu.write(0x0e, 0x200);
         spu.write(IRQ_ADDRESS, 0x204);
         spu.write(CONTROL, 0xc040);
         spu.write(KEY_ON, 1);
         spu.advance(CYCLES_PER_SAMPLE * 200);
         assert!(!spu.interrupted());
+    }
+
+    /// A sound whose blocks flag no loop's start loops to where the program put it, before the
+    /// voice is keyed on or after its first block; one written between the two is the block's
+    /// own flag's to move.
+    #[test]
+    fn a_voice_loops_to_the_start_its_program_set() {
+        let looped = |flag: u8| {
+            let mut spu = loaded();
+            spu.ram[0x1001] = flag;
+            spu.ram[0x1011] = adpcm::LOOP_END | adpcm::LOOP_REPEAT;
+            spu
+        };
+        // Set before the key: the second block over and over, never the first again.
+        let mut spu = looped(0);
+        spu.write(0x0e, 0x202);
+        spu.write(KEY_ON, 1);
+        spu.advance(CYCLES_PER_SAMPLE * 200);
+        assert_eq!((spu.read(0x0e), spu.voices[0].repeat), (0x202, 0x1010));
+        assert_eq!(spu.voices[0].samples, [0; 28], "the second block's silence");
+        assert_ne!(spu.voices[0].phase, Phase::Off);
+        // The first block's own flag moves it, unless it is set again after that.
+        let mut spu = looped(adpcm::LOOP_START);
+        spu.write(0x0e, 0x202);
+        spu.write(KEY_ON, 1);
+        spu.write(0x0e, 0x204);
+        spu.advance(CYCLES_PER_SAMPLE);
+        assert_eq!(spu.read(0x0e), 0x200);
+        spu.write(0x0e, 0x202);
+        spu.advance(CYCLES_PER_SAMPLE * 200);
+        assert_eq!(spu.read(0x0e), 0x202);
+    }
+
+    /// The four weights of any place between two samples are one together, so a level sound
+    /// stays level.
+    #[test]
+    fn the_weights_of_a_voices_samples_are_one() {
+        for i in 0..0x100 {
+            let sum: i32 = [0xff - i, 0x1ff - i, 0x100 + i, i].into_iter().map(|n: usize| i32::from(GAUSS[n])).sum();
+            assert!((0x7f7f..=0x7f81).contains(&sum), "{i:#x}: {sum:#x}");
+        }
+    }
+
+    /// Sectors that come a little late are played without a gap once the sound runs.
+    #[test]
+    fn the_drives_sound_has_no_gap_where_a_sector_is_late() {
+        let mut spu = Spu::new();
+        let mut heard = Vec::new();
+        for n in 0..588 * 6usize {
+            // A sector every 588 samples, every other one 100 samples late.
+            if n % 1176 == 0 || n % 1176 == 688 {
+                spu.cd.extend([[1, 1]; 588]);
+            }
+            heard.push(spu.cd_sample()[0]);
+        }
+        let start = heard.iter().position(|s| *s != 0).expect("the sound is heard");
+        assert_eq!(start, CD_LATENCY);
+        assert!(heard[start..].iter().all(|s| *s != 0), "a gap at {:?}", heard[start..].iter().position(|s| *s == 0));
     }
 
     #[test]
@@ -889,6 +1020,7 @@ mod tests {
         spu.write(0x18, 0x00ff);
         spu.write(KEY_ON, 0b10);
         spu.cd.extend((0..40).map(|i| [i, -i]));
+        spu.cd_wait = Some(0);
         let mut outs = Vec::new();
         for _ in 0..40 {
             spu.advance(CYCLES_PER_SAMPLE);

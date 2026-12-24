@@ -41,6 +41,8 @@ const CAP_UNREFERENCED: u64 = 120;
 /// only repeats its last line: such a program is stuck, waits for what the console would give it
 /// and the run does not, or is past its end.
 const QUIET: u64 = 200;
+/// How often a program may print one line in a row before the next says nothing new.
+const REPEATS: usize = 5;
 /// The programs that run to the cap, longest first when no run of theirs left its frames.
 const LONG: &[&str] =
     &["timers", "cdrom_timing", "cpu_access_time", "dma_chopping", "mdec_step_by_step_log", "cdrom_getloc", "cdrom_disc_swap"];
@@ -572,13 +574,13 @@ fn picture(words: &[u16]) -> Frame {
     frame
 }
 
-/// The whole lines of a console's text that do not only repeat the line before them: a program
-/// past its end may print the same line for ever, which says nothing new.
+/// The whole lines of a console's text that do not only repeat the [`REPEATS`] lines before them:
+/// a program past its end may print the same line for ever, which says nothing new, but one that
+/// measures the same thing a few times may well print the same measure each time.
 fn fresh(console: &[u8]) -> usize {
     let whole = console.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
-    let mut fresh = lines(&String::from_utf8_lossy(&console[..whole]));
-    fresh.dedup();
-    fresh.len()
+    let lines = lines(&String::from_utf8_lossy(&console[..whole]));
+    (0..lines.len()).filter(|&n| n < REPEATS || lines[n - REPEATS..n].iter().any(|line| *line != lines[n])).count()
 }
 
 /// When a run has what it is compared on: the text has as many lines as the reference and has
@@ -1084,9 +1086,9 @@ fn close(id: &str) {
 /// The board's own rules, which need no suite.
 mod rules {
     use super::{
-        CAP, CAP_UNREFERENCED, CHANCE, CLEARED, Captured, JOBS, KNOWN, Pair, PathBuf, Program, QUIET, Row, STILL, VRAM, against, align,
-        board_path, committed, compare, differing, end, expected_frames, hundredths, known, lines, processes, reasons, same, tolerance,
-        unoptimized, unrecorded,
+        CAP, CAP_UNREFERENCED, CHANCE, CLEARED, Captured, JOBS, KNOWN, Pair, PathBuf, Program, QUIET, REPEATS, Row, STILL, VRAM, against,
+        align, board_path, committed, compare, differing, end, expected_frames, hundredths, known, lines, processes, reasons, same,
+        tolerance, unoptimized, unrecorded,
     };
 
     /// A `%2d.%2-d` number of one digit after its point is that many hundredths; two digits, an
@@ -1228,7 +1230,7 @@ mod rules {
         assert!((0..STILL).all(|_| !whole(&kept)) && whole(&kept));
     }
 
-    /// A line that only repeats the line before it is silence: a run past its end that repeats
+    /// A line that only repeats the few before it is silence: a run past its end that repeats
     /// its last line ends once it has been quiet for `QUIET` frames, one still printing new lines
     /// runs on.
     #[test]
@@ -1236,7 +1238,7 @@ mod rules {
         let mut kept = Captured::default();
         kept.console = b"Done.\n".to_vec();
         let mut repeating = end(Some(2), false, &[]);
-        for frame in 0..QUIET {
+        for frame in 0..QUIET + REPEATS as u64 - 1 {
             kept.console.extend_from_slice(b"VSync: timeout\n\n");
             assert!(!repeating(&kept), "frame {frame} ends a run that repeats its line before it was quiet");
         }

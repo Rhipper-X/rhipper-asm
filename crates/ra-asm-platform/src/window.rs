@@ -174,6 +174,10 @@ const WAVE_DONE: u32 = 1;
 /// The most sound queued at the device before more is dropped: a run slower than the console
 /// would otherwise fall ever further behind its own picture.
 const QUEUED_MOST: usize = 12;
+/// The frames of sound kept at the device: so many may come late before it runs dry, which is
+/// heard as a pop. The frames' own time follows how far the queue is from it, as the device's
+/// clock and the system's never quite agree.
+const QUEUED_AIM: usize = 4;
 
 /// The person closed the window. One program runs in a process, so one flag serves.
 static CLOSED: AtomicBool = AtomicBool::new(false);
@@ -504,7 +508,29 @@ impl Audio for Shared {
         if window.queued.len() >= QUEUED_MOST {
             return;
         }
-        let mut flat: Vec<i16> = samples.iter().flatten().copied().collect();
+        // At the start, or run dry, the device is given silence to be ahead by.
+        if window.queued.is_empty() {
+            for _ in 1..QUEUED_AIM {
+                window.queue(vec![0; samples.len() * 2]);
+            }
+        }
+        window.frame_time = paced(window.frame_time, window.queued.len());
+        window.queue(samples.iter().flatten().copied().collect());
+    }
+}
+
+/// The time of a frame of `time` with `queued` frames of sound at the device: a five hundredth
+/// longer for each more than [`QUEUED_AIM`] less the one about to be queued, shorter for each
+/// less, at most a hundredth.
+fn paced(time: Duration, queued: usize) -> Duration {
+    let over = (queued as f64 + 1.0 - QUEUED_AIM as f64).clamp(-5.0, 5.0);
+    time.mul_f64(1.0 + over / 500.0)
+}
+
+impl Window {
+    /// Hands the device the samples, a left and a right in turn.
+    fn queue(&mut self, mut flat: Vec<i16>) {
+        let size = size_of::<WaveHeader>() as u32;
         let mut header = Box::new(WaveHeader {
             data: flat.as_mut_ptr().cast(),
             length: (flat.len() * 2) as u32,
@@ -517,11 +543,10 @@ impl Audio for Shared {
         });
         // SAFETY: the header and the samples stay where they are, in the queue, until the device
         // marks the header done.
-        let written = unsafe {
-            waveOutPrepareHeader(window.wave, &raw mut *header, size) == 0 && waveOutWrite(window.wave, &raw mut *header, size) == 0
-        };
+        let written =
+            unsafe { waveOutPrepareHeader(self.wave, &raw mut *header, size) == 0 && waveOutWrite(self.wave, &raw mut *header, size) == 0 };
         if written {
-            window.queued.push_back(Queued { header, _samples: flat });
+            self.queued.push_back(Queued { header, _samples: flat });
         }
     }
 }

@@ -66,6 +66,19 @@ const PLAYING: u8 = 0x80;
 const MODE_FILTER: u8 = 0x08;
 const MODE_WHOLE: u8 = 0x20;
 const MODE_XA: u8 = 0x40;
+
+/// The seven tables the drive takes its compressed sound from 37800 samples a second to 44100
+/// by, in 0x8000ths, the newest sample's weight first, as the hardware documentation lists them.
+#[rustfmt::skip]
+static ZIGZAG: [[i16; 29]; 7] = [
+    [0, 0, 0, 0, 0, -2, 10, -34, 65, -84, 52, 9, -266, 1024, -2680, 9036, 26516, -6016, 3021, -1571, 848, -365, 107, 10, -16, 17, -8, 3, -1],
+    [0, 0, 0, -2, 0, 3, -19, 60, -75, 162, -227, 306, -67, -615, 3229, 29883, -4532, 2488, -1471, 882, -424, 166, -27, 5, 6, -8, 3, -1, 0],
+    [0, 0, -1, 3, -2, -5, 31, -74, 179, -402, 689, -926, 1272, -1446, 31033, -1446, 1272, -926, 689, -402, 179, -74, 31, -5, -2, 3, -1, 0, 0],
+    [0, -1, 3, -8, 6, 5, -27, 166, -424, 882, -1471, 2488, -4532, 29883, 3229, -615, -67, 306, -227, 162, -75, 60, -19, 3, 0, -2, 0, 0, 0],
+    [-1, 3, -8, 17, -16, 10, 107, -365, 848, -1571, 3021, -6016, 26516, 9036, -2680, 1024, -266, 9, 52, -84, 65, -34, 10, -1, 0, 1, 0, 0, 0],
+    [2, -8, 16, -35, 43, 26, -235, 635, -1352, 2810, -5882, 21472, 15367, -4681, 2062, -839, 347, -68, -23, 70, -35, 17, -5, 0, 0, 0, 0, 0, 0],
+    [-5, 17, -35, 70, -23, -68, 347, -839, 2062, -4681, 15367, 21472, -5882, 2810, -1352, 635, -235, 26, 43, -35, 16, -8, 2, 0, 0, 0, 0, 0, 0],
+];
 const MODE_DOUBLE: u8 = 0x80;
 
 /// A sector's subheader: its submode says it holds sound, and is one of a stream in real time.
@@ -103,6 +116,8 @@ pub(super) struct Cdrom {
     wait: u64,
     /// The cycles to the next sector of a read or a play, while one goes.
     next: Option<u64>,
+    /// The cycles gone by since the next sector was due.
+    late: u64,
     /// Where the next sector is read, where a `Setloc` said the next read or seek starts, both
     /// in sectors from 00:00:00 (the program area starts at 00:02:00), and whether the drive is
     /// reading or playing.
@@ -134,7 +149,11 @@ pub(super) struct Cdrom {
     /// sector's go on from; and how far the next sample is into the mixer's.
     pub(super) audio: Vec<[i16; 2]>,
     xa_history: [(i32, i32); 2],
-    xa_phase: u64,
+    /// The last samples of the compressed sound, where the next goes, and how many of six have
+    /// come since the last seven the mixer was given.
+    xa_ring: [[i16; 2]; 32],
+    xa_at: usize,
+    xa_six: usize,
     muted: bool,
 }
 
@@ -387,7 +406,7 @@ impl Cdrom {
                 }
                 self.playing = true;
                 self.answer(ack, ACKNOWLEDGE, vec![self.stat()]);
-                self.next = Some(ack + SECTOR);
+                (self.next, self.late) = (Some(ack + SECTOR), 0);
             }
             // Forward, Backward: a play searches ahead or back, faster each time it is asked
             // again, until a Play goes on from where it got; without a play there is nothing to
@@ -434,7 +453,7 @@ impl Cdrom {
                 if off {
                     self.run_off(seek);
                 } else {
-                    self.next = Some(ack + seek + self.rate());
+                    (self.next, self.late) = (Some(ack + seek + self.rate()), 0);
                 }
                 if seek > 0 {
                     self.seeking = ack + seek;
@@ -580,6 +599,7 @@ impl Cdrom {
     pub(super) fn advance(&mut self, cycles: u64, mut sector: impl FnMut(u32) -> Option<Vec<u8>>) -> bool {
         self.wait = self.wait.saturating_sub(cycles);
         if let Some(due) = &mut self.next {
+            self.late += cycles.saturating_sub(*due);
             *due = due.saturating_sub(cycles);
         }
         self.seeking = self.seeking.saturating_sub(cycles);
@@ -608,8 +628,11 @@ impl Cdrom {
         if self.next != Some(0) {
             return false;
         }
+        // The disc turns on while the sector waits to be looked at: the next one is due by when
+        // this one was, or a sound's sectors would come slower than they play.
+        let late = std::mem::take(&mut self.late) % self.rate();
         if self.search != 0 {
-            self.next = Some(self.rate());
+            self.next = Some(self.rate() - late);
             return self.skip();
         }
         let Some(raw) = self.sector_at(self.position, &mut sector).filter(|raw| raw.len() >= RAW) else {
@@ -617,7 +640,7 @@ impl Cdrom {
             return self.raise(ERROR, vec![self.stat() | 1, 0x04]);
         };
         self.position += 1;
-        self.next = Some(self.rate());
+        self.next = Some(self.rate() - late);
         if self.playing {
             // A sound track's sector is its samples, and nothing for the program to take; a
             // data track played as sound is noise the drive keeps to itself.
@@ -677,16 +700,35 @@ impl Cdrom {
                 }
             }
         }
-        let rate: u64 = if half_rate { 18_900 } else { 37_800 };
         let count = sides[0].len();
         for n in 0..count {
             let pair = if stereo { [sides[0][n], sides[1].get(n).copied().unwrap_or(0)] } else { [sides[0][n]; 2] };
-            // Each sample is held for as many of the mixer's as its rate leaves room for.
-            self.xa_phase += 44_100;
-            while self.xa_phase >= rate {
-                self.xa_phase -= rate;
-                self.audio.push(pair);
+            // Half the rate is each sample twice at the whole.
+            for _ in 0..if half_rate { 2 } else { 1 } {
+                self.xa_sample(pair);
             }
+        }
+    }
+
+    /// A sample at 37800 a second: six of them give the mixer seven at its 44100, each a sum of
+    /// the last twenty-nine by a table of [`ZIGZAG`].
+    fn xa_sample(&mut self, pair: [i16; 2]) {
+        self.xa_ring[self.xa_at] = pair;
+        self.xa_at = (self.xa_at + 1) % 32;
+        self.xa_six += 1;
+        if self.xa_six < 6 {
+            return;
+        }
+        self.xa_six = 0;
+        for table in &ZIGZAG {
+            let side = |side: usize| {
+                let taps = table.iter().enumerate();
+                let sum: i32 =
+                    taps.map(|(n, weight)| i32::from(self.xa_ring[(self.xa_at + 31 - n) % 32][side]) * i32::from(*weight) / 0x8000).sum();
+                sum.clamp(-0x8000, 0x7fff) as i16
+            };
+            let mixed = [side(0), side(1)];
+            self.audio.push(mixed);
         }
     }
 
@@ -857,6 +899,28 @@ mod tests {
         assert!(cd.advance(SECTOR / 2, |lba| raw(lba, 8, 9)));
         let sector = cd.pull(2340);
         assert_eq!((&sector[..8], sector[12]), (&[0x00, 0x02, 0x01, 2, 1, 2, 8, 0][..], 9), "from the address on");
+    }
+
+    /// A sector looked at late does not put off the ones after it: over a stretch as many come
+    /// as the disc turned past.
+    #[test]
+    fn sectors_keep_the_discs_time_however_late_each_is_looked_at() {
+        let mut cd = drive();
+        cd.write(2, MODE_XA | MODE_DOUBLE);
+        cd.write(1, 0x0e);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        acknowledge(&mut cd);
+        cd.write(1, 0x06);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        acknowledge(&mut cd);
+        let (step, mut read) = (1000, 0);
+        for _ in 0..200 * (SECTOR / 2) / step {
+            cd.advance(step, |lba| {
+                read += 1;
+                raw(lba, 0x64, 0)
+            });
+        }
+        assert!((198..=200).contains(&read), "{read} of 200");
     }
 
     #[test]
