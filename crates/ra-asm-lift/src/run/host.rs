@@ -860,7 +860,10 @@ impl<'a> Runtime<'a> {
             // A console's BIOS, kernel and devices are its machine's.
             n if n.starts_with("ra_bios_") => self.console_call(vm, &n["ra_bios_".len()..], args),
             n if n.starts_with("ra_ee_") => self.console_call(vm, &n["ra_ee_".len()..], args),
-            n if n.starts_with("ra_gte_") => super::console::gte(vm, args),
+            n if n.starts_with("ra_gte_") => {
+                let word = self.psx_gte_word(vm, arg(args, 1) as u32)?;
+                super::console::gte(vm, &[Value::Int(u128::from(arg(args, 0))), Value::Int(u128::from(word))])
+            }
             crate::state::PSX_EXCEPTION => {
                 self.psx_raised(vm, arg(args, 0), arg(args, 1) as u32, arg(args, 2) as u32)?;
                 int(0)

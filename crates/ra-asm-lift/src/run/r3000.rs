@@ -1117,6 +1117,19 @@ impl Runtime<'_> {
         self.psx_line(vm)
     }
 
+    /// The command word of a lifted `cop2`, `lifted` as the lift read it: a program may write
+    /// the command into its code before it runs it, so on the console's processor the command
+    /// is the word the memory holds at the instruction. Code rewritten into anything but a
+    /// command is no longer the lifted function's to run.
+    pub(super) fn psx_gte_word(&mut self, vm: &mut Vm<'_>, lifted: u32) -> Result<u32, Stop> {
+        let Some(site) = vm.site.filter(|_| self.r3000()) else { return Ok(lifted) };
+        let Ok(word) = fetch(vm, site as u32) else { return Ok(lifted) };
+        if word != lifted && word >> 25 != 0x25 {
+            return Err(Stop::fault(format!("the GTE command at {site:#x} was rewritten into {word:#010x}, which is no command")));
+        }
+        Ok(word)
+    }
+
     /// Coprocessor 0's status register.
     fn r3000_status(&mut self, vm: &mut Vm<'_>) -> Result<u32, Stop> {
         let cop0 = self.processor()?.cop0;
