@@ -231,6 +231,10 @@ enum Command {
         /// writes): those in the image's code are functions of it, though nothing in the image names them.
         #[arg(long, value_name = "FILE")]
         entries: Option<PathBuf>,
+        /// The code a run of the program loaded into RAM (the directory beside its `--entries` file): each record is written as
+        /// source of its own under `<out>/loaded/<address>-<hash>`, its calls into the program by the program's function names.
+        #[arg(long, value_name = "DIR")]
+        loaded: Option<PathBuf>,
         /// Stop the raise once this many seconds have passed since the command began, naming the function and the step it was
         /// at, and exit non-zero.
         #[arg(long, value_name = "SECONDS")]
@@ -798,7 +802,7 @@ fn command() -> anyhow::Result<()> {
             signatures::recognize(&mut image, &from, write.as_deref(), json)
         }
         Command::Signatures { pe, .. } => signatures::signatures(&load(&pe.context("a PE image is required")?, sigs)?, json),
-        Command::Emit { pe, lang, out, quiet, x87, hand, project, checked, only, with, times, entries, deadline: _ } => emit::emit(
+        Command::Emit { pe, lang, out, quiet, x87, hand, project, checked, only, with, times, entries, loaded, deadline: _ } => emit::emit(
             &load(&pe, sigs)?,
             &lang,
             out.as_deref(),
@@ -811,6 +815,7 @@ fn command() -> anyhow::Result<()> {
             &with,
             times,
             entries.as_deref(),
+            loaded.as_deref(),
         ),
         Command::Java { classes, ll, c, main, port, no_build, run, args, limit } => {
             java::java(&classes, &java::Options { ll, c, main, port, no_build, run, args, limit, json })

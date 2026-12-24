@@ -28,3 +28,73 @@ fn ras_info_names_the_platform_psx() {
     assert_eq!(json["psx"]["pc"], "0x80010094");
     assert_eq!(json["psx"]["text_size"], 0x800);
 }
+
+/// A function of code a run loaded at `0x80100000`: it calls the program's function at `callee`
+/// with 7 and returns what that gives.
+fn loaded_code(callee: u32) -> Vec<u8> {
+    let words = [
+        0x27bd_ffe8,                                 // addiu $sp, $sp, -24
+        0xafbf_0010,                                 // sw $ra, 16($sp)
+        0x0c00_0000 | ((callee & 0x0fff_ffff) >> 2), // jal callee
+        0x2404_0007,                                 //   addiu $a0, $zero, 7
+        0x8fbf_0010,                                 // lw $ra, 16($sp)
+        0x03e0_0008,                                 // jr $ra
+        0x27bd_0018,                                 //   addiu $sp, $sp, 24
+    ];
+    words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect()
+}
+
+/// Two programs a run found loaded at one address are written side by side, each its own
+/// source, and each calls the program's function by its name, declared and not defined.
+#[test]
+fn ras_emit_writes_the_code_a_run_loaded() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("psx-loaded");
+    let _ = std::fs::remove_dir_all(&root);
+    let records = root.join("entries-loaded");
+    std::fs::create_dir_all(&records).unwrap();
+    let callees = [0x8001_0008u32, 0x8001_0018];
+    for (n, callee) in callees.iter().enumerate() {
+        std::fs::write(records.join(format!("80100000-{n}.bin")), loaded_code(*callee)).unwrap();
+        std::fs::write(records.join(format!("80100000-{n}.txt")), "80100000\n").unwrap();
+    }
+    let out = root.join("out");
+    let (records_arg, out_arg) = (records.to_str().unwrap(), out.to_str().unwrap());
+    ras(&["emit", "--quiet", "--out", out_arg, "--loaded", records_arg]);
+
+    let mut written: Vec<(String, String)> = std::fs::read_dir(out.join("loaded"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .map(|dir| {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let mut text = String::new();
+            for file in std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()) {
+                if file.extension().is_some_and(|e| e == "c" || e == "h") {
+                    text.push_str(&std::fs::read_to_string(&file).unwrap());
+                }
+            }
+            (name, text)
+        })
+        .collect();
+    written.sort();
+    assert_eq!(written.len(), 2, "two records, two sources: {:?}", written.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    for (name, _) in &written {
+        assert!(name.starts_with("80100000-"), "{name} is no record at 0x80100000");
+    }
+    for callee in callees {
+        let function = format!("F_{callee:08x}");
+        // Every record declares each of the program's functions; a call is a line that is no declaration.
+        let calls = |text: &str| text.lines().any(|l| l.contains(&format!("{function}(")) && !l.trim_start().starts_with("extern "));
+        let calling: Vec<&(String, String)> = written.iter().filter(|(_, text)| calls(text)).collect();
+        assert_eq!(calling.len(), 1, "one record calls {function}");
+        let (name, text) = calling[0];
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("extern ") && l.contains(&format!(" {function}("))),
+            "{name} does not declare the program's {function}:\n{text}"
+        );
+        assert!(
+            !text.lines().any(|l| l.contains(&format!(" {function}(")) && l.trim_end().ends_with('{')),
+            "{name} defines the program's {function}:\n{text}"
+        );
+    }
+}

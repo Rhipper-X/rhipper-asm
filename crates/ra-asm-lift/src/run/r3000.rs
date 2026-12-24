@@ -485,7 +485,7 @@ pub mod loaded {
 
     impl Record {
         /// The record's name in its directory: its address and its content's hash.
-        fn name(&self) -> String {
+        pub fn name(&self) -> String {
             format!("{:08x}-{:016x}", self.start, fnv(&self.bytes))
         }
 
