@@ -824,6 +824,9 @@ impl Runtime<'_> {
 
     /// An access of a device register the raise made a call: the runtime's, at once.
     pub(super) fn console_access(&mut self, vm: &mut Vm<'_>, write: bool, bits: u16, args: &[Value]) -> Result<Value, Stop> {
+        if self.image.platform() == Some("psx") {
+            return Self::psx_access(vm, write, bits, args);
+        }
         self.console_poll(vm)?;
         let image = self.image;
         let machine = self.machine()?;
@@ -847,5 +850,25 @@ impl Runtime<'_> {
             self.deliveries(vm)?;
         }
         Ok(Value::Int(u128::from(value)))
+    }
+
+    /// A `PlayStation` port's access the raise named: the load or store it was, through the run's
+    /// memory, whose ports queue a write for the next look, time a read with the instructions
+    /// after it and see the machine as far as the instruction; the register is a port's physical
+    /// address, which the ports answer and time as any of its mirrors.
+    fn psx_access(vm: &mut Vm<'_>, write: bool, bits: u16, args: &[Value]) -> Result<Value, Stop> {
+        let address = args.first().map_or(0, Value::as_u64);
+        let len = usize::from(bits / 8).min(8);
+        vm.memory.instructions = vm.instructions;
+        vm.memory.program = true;
+        if write {
+            let value = args.get(1).map_or(0, Value::as_u64);
+            vm.memory.write(address, &value.to_le_bytes()[..len])?;
+            return Ok(Value::Int(0));
+        }
+        vm.memory.load_site = vm.site;
+        let mut bytes = [0u8; 8];
+        vm.memory.read(address, &mut bytes[..len])?;
+        Ok(Value::Int(u128::from(u64::from_le_bytes(bytes))))
     }
 }
