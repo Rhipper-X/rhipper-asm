@@ -1374,7 +1374,8 @@ impl Lifter<'_, '_> {
     fn unaligned_load(&mut self, block: BlockId, addr: ValueId, rt: u8, left: bool, ty: &Type) {
         let top = if *ty == Type::I32 { 24i64 } else { 56 };
         let (bits, aligned) = self.unaligned_parts(block, addr, ty);
-        let word = self.guest_load(block, ty.clone(), aligned, "word");
+        let word = self.m.load_part(block, ty.clone(), aligned, "word");
+        let word = self.swap(block, ty.clone(), word);
         let old = self.reg(block, rt, ty);
         let (part, keep) = if left {
             let s = self.m.b.bin(block, BinOp::Sub, ty.clone(), top, bits, "s");

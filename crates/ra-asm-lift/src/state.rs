@@ -1130,6 +1130,13 @@ impl Machine<'_> {
         self.b.value(block, ra_asm_ir::Inst::Load { ty, ptr: p.into(), align: 1, volatile: false }, hint)
     }
 
+    /// A load of the word a merging load (`lwl`, `lwr`) keeps part of: volatile, the bus access of
+    /// its instruction alone, which a console's clock times by the part the bus fetches.
+    pub fn load_part(&mut self, block: BlockId, ty: Type, address: impl Into<Operand>, hint: &str) -> ValueId {
+        let p = self.ptr(block, address, &format!("{hint}.p"));
+        self.b.value(block, ra_asm_ir::Inst::Load { ty, ptr: p.into(), align: 1, volatile: true }, hint)
+    }
+
     /// A store to machine memory, unaligned like [`Self::load`].
     pub fn store(&mut self, block: BlockId, ty: Type, value: impl Into<Operand>, address: impl Into<Operand>) {
         let p = self.ptr(block, address, "st.p");

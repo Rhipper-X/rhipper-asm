@@ -53,6 +53,11 @@ const VRAM: (u32, u32) = (1024, 512);
 /// tolerance: the board's column shows it, so no row can raise its own.
 const TOLERANCES: &[(&str, u32)] =
     &[("cdrom_timing", 10), ("cpu_access_time", 10), ("dma_chain_looping", 10), ("dma_chopping", 10), ("gpu_bandwidth", 10), ("timers", 5)];
+/// The programs that print a measure as `%2d.%2-d` of a count over a hundred, with the reason:
+/// the remainder comes left-aligned with no leading zero, so `3.8` is three and eight hundredths,
+/// and the run's lines and the console's compare as the numbers they mean.
+const HUNDREDTHS: &[(&str, &str)] =
+    &[("cpu_access_time", "prints cycles over a hundred reads as `%2d.%2-d`: `3.8 ` is 3.08, not 3.8, on either side")];
 /// The starts of the lines the kernel prints as it sets itself up, before it enters a program.
 const BANNER: &[&str] =
     &["PS-X Realtime Kernel", "Copyright 1993", "KERNEL SETUP!", "Configuration :", "BOOTSTRAP LOADER", "System ROM Version"];
@@ -223,6 +228,25 @@ fn lines(text: &str) -> Vec<String> {
                 && !RULES.iter().any(|(start, _)| line.starts_with(start))
         })
         .collect()
+}
+
+/// `line` with each number of one digit after its point written as the hundredths it is, for a
+/// program of [`HUNDREDTHS`]: `5.1` is `5.01`, and `17.99` stays.
+fn hundredths(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len() + 8);
+    for (i, &c) in chars.iter().enumerate() {
+        out.push(c);
+        let one_digit = c == '.'
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+            && !chars.get(i + 2).is_some_and(char::is_ascii_digit);
+        if one_digit {
+            out.push('0');
+        }
+    }
+    out
 }
 
 /// Why the program `id` stays short of the console, from [`KNOWN`].
@@ -690,9 +714,12 @@ fn measure(program: &Program, tolerance: u32) -> Measured {
     };
     let (mut text_differences, mut differences) = (Vec::new(), Vec::new());
     let text = std::fs::read(dir.join("console.txt")).unwrap_or_default();
-    let ours = lines(&String::from_utf8_lossy(&text));
+    let decoded = |lines: Vec<String>| {
+        if HUNDREDTHS.iter().any(|(id, _)| *id == program.id) { lines.iter().map(|line| hundredths(line)).collect() } else { lines }
+    };
+    let ours = decoded(lines(&String::from_utf8_lossy(&text)));
     let lines = program.log.as_ref().map(|log| {
-        let theirs = lines(&std::fs::read_to_string(log).unwrap_or_default());
+        let theirs = decoded(lines(&std::fs::read_to_string(log).unwrap_or_default()));
         let (matched, differ, exact) = against(unrecorded(&program.id), ours, &theirs, tolerance);
         text_differences = differ;
         (matched, theirs.len(), exact)
@@ -916,8 +943,22 @@ fn close(id: &str) {
 mod rules {
     use super::{
         CAP, CAP_UNREFERENCED, CLEARED, Captured, JOBS, KNOWN, Pair, PathBuf, Program, QUIET, STILL, VRAM, against, align, board_path,
-        committed, compare, differing, end, expected_frames, known, lines, processes, reasons, same, tolerance, unoptimized, unrecorded,
+        committed, compare, differing, end, expected_frames, hundredths, known, lines, processes, reasons, same, tolerance, unoptimized,
+        unrecorded,
     };
+
+    /// A `%2d.%2-d` number of one digit after its point is that many hundredths; two digits, an
+    /// address and a whole number stay as they are.
+    #[test]
+    fn a_hundredth_printed_without_its_zero_reads_as_one() {
+        assert_eq!(
+            hundredths("DMAC_CTRL  (0x1f8010f0)    3.8      3.8      3.1     "),
+            "DMAC_CTRL  (0x1f8010f0)    3.08      3.08      3.01     "
+        );
+        assert_eq!(hundredths("SPUCNT     (0x1f801daa)   17.99    17.99    38.94"), "SPUCNT     (0x1f801daa)   17.99    17.99    38.94");
+        assert_eq!(hundredths("EXPANSION2 11.0 Done. 4000"), "EXPANSION2 11.00 Done. 4000");
+        assert!(same(&hundredths("I_STAT 3.0"), &hundredths("I_STAT 3.8"), 10));
+    }
 
     /// Nothing of a picture is skipped: outside its displayed part the console's picture of a
     /// program [`CLEARED`] names is taken as the colour its build clears to, so a pixel of the run's

@@ -473,6 +473,19 @@ pub trait Platform {
     /// answer of a device): what a program that only waits can be moved on by.
     fn idle(&self) -> u64;
 
+    /// The cycles of the machine's clock an instruction of its processor takes, when the
+    /// processor has it in its cache: two where a console's time is not counted closer, the mean
+    /// the processors of these consoles come to with their load delays and cache misses.
+    fn instruction_cycles(&self) -> u64 {
+        2
+    }
+
+    /// The cycles a load of `bits` at `address` adds to its instruction's, by what answers it;
+    /// none where [`Platform::instruction_cycles`] is a mean that holds them.
+    fn load_cycles(&self, _address: u64, _bits: u32) -> u64 {
+        0
+    }
+
     /// Where a program's stack starts when its image names none, and where the stack of the
     /// machine's calls into the program does, with the room each nested call has: both in the
     /// console's own memory, since a program hands addresses on its stack to the devices (a

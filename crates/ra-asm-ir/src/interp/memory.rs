@@ -51,6 +51,25 @@ pub type Probe = Box<dyn FnMut(u64) -> Option<Region>>;
 pub trait Device {
     fn read(&mut self, address: u64, buf: &mut [u8]);
     fn write(&mut self, address: u64, bytes: &[u8]);
+
+    /// Right before a read: how far the program is, for a device whose registers read the time
+    /// (a timer), which brings its machine's clock up to the read's instruction.
+    fn reach(&mut self, _now: Now) {}
+
+    /// A read of the word a merging load keeps part of ([`Memory::read_part`]): the whole word's
+    /// bytes, for a device that times its reads by their width to time as the part.
+    fn read_part(&mut self, address: u64, buf: &mut [u8]) {
+        self.read(address, buf);
+    }
+}
+
+/// How far a program is, as the memory has it at a read: its instructions run so far, the
+/// instruction reading with them, and its loads of the ranges the memory counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    pub instructions: u64,
+    pub loads: u64,
+    pub timed_loads: [u64; 4],
 }
 
 /// A device and the addresses it answers.
@@ -126,6 +145,13 @@ pub struct Memory {
     stores: u64,
     loads: u64,
     counted: (u64, u64),
+    /// The reads so far from the range [`Memory::count_loads`] named, by their width (one, two,
+    /// four and eight bytes), its start and its length.
+    timed_loads: [u64; 4],
+    timed: (u64, u64),
+    /// The program's instructions run so far, the one that loads with them, as the run that
+    /// loads tells it: what a device's [`Device::reach`] is given.
+    pub instructions: u64,
     /// The ranges [`Memory::watch`] named, each with whether it was written since it was asked.
     watched: Vec<(u64, u64, bool)>,
     /// The byte order of the program's words: the module's, which [`Memory::read_word`] and
@@ -216,6 +242,19 @@ impl Memory {
         self.counted = (start, len);
     }
 
+    /// Counts the reads of the `len` bytes at `start` from now on, by their width: a console's
+    /// memory whose loads take the time their width does (a ROM on a narrow bus), apart from the
+    /// range [`Memory::count_stores`] named.
+    pub fn count_loads(&mut self, start: u64, len: u64) {
+        self.timed = (start, len);
+    }
+
+    /// How many reads of one, two, four and eight bytes the range [`Memory::count_loads`] named
+    /// has answered so far.
+    pub fn timed_loads(&self) -> [u64; 4] {
+        self.timed_loads
+    }
+
     /// Counts `loads` and `stores` a compiled program made in the counted range itself, with no
     /// call of the memory.
     pub fn count(&mut self, loads: u64, stores: u64) {
@@ -298,12 +337,29 @@ impl Memory {
 
     /// Reads `buf.len()` bytes at `address`.
     pub fn read(&mut self, address: u64, buf: &mut [u8]) -> Result<(), Stop> {
+        self.read_as(address, buf, false)
+    }
+
+    /// Reads the aligned word at `address` that a merging load (`lwl`, `lwr`) keeps part of: the
+    /// same bytes as [`Memory::read`], timed as the half of them the bus fetches for a word two
+    /// bytes from its alignment, the part each of the pair keeps.
+    pub fn read_part(&mut self, address: u64, buf: &mut [u8]) -> Result<(), Stop> {
+        self.read_as(address, buf, true)
+    }
+
+    fn read_as(&mut self, address: u64, buf: &mut [u8], part: bool) -> Result<(), Stop> {
         if buf.is_empty() {
             return Ok(());
         }
         let address = self.place(address);
+        let now = Now { instructions: self.instructions, loads: self.loads, timed_loads: self.timed_loads };
         if let Some(mapped) = self.device(address, buf.len() as u64) {
-            mapped.device.read(address, buf);
+            mapped.device.reach(now);
+            if part {
+                mapped.device.read_part(address, buf);
+            } else {
+                mapped.device.read(address, buf);
+            }
             // A device's register read counts with the reads of the counted range: both are
             // what a program that waits looks at.
             self.loads += 1;
@@ -311,6 +367,9 @@ impl Memory {
         }
         if address.wrapping_sub(self.counted.0) < self.counted.1 {
             self.loads += 1;
+        } else if address.wrapping_sub(self.timed.0) < self.timed.1 {
+            let width = (buf.len().trailing_zeros() as usize).saturating_sub(usize::from(part));
+            self.timed_loads[width.min(3)] += 1;
         }
         let region = self.locate(address, buf.len() as u64)?;
         let region = &self.regions[region];
@@ -398,9 +457,25 @@ impl Memory {
         Ok(u16::from_le_bytes(b))
     }
 
+    /// The word at `address` as a processor fetches its instruction: no load of the program's,
+    /// so neither range that counts loads counts it.
+    pub fn fetch_u32(&mut self, address: u64) -> Result<u32, Stop> {
+        let counts = (self.loads, self.timed_loads);
+        let word = self.read_u32(address);
+        (self.loads, self.timed_loads) = counts;
+        word
+    }
+
     pub fn read_u32(&mut self, address: u64) -> Result<u32, Stop> {
         let mut b = [0u8; 4];
         self.read(address, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// The word at `address` as a merging load reads it ([`Memory::read_part`]).
+    pub fn read_part_u32(&mut self, address: u64) -> Result<u32, Stop> {
+        let mut b = [0u8; 4];
+        self.read_part(address, &mut b)?;
         Ok(u32::from_le_bytes(b))
     }
 

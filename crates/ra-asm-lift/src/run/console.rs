@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use ra_asm_ir::Type;
+use ra_asm_ir::interp::memory::Now;
 use ra_asm_ir::interp::{Stop, Value, Vm};
 use ra_asm_pe::Image;
 use ra_asm_platform::host::{Capture, Directory, Host};
@@ -49,9 +50,6 @@ impl std::fmt::Debug for Console {
     }
 }
 
-/// The cycles of the console's clock an instruction of its processor takes: two, the mean the
-/// processors of these consoles come to with their load delays and cache misses.
-const CYCLES_PER_INSTRUCTION: u64 = 2;
 /// The instructions between two looks at the machine.
 pub(super) const POLL: u64 = 256;
 /// The polls in a row that find the registers as they were before the program counts as waiting.
@@ -68,6 +66,84 @@ const LEFT: &str = "the handler left through the kernel";
 /// A register write a device took, for the runtime to take after the instruction.
 type Writes = Rc<RefCell<Vec<(u64, Vec<u8>)>>>;
 
+/// The program's loads of the device registers so far: how many the memory's devices answered,
+/// which the memory counts with its loads from the RAM, and the cycles all of them added to their
+/// instructions.
+#[derive(Clone, Copy, Default)]
+struct Loads {
+    count: u64,
+    cycles: u64,
+}
+
+/// The memory's counts of the program's loads as the clock last took them: from the RAM, from the
+/// ROM by width, and from the devices.
+#[derive(Clone, Copy, Default)]
+struct Taken {
+    ram: u64,
+    rom: [u64; 4],
+    devices: Loads,
+}
+
+/// The program's time as the machine's clock has taken it: the instructions and the loads counted
+/// into it so far, the loads of the device registers, and where the run has the RAM and the ROM.
+/// The machine's looks and its registers' reads share it, so the time is counted once whichever
+/// of them takes it.
+#[derive(Default)]
+struct Clock {
+    counted: u64,
+    taken: Taken,
+    devices: Loads,
+    ram: u64,
+    rom: u64,
+}
+
+type Clocks = Rc<RefCell<Clock>>;
+
+/// How far the program in `vm` is.
+fn now(vm: &Vm<'_>) -> Now {
+    Now { instructions: vm.instructions, loads: vm.memory.loads(), timed_loads: vm.memory.timed_loads() }
+}
+
+impl Clock {
+    /// The cycles of `platform`'s clock the program spent since the clock last took its time:
+    /// each of its instructions the processor's cycles for one in its cache, and each load what
+    /// its region adds, in the RAM, the ROM and the devices alike. The lifted code, a port's and
+    /// the processor all count their instructions into the run and load through its memory, so
+    /// this is the one count of their time.
+    fn spent(&mut self, platform: &dyn Platform, now: Now) -> u64 {
+        let devices = self.devices;
+        let from_devices = devices.count - self.taken.devices.count;
+        let from_ram = now.loads.saturating_sub(self.taken.ram).saturating_sub(from_devices);
+        // The processor tells the memory its instructions as it runs them, and the run when it
+        // stops: a lifted function it calls reads with them not yet counted.
+        let instructions = now.instructions.saturating_sub(self.counted);
+        let mut cycles = instructions * platform.instruction_cycles()
+            + from_ram * platform.load_cycles(self.ram, 32)
+            + (devices.cycles - self.taken.devices.cycles);
+        for ((&loads, taken), bits) in now.timed_loads.iter().zip(self.taken.rom).zip([8, 16, 32, 64]) {
+            if loads > taken {
+                cycles += (loads - taken) * platform.load_cycles(self.rom, bits);
+            }
+        }
+        self.counted = self.counted.max(now.instructions);
+        self.taken = Taken { ram: now.loads.max(self.taken.ram), rom: now.timed_loads, devices };
+        cycles
+    }
+
+    /// Leaves out of the program's time the loads the machine itself made since it was last
+    /// taken (a transfer that reads the RAM, a call of the kernel's that reads the program's).
+    fn settle(&mut self, now: Now) {
+        (self.taken.ram, self.taken.rom) = (now.loads, now.timed_loads);
+    }
+
+    /// A device register read at `bits` wide from `address` of the run's `platform`; `counted`
+    /// when the memory counts it with its loads.
+    fn wait(&mut self, platform: &dyn Platform, address: u64, bits: u32, counted: bool) {
+        self.devices.count += u64::from(counted);
+        self.devices.cycles += platform.load_cycles(address, bits);
+    }
+}
+
 pub(super) struct Machine {
     platform: Rc<RefCell<Box<dyn Platform>>>,
     writes: Writes,
@@ -75,8 +151,8 @@ pub(super) struct Machine {
     order: ra_asm_platform::Order,
     /// What a headless run keeps, the console's text with it.
     pub(super) capture: Capture,
-    /// The processor's instructions counted into the machine's clock so far.
-    counted: u64,
+    /// The program's time the machine's clock has taken so far.
+    clock: Clocks,
     /// The states and the stack of the handlers, made on first use; the depth of the calls open.
     states: Vec<u64>,
     stack: u64,
@@ -99,11 +175,20 @@ pub(super) struct Machine {
     pub(super) r3000: Option<super::r3000::Processor>,
 }
 
-/// A region of a console's bus with nothing on it: a read finds the bus as nothing drives it.
-struct Open;
+/// A region of a console's bus with nothing on it: a read finds the bus as nothing drives it, in
+/// the time the console's delay register for the region gives it.
+struct Open {
+    platform: Rc<RefCell<Box<dyn Platform>>>,
+    clock: Clocks,
+}
 
 impl ra_asm_ir::interp::memory::Device for Open {
-    fn read(&mut self, _address: u64, buf: &mut [u8]) {
+    fn read(&mut self, address: u64, buf: &mut [u8]) {
+        // The machine reads here only from inside itself (a transfer), and that read is no load
+        // of the program's.
+        if let Ok(platform) = self.platform.try_borrow() {
+            self.clock.borrow_mut().wait(&**platform, address, buf.len().min(8) as u32 * 8, true);
+        }
         buf.fill(0xff);
     }
 
@@ -116,6 +201,11 @@ struct Ports {
     writes: Writes,
     /// The order of a register's bytes on the console's bus.
     order: ra_asm_platform::Order,
+    clock: Clocks,
+    /// A read sees the machine as far as its instruction: the console's time is counted by the
+    /// instruction and its registers read it (the `PlayStation`'s timers), and its clock moves
+    /// on with no memory of the program's.
+    reaches: bool,
 }
 
 /// No memory: what a register read gets, which reads none.
@@ -131,14 +221,39 @@ impl ra_asm_platform::Memory for Nothing {
     }
 }
 
-impl ra_asm_ir::interp::memory::Device for Ports {
-    fn read(&mut self, address: u64, buf: &mut [u8]) {
+impl Ports {
+    /// A register read of `buf`'s width, which the bus takes the time of `fetched` bits for.
+    fn load(&mut self, address: u64, buf: &mut [u8], fetched: u32) {
         let mut platform = self.platform.borrow_mut();
+        self.clock.borrow_mut().wait(&**platform, address, fetched, true);
         let value = match platform.fold(address) {
             Some(register) => platform.read(&mut Nothing, register, buf.len().min(8) as u32 * 8),
             None => 0,
         };
         self.order.put(value, buf);
+    }
+}
+
+impl ra_asm_ir::interp::memory::Device for Ports {
+    fn read(&mut self, address: u64, buf: &mut [u8]) {
+        let bits = buf.len().min(8) as u32 * 8;
+        self.load(address, buf, bits);
+    }
+
+    fn read_part(&mut self, address: u64, buf: &mut [u8]) {
+        // The half of the word a merging load keeps: a halfword on a sixteen-bit bus, one access.
+        let half = (buf.len().min(8) as u32 * 4).max(8);
+        self.load(address, buf, half);
+    }
+
+    fn reach(&mut self, now: Now) {
+        if !self.reaches {
+            return;
+        }
+        let Ok(mut platform) = self.platform.try_borrow_mut() else { return };
+        let cycles = self.clock.borrow_mut().spent(&**platform, now);
+        // An end the clock comes to is the next look's to stop the run at.
+        let _ = platform.advance(&mut Nothing, cycles);
     }
 
     fn write(&mut self, address: u64, bytes: &[u8]) {
@@ -280,9 +395,11 @@ impl Machine {
         let map = platform.map();
         let platform = Rc::new(RefCell::new(platform));
         let writes: Writes = Rc::default();
+        let clock = Rc::new(RefCell::new(Clock { ram: ram.0, ..Clock::default() }));
+        let reaches = name == "psx";
         // Each run of the registers' addresses, a mirror of them a run of its own.
         for ports in map.ports {
-            let device = Ports { platform: platform.clone(), writes: writes.clone(), order: map.order };
+            let device = Ports { platform: platform.clone(), writes: writes.clone(), order: map.order, clock: clock.clone(), reaches };
             vm.memory.add_device(ports.start, ports.len, Box::new(device));
         }
         // The RAM again in each segment that reaches it, from the first byte the run mapped;
@@ -315,12 +432,15 @@ impl Machine {
                 for start in [0x1fc0_0000, 0x9fc0_0000u64] {
                     vm.memory.add_alias(start, len, u64::MAX, at);
                 }
-                // A store to the ROM changes nothing.
+                // A store to the ROM changes nothing, and a load takes the time its width does.
                 vm.memory.protect(at, len);
+                vm.memory.count_loads(at, len);
+                clock.borrow_mut().rom = at;
             }
             // The first expansion region, where a kernel looks for a cartridge: none is in.
             for segment in [0x0000_0000, 0x8000_0000, 0xa000_0000u64] {
-                vm.memory.add_device(segment + 0x1f00_0000, 0x80_0000, Box::new(Open));
+                let open = Open { platform: platform.clone(), clock: clock.clone() };
+                vm.memory.add_device(segment + 0x1f00_0000, 0x80_0000, Box::new(open));
             }
         }
         // What the console's own start leaves the program.
@@ -334,7 +454,7 @@ impl Machine {
             writes,
             order: map.order,
             capture,
-            counted: 0,
+            clock,
             states: Vec::new(),
             stack: 0,
             depth: 0,
@@ -351,6 +471,16 @@ impl Machine {
 }
 
 impl Machine {
+    /// The cycles of the console's clock the program spent since the clock last took its time.
+    fn spent(&mut self, vm: &Vm<'_>) -> u64 {
+        self.clock.borrow_mut().spent(&**self.platform.borrow(), now(vm))
+    }
+
+    /// Leaves out of the program's time the loads the machine made since it was last taken.
+    fn settle(&mut self, vm: &Vm<'_>) {
+        self.clock.borrow_mut().settle(now(vm));
+    }
+
     /// The level of the console's interrupt line.
     pub(super) fn interrupt(&self) -> bool {
         self.platform.borrow().interrupt()
@@ -383,12 +513,12 @@ impl Runtime<'_> {
 
     fn look(&mut self, vm: &mut Vm<'_>) -> Result<(), Stop> {
         let image = self.image;
-        let idles = self.machine.is_some() && self.psx_idles(vm);
+        let Some(machine) = &mut self.machine else { return Ok(()) };
+        let cycles = machine.spent(vm);
+        let idles = self.psx_idles(vm);
         let Some(machine) = &mut self.machine else { return Ok(()) };
         let (platform, order) = (machine.platform.clone(), machine.order);
         let writes: Vec<(u64, Vec<u8>)> = std::mem::take(&mut machine.writes.borrow_mut());
-        let cycles = (vm.instructions - machine.counted) * CYCLES_PER_INSTRUCTION;
-        machine.counted = vm.instructions;
         // A program that only waits goes round a few instructions: it reads what it waits for
         // from its memory or from a device's register, stores nothing, writes no register and
         // calls nothing. When poll after poll finds it so, the clock moves on toward what it
@@ -437,6 +567,9 @@ impl Runtime<'_> {
                 let skipped = platform.idle().min(WAIT_QUANTUM * 4);
                 platform.advance(&mut guest, skipped).map_err(stop)?;
             }
+            // A device's write ends the window the look takes, so the time before it is the
+            // machine's before the write lands (a timer it resets counts from the store on).
+            platform.advance(&mut guest, cycles).map_err(stop)?;
             for (address, bytes) in writes {
                 let Some(register) = platform.fold(address) else { continue };
                 let len = bytes.len().min(8);
@@ -448,8 +581,8 @@ impl Runtime<'_> {
                 };
                 platform.write(&mut guest, register, len as u32 * 8, value);
             }
-            platform.advance(&mut guest, cycles).map_err(stop)?;
         }
+        machine.settle(vm);
         // A kernel takes its interrupts itself, as the processor raises them between two of the
         // program's instructions; an answered one has the machine call the program's handlers;
         // and a console without a kernel raises its processor's exception in the program.
@@ -600,6 +733,7 @@ impl Runtime<'_> {
             return Ok(Value::Int(0));
         }
         let answer = platform.borrow_mut().call(&mut Guest { memory: &mut vm.memory, image }, name, &args).map_err(stop)?;
+        self.machine()?.settle(vm);
         let value = match answer {
             Answer::Value(value) => value,
             Answer::Leave => return Err(Stop::fault(LEFT)),
@@ -610,6 +744,7 @@ impl Runtime<'_> {
                     platform.advance(&mut guest, WAIT_QUANTUM).map_err(stop)?;
                     platform.resume(&mut guest)
                 };
+                self.machine()?.settle(vm);
                 if let Some(value) = came {
                     break value;
                 }
@@ -635,19 +770,23 @@ impl Runtime<'_> {
     pub(super) fn console_access(&mut self, vm: &mut Vm<'_>, write: bool, bits: u16, args: &[Value]) -> Result<Value, Stop> {
         self.console_poll(vm)?;
         let image = self.image;
-        let platform = self.machine()?.platform.clone();
-        let register = args.first().map_or(0, Value::as_u64);
+        let machine = self.machine()?;
+        let (platform, clock) = (machine.platform.clone(), machine.clock.clone());
+        let address = args.first().map_or(0, Value::as_u64);
         let value = {
             let mut platform = platform.borrow_mut();
             let mut guest = Guest { memory: &mut vm.memory, image };
-            let register = platform.fold(register).unwrap_or(register);
+            let register = platform.fold(address).unwrap_or(address);
             if write {
                 platform.write(&mut guest, register, u32::from(bits), args.get(1).map_or(0, Value::as_u64));
                 0
             } else {
+                // The memory counted no load of it: the cycles alone are the clock's.
+                clock.borrow_mut().wait(&**platform, address, u32::from(bits), false);
                 platform.read(&mut guest, register, u32::from(bits))
             }
         };
+        self.machine()?.settle(vm);
         if write {
             self.deliveries(vm)?;
         }

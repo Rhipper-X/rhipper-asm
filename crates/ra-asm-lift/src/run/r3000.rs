@@ -354,7 +354,8 @@ fn sext(word: u32) -> u64 {
 }
 
 /// The instruction word at `pc`: from the RAM where the run mapped it, whatever segment the
-/// address names it through, or from the memory as a load reads it.
+/// address names it through, or from the memory where a load reads it, though as no load: the
+/// clock counts the processor's instructions as the lifted code's, which fetches none.
 pub(super) fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
     let physical = pc & 0x1fff_ffff;
     if pc.trailing_zeros() >= 2 && physical < 0x80_0000 && matches!(pc >> 29, 0 | 4 | 5) {
@@ -363,7 +364,7 @@ pub(super) fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
         // is a word inside it.
         return Ok(unsafe { std::ptr::read_unaligned(at as usize as *const u32) });
     }
-    vm.memory.read_u32(u64::from(pc))
+    vm.memory.fetch_u32(u64::from(pc))
 }
 
 impl Runtime<'_> {
@@ -712,6 +713,8 @@ impl Runtime<'_> {
             cpu.resumed = false;
             cpu.rfe = false;
             count += 1;
+            // A device read brings the clock up to this instruction, as the lifted code's does.
+            vm.memory.instructions = vm.instructions + count;
             let jump = self.r3000_exec(vm, state, &mut cpu, word, current, slot).map_err(|stop| match stop {
                 Stop::Fault(message) if !message.starts_with(RETURNED) && !message.starts_with(ELSEWHERE) && !message.ends_with(')') => {
                     Stop::Fault(format!("{message} at {current:#x} (the processor)"))
@@ -1408,7 +1411,7 @@ impl Runtime<'_> {
             }
             34 | 38 => {
                 let held = cpu.merged(rt);
-                let memory = bus!(vm.memory.read_u32(at & !3));
+                let memory = bus!(vm.memory.read_part_u32(at & !3));
                 let value = match (op, address & 3) {
                     (34, 0) => (held & 0x00ff_ffff) | (memory << 24),
                     (34, 1) => (held & 0x0000_ffff) | (memory << 16),

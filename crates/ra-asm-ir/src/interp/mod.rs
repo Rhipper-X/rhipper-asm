@@ -298,6 +298,7 @@ impl<'m> Vm<'m> {
     /// machine has for the program where the block starts, at `address`.
     pub fn tick(&mut self, host: &mut dyn Host, state: u64, address: u64, instructions: u64) -> Result<(), Stop> {
         self.instructions += instructions;
+        self.memory.instructions = self.instructions;
         self.steps += instructions;
         self.site = Some(address);
         if self.limit != 0 && self.steps > self.limit {
@@ -318,6 +319,7 @@ impl<'m> Vm<'m> {
     /// of itself.
     pub fn account(&mut self, instructions: u64) {
         self.instructions += instructions;
+        self.memory.instructions = self.instructions;
         self.steps += instructions;
     }
 
@@ -750,13 +752,19 @@ impl<'m> Vm<'m> {
                 self.frames.at = at;
                 Ok(Value::Int(u128::from(at)))
             }
-            Inst::Load { ty, ptr, .. } => {
+            Inst::Load { ty, ptr, volatile, .. } => {
                 let address = self.eval(f, values, ptr, &Type::Ptr)?.as_u64();
                 let size = self.layout().size(ty);
+                self.memory.instructions = self.instructions;
                 // A scalar, which most loads are, is read into the stack.
                 if is_scalar(ty) && size <= 16 {
                     let mut bytes = [0u8; 16];
-                    self.memory.read(address, &mut bytes[..size as usize])?;
+                    // A lift's volatile load is the word a merging load keeps part of.
+                    if *volatile {
+                        self.memory.read_part(address, &mut bytes[..size as usize])?;
+                    } else {
+                        self.memory.read(address, &mut bytes[..size as usize])?;
+                    }
                     return Ok(Value::from_bytes(ty, &bytes[..size as usize], &self.layout()));
                 }
                 let bytes = self.memory.read_vec(address, size)?;

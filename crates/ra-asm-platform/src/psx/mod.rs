@@ -524,6 +524,49 @@ impl Psx {
         if bits >= 32 { value } else { value & ((1 << bits) - 1) }
     }
 
+    /// The cycles a load of `bits` at `address` takes the processor, its instruction's own with
+    /// them: five from the RAM, one from the scratchpad and the cache control, three from the
+    /// registers on the processor's own bus, and from what a delay register at 0x1f801000 times
+    /// (the expansions, the ROM, the SPU and the CD-ROM controller) its first access and one more
+    /// for each part of the load past the width of its bus. The first access takes the read delay
+    /// and four cycles, each further one the read delay and two with the recovery and the float
+    /// periods the register adds, and the strobe's delay is the least of either: so the console
+    /// times them (`cpu/access-time`), its first access waiting for neither period.
+    fn load_time(&self, address: u64, bits: u32) -> u64 {
+        if address == CACHE_CONTROL {
+            return 1;
+        }
+        // Each delay register by its offset, with the value the BIOS leaves in it.
+        let delay = match address & 0x1fff_ffff {
+            0..0x80_0000 => return 5,
+            0x1f00_0000..0x1f80_0000 => (0x08, 0x0013_243f),
+            0x1f80_0000..0x1f80_0400 => return 1,
+            0x1f80_1000..0x1f80_1800 | 0x1f80_1810..0x1f80_1c00 => return 3,
+            0x1f80_1800..0x1f80_1810 => (0x18, 0x0002_0843),
+            0x1f80_1c00..0x1f80_2000 => (0x14, 0x2009_31e1),
+            0x1f80_2000..0x1f80_4000 => (0x1c, 0x0007_0777),
+            0x1fa0_0000..0x1fc0_0000 => (0x0c, 0x0000_3022),
+            0x1fc0_0000..0x1fc8_0000 => (0x10, 0x0013_243f),
+            _ => return 1,
+        };
+        let kept = |(offset, usual): (u64, u32)| self.kept.get(&(PORTS + offset)).copied().unwrap_or(usual);
+        let (delay, common) = (kept(delay), kept((0x20, 0x0003_1125)));
+        let period = |n: u32| u64::from((common >> (4 * n)) & 0xf);
+        let read = u64::from((delay >> 4) & 0xf);
+        let mut next = read + 2;
+        if delay & (1 << 8) != 0 {
+            next += period(0);
+        }
+        if delay & (1 << 10) != 0 {
+            next += period(2);
+        }
+        let least = if delay & (1 << 11) != 0 { period(3) } else { 0 };
+        let first = (read + 4).max(least + 6);
+        let next = next.max(least + 2);
+        let bus = if delay & (1 << 12) != 0 { 16 } else { 8 };
+        first + u64::from(bits.clamp(8, 32).div_ceil(bus) - 1) * next
+    }
+
     /// `value` is the processor's whole register whatever the store's width: the devices on the
     /// 32-bit bus take all of it, and those of sixteen bits the halfword the store addresses, a
     /// word's upper half reaching none.
@@ -597,6 +640,14 @@ impl Platform for Psx {
         let reached =
             (PORTS..PORTS + PORTS_LEN + 0x1000).contains(&physical) || (EXPANSION3..EXPANSION3 + EXPANSION3_LEN).contains(&physical);
         (matches!(address >> 29, 0 | 4 | 5) && reached).then_some(physical)
+    }
+
+    fn instruction_cycles(&self) -> u64 {
+        1
+    }
+
+    fn load_cycles(&self, address: u64, bits: u32) -> u64 {
+        self.load_time(address, bits) - 1
     }
 
     fn read(&mut self, _memory: &mut dyn Memory, register: u64, bits: u32) -> u64 {
@@ -833,6 +884,29 @@ mod tests {
         assert_eq!(psx.fold(0x8001_0000), None);
         assert_eq!(psx.fold(0x1f80_0000), None, "the scratchpad is memory");
         assert_eq!(psx.fold(0xbfa0_0000), Some(EXPANSION3));
+    }
+
+    /// A load takes what `cpu/access-time` measures on the console at each width, its
+    /// instruction's cycle with it, as the BIOS leaves the delay registers; a slower ROM delay
+    /// makes the ROM's loads slower.
+    #[test]
+    fn a_load_takes_the_time_the_console_measures_for_its_region() {
+        let (mut psx, mut ram, _) = machine();
+        let times = |psx: &Psx, address: u64| [8, 16, 32].map(|bits| psx.load_time(address, bits));
+        assert_eq!(times(&psx, 0x8000_0000), [5, 5, 5], "RAM");
+        assert_eq!(times(&psx, 0xbfc0_0000), [7, 13, 25], "ROM");
+        assert_eq!(times(&psx, 0x1f80_0000), [1, 1, 1], "scratchpad");
+        assert_eq!(times(&psx, 0x1f00_0000), [7, 13, 25], "expansion 1");
+        assert_eq!(times(&psx, 0x1f80_2000), [11, 26, 56], "expansion 2");
+        assert_eq!(times(&psx, 0x1fa0_0000), [6, 6, 10], "expansion 3");
+        assert_eq!(times(&psx, 0x1f80_10f0), [3, 3, 3], "DPCR");
+        assert_eq!(times(&psx, 0x1f80_1814), [3, 3, 3], "GPUSTAT");
+        assert_eq!(times(&psx, 0x1f80_1800), [8, 14, 26], "CD-ROM");
+        assert_eq!(times(&psx, 0x1f80_1daa), [18, 18, 39], "SPU");
+        assert_eq!(times(&psx, CACHE_CONTROL), [1, 1, 1], "cache control");
+        assert_eq!(psx.instruction_cycles() + psx.load_cycles(0x8000_0000, 32), 5);
+        psx.write(&mut ram, 0x1f80_1010, 32, 0x0013_247f);
+        assert_eq!(times(&psx, 0xbfc0_0000), [11, 21, 41], "ROM at a read delay of seven");
     }
 
     /// The registers after a store of the whole register `0x12345678` at each width, as the
