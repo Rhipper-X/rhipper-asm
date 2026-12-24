@@ -2,7 +2,8 @@
 //! ports. `GP0` takes the drawing commands (fills, polygons, lines, rectangles, copies to, from
 //! and within the video memory, and the drawing environment), `GP1` the display's (which part of
 //! the video memory the television shows, and how). The commands are rendered here, in software,
-//! as they arrive.
+//! as they arrive; the time each takes the console's GPU, by the pixels it touches, holds the
+//! status register's ready bits down.
 
 use crate::host::Frame;
 use crate::raster::{self, Rect};
@@ -13,6 +14,23 @@ pub const VRAM_HEIGHT: usize = 512;
 /// The offsets the GPU adds to a colour's channels before it drops their low bits, by the
 /// pixel's place in a four by four tile.
 const DITHER: [[i32; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
+
+/// The processor's cycles, in 128ths, a pixel of a primitive keeps the GPU busy for: as it is;
+/// blended with what is behind it or checked against the mask, half as long again for the read of
+/// the pixel behind; textured, by the texture's depth, for the read of the texel, which hides the
+/// other. `gpu/bandwidth` on the console: a 320 by 240 rectangle takes 41280 cycles, 62200
+/// blended, 82200 with a 4-bit texture, and a quad of a 15-bit one 216860. No program measures
+/// the 8-bit depth: it is taken between the two.
+const PIXEL: u64 = 68;
+const BLENDED: u64 = 102;
+const TEXEL: [u64; 4] = [136, 204, 360, 360];
+/// A pixel of a fill, which writes a row sixteen at a time, and of a copy, read and written:
+/// 6603 and 103890 cycles a 320 by 240 screen.
+const FILL_PIXEL: u64 = 11;
+const COPY_PIXEL: u64 = 174;
+/// The processor's cycles, in sixteenths, the GPU takes to read a word of a copy to the processor
+/// out of the video memory: 85630 for a 320 by 240 screen.
+pub const READ_WORD: u64 = 36;
 
 /// How many words each `GP0` command takes, its own word among them, by its first byte; the
 /// copies and the polylines go on past theirs.
@@ -157,6 +175,14 @@ pub struct Gpu {
     /// loaded, or `GP0(01h)` clears it.
     palette: [u16; 256],
     palette_from: Option<(u16, bool)>,
+    /// The processor's cycles until the GPU has drawn the commands it took, and until the last of
+    /// them that waits in its FIFO behind another starts: the ready bits 26 and 28 of `GPUSTAT`
+    /// stay down until then. The commands' pixels are in the video memory as they arrive; only
+    /// their time is the GPU's.
+    busy: u64,
+    queued: u64,
+    /// The pixels the command being drawn touched, which its time is counted by.
+    drawn: u64,
 }
 
 impl Default for Gpu {
@@ -203,7 +229,55 @@ impl Gpu {
             read_latch: 0,
             palette: [0; 256],
             palette_from: None,
+            busy: 0,
+            queued: 0,
+            drawn: 0,
         }
+    }
+
+    /// Moves the GPU's work on by `cycles` of the processor's.
+    pub fn advance(&mut self, cycles: u64) {
+        self.busy = self.busy.saturating_sub(cycles);
+        self.queued = self.queued.saturating_sub(cycles);
+    }
+
+    /// The cycles until the GPU has drawn all it took, when bit 26 rises unless a command still
+    /// waits for its words.
+    pub fn busy(&self) -> u64 {
+        self.busy
+    }
+
+    /// The cycles until the last command in the FIFO starts and the FIFO is empty: when bit 28
+    /// rises, and the DMA's next block or node may go.
+    pub fn queued(&self) -> u64 {
+        self.queued
+    }
+
+    /// A command taken: it waits in the FIFO behind what the GPU is still drawing, then keeps it
+    /// busy for `cycles`.
+    fn take_on(&mut self, cycles: u64) {
+        self.queued = self.busy;
+        self.busy += cycles;
+    }
+
+    /// The processor's cycles, in 128ths, a pixel of a primitive takes.
+    fn pixel_cost(&self, textured: bool, semi: bool) -> u64 {
+        let read = if semi || self.check_mask { BLENDED } else { PIXEL };
+        if textured { read.max(TEXEL[((self.mode >> 7) & 3) as usize]) } else { read }
+    }
+
+    /// The processor's cycles the command just drawn keeps the GPU busy for.
+    fn cost(&self, command: u8, w: &[u32]) -> u64 {
+        let per_pixel = match command {
+            0x02 => {
+                let width = (u64::from(w[2] & 0x3ff) + 0xf) & !0xf;
+                return width * u64::from((w[2] >> 16) & 0x1ff) * FILL_PIXEL / 128;
+            }
+            0x80..=0x9f => return u64::from(Transfer::new(w[1], w[3]).pixels()) * COPY_PIXEL / 128,
+            0x20..=0x7f => self.pixel_cost(matches!(command, 0x20..=0x3f | 0x60..=0x7f) && command & 0x04 != 0, command & 0x02 != 0),
+            _ => return 0,
+        };
+        self.drawn * per_pixel / 128
     }
 
     /// Loads the palette at `clut` into the cache for a primitive about to be drawn, unless the
@@ -256,11 +330,15 @@ impl Gpu {
         status |= (self.display_mode & 0x3f) << 17;
         status |= u32::from(self.display_off) << 23;
         status |= u32::from(self.interrupt) << 24;
-        // Ready for a command, for a read of the video memory, and for a block by DMA: the
-        // commands run as they arrive, so the GPU is never busy.
-        status |= 1 << 26;
+        // Ready for a command: not drawing, and no command or image load waiting for its words.
+        // Ready for a block by DMA: nothing waiting in the FIFO, and no polygon or line taking its
+        // vertices, which clear the bit from their first word on.
+        let command = self.fifo.first().map(|word| (word >> 24) as u8);
+        let vertices = self.polyline.is_some() || matches!(command, Some(0x20..=0x5f));
+        let idle = self.busy == 0 && command.is_none() && self.polyline.is_none() && self.load.is_none();
+        status |= u32::from(idle) << 26;
         status |= u32::from(self.store.is_some()) << 27;
-        status |= 1 << 28;
+        status |= u32::from(self.queued == 0 && !vertices) << 28;
         status |= self.dma_direction << 29;
         let request = match self.dma_direction {
             1 => 1,
@@ -281,10 +359,12 @@ impl Gpu {
                 *self = Self { vram, ..Self::new() };
             }
             0x01 => {
+                // The commands waiting are dropped; the one being drawn goes on.
                 self.fifo.clear();
                 self.load = None;
                 self.store = None;
                 self.polyline = None;
+                self.queued = 0;
             }
             0x02 => self.interrupt = false,
             0x03 => self.display_off = word & 1 != 0,
@@ -349,7 +429,9 @@ impl Gpu {
                 let rgb = if gouraud { rgb_of(self.fifo[0]) } else { last.rgb };
                 let next = self.vertex(*self.fifo.last().unwrap_or(&0), rgb, 0);
                 self.fifo.clear();
+                self.drawn = 0;
                 self.draw_line(last, next, command & 0x02 != 0, gouraud);
+                self.take_on(self.drawn * self.pixel_cost(false, command & 0x02 != 0) / 128);
                 self.polyline = Some((command, next));
             }
             return;
@@ -390,7 +472,9 @@ impl Gpu {
         }
         let started = crate::profile::start();
         let before = crate::profile::phase(4);
+        self.drawn = 0;
         self.draw(command, w);
+        self.take_on(self.cost(command, w));
         crate::profile::phase(before);
         crate::profile::end(crate::profile::Part::Draw, started);
     }
@@ -644,6 +728,7 @@ impl Gpu {
     /// One pixel of a primitive: the texel or the colour, modulated, dithered, blended with what
     /// the video memory holds, and stored under the mask.
     fn pixel(&mut self, x: i32, y: i32, rgb: [i32; 3], uv: [i32; 2], shade: Shade) {
+        self.drawn += 1;
         let at = (y as usize & 0x1ff) * VRAM_WIDTH + (x as usize & 0x3ff);
         let behind = self.vram[at];
         if self.check_mask && behind & 0x8000 != 0 {
@@ -852,6 +937,45 @@ mod tests {
         assert_ne!(gpu.status(0, 0) & (1 << 27), 0, "ready to send");
         assert_eq!((gpu.read(), gpu.read()), (0x2222_1111, 0x4444_3333));
         assert_eq!(gpu.status(0, 0) & (1 << 27), 0);
+    }
+
+    #[test]
+    fn an_image_load_is_not_ready_for_a_command_until_its_last_word() {
+        let mut gpu = gpu();
+        let bits = |gpu: &Gpu| ((gpu.status(0, 0) >> 26) & 1, (gpu.status(0, 0) >> 28) & 1);
+        assert_eq!(bits(&gpu), (1, 1));
+        for word in [0xa000_0000, 0x0010_0020, 0x0002_0002, 0x2222_1111] {
+            gpu.gp0(word);
+        }
+        assert_eq!(bits(&gpu), (0, 1), "a word to come, which the DMA may still bring");
+        gpu.gp0(0x4444_3333);
+        assert_eq!(bits(&gpu), (1, 1));
+    }
+
+    #[test]
+    fn a_rectangle_keeps_the_gpu_busy_by_its_pixels_and_the_next_command_waits() {
+        let mut gpu = gpu();
+        let bits = |gpu: &Gpu| ((gpu.status(0, 0) >> 26) & 1, (gpu.status(0, 0) >> 28) & 1);
+        // 16 by 16 pixels at 68/128 of a cycle each.
+        for word in [0x6000_00ff, 0x0000_0000, 0x0010_0010] {
+            gpu.gp0(word);
+        }
+        assert_eq!(bits(&gpu), (0, 1), "drawing, its FIFO empty");
+        assert_eq!(gpu.busy(), 136);
+        gpu.gp0(0xe600_0000);
+        assert_eq!(bits(&gpu), (0, 0), "a command waits behind the drawing");
+        gpu.advance(135);
+        assert_eq!(bits(&gpu), (0, 0));
+        gpu.advance(1);
+        assert_eq!(bits(&gpu), (1, 1));
+        // Blended, half as long again; a polygon's first word clears bit 28 at once.
+        for word in [0x6200_00ff, 0x0000_0000, 0x0010_0010] {
+            gpu.gp0(word);
+        }
+        assert_eq!(gpu.busy(), 204);
+        gpu.advance(204);
+        gpu.gp0(0x2000_00ff);
+        assert_eq!(bits(&gpu), (0, 0));
     }
 
     #[test]

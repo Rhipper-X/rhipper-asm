@@ -114,6 +114,9 @@ struct Transfer {
     gap_word: u64,
     /// The sixteenths of a cycle the slices so far left over.
     fraction: u64,
+    /// The cycle each slice may take the bus at the earliest: a block or a node to the GPU waits
+    /// for its FIFO to empty of the commands before it.
+    ready: Vec<u64>,
 }
 
 impl Transfer {
@@ -551,7 +554,8 @@ impl Psx {
             }
             _ => (block & 0xffff) * (block >> 16).max(1),
         };
-        let nodes = self.dma_move(memory, channel, words);
+        let mut ready = Vec::new();
+        let nodes = self.dma_move(memory, channel, words, &mut ready);
         let word = match channel {
             // The CD-ROM controller's and the expansion's buses at the BIOS's delays, the sound
             // unit's at psx-spx's 420h cycles for 100h words.
@@ -570,7 +574,9 @@ impl Psx {
             gap: DMA_REQUEST,
             gap_word: 0,
             fraction: 0,
+            ready,
         };
+        let from_gpu = channel == 2 && control & 1 == 0;
         if let Some((nodes, again)) = nodes {
             (transfer.slices, transfer.again, transfer.overhead) = (nodes, again, DMA_NODE);
         } else if mode == 0 && control & (1 << 8) != 0 {
@@ -587,6 +593,10 @@ impl Psx {
             }
         } else if mode == 0 {
             transfer.slices = vec![words];
+            // The GPU reads the video memory slower than the bus moves it.
+            if from_gpu {
+                transfer.word = transfer.word.max(gpu::READ_WORD);
+            }
         } else {
             transfer.slices = vec![block & 0xffff; (block >> 16).max(1) as usize];
             // The sound unit asks for its next block once it has the last in its memory, a
@@ -594,14 +604,23 @@ impl Psx {
             if channel == 4 {
                 (transfer.gap, transfer.gap_word) = (0, 2 * self.load_time(PORTS + 0xc00, 16));
             }
+            // The GPU asks for a block of a copy to the processor once it has read its words out
+            // of the video memory.
+            if from_gpu {
+                let size = u64::from(block & 0xffff);
+                transfer.gap = (size * gpu::READ_WORD / 16).saturating_sub(size * DMA_WORD / 16).max(DMA_REQUEST);
+            }
         }
         self.transfers[channel] = Some(transfer);
     }
 
     /// Moves the `words` of `channel`'s transfer between the RAM and its device; a list's nodes
-    /// with their words, header and all, and the node a list that loops comes back to.
-    fn dma_move(&mut self, memory: &mut dyn Memory, channel: usize, words: u32) -> Option<(Vec<u32>, Option<usize>)> {
-        let [base, _, control] = self.dma[channel];
+    /// with their words, header and all, and the node a list that loops comes back to. To the
+    /// GPU, `ready` takes the cycle each block or node may go at, when the commands of those
+    /// before it have left the FIFO.
+    fn dma_move(&mut self, memory: &mut dyn Memory, channel: usize, words: u32, ready: &mut Vec<u64>) -> Option<(Vec<u32>, Option<usize>)> {
+        let [base, block, control] = self.dma[channel];
+        let now = self.clock.now();
         let from_ram = control & 1 != 0;
         let step = if control & 2 != 0 { 4u32.wrapping_neg() } else { 4 };
         let mut address = base;
@@ -623,6 +642,7 @@ impl Psx {
                 // A list that comes back to a node it passed never ends: its packets go to the GPU
                 // once, and its time goes round from that node for as long as the channel runs.
                 let (mut nodes, mut seen) = (Vec::new(), std::collections::HashMap::new());
+                ready.push(now);
                 // None is longer than the memory.
                 for _ in 0..0x8_0000 {
                     if let Some(&again) = seen.get(&address) {
@@ -638,6 +658,7 @@ impl Psx {
                         let word = memory.u32(Self::ram(address.wrapping_add(4 * i)));
                         self.gpu.gp0(word);
                     }
+                    ready.push(now + self.gpu.queued());
                     if header & 0x80_0000 != 0 {
                         break;
                     }
@@ -646,10 +667,16 @@ impl Psx {
                 return Some((nodes, None));
             }
             2 => {
-                for _ in 0..words {
+                // Of the block mode, each block; a burst asks once.
+                let (blocks, size) = ((control >> 9) & 3 == 1, (block & 0xffff).max(1));
+                ready.push(now);
+                for i in 0..words {
                     if from_ram {
                         let word = memory.u32(Self::ram(address));
                         self.gpu.gp0(word);
+                        if blocks && (i + 1) % size == 0 {
+                            ready.push(now + self.gpu.queued());
+                        }
                     } else {
                         let word = self.gpu.read();
                         memory.set_u32(Self::ram(address), word);
@@ -705,7 +732,7 @@ impl Psx {
             let (hold, gap, last) = transfer.take();
             at = due + hold;
             held += hold;
-            transfer.due = at + gap;
+            transfer.due = (at + gap).max(transfer.ready.get(transfer.next).copied().unwrap_or(0));
             if last {
                 self.transfers[channel] = None;
                 self.clock.after(at - start, Event::Dma(channel as u8));
@@ -1055,6 +1082,7 @@ impl Platform for Psx {
         }
         // The processor's cycles and those a transfer held it off the bus in.
         let cycles = cycles + self.dma_hold(cycles);
+        self.gpu.advance(cycles);
         self.timers(cycles);
         let started = crate::profile::start();
         self.spu.advance(cycles);
@@ -1129,13 +1157,12 @@ impl Platform for Psx {
     }
 
     fn idle(&self) -> u64 {
-        // A transfer's next slice too: a program that waits on its channel sees each come.
+        // A transfer's next slice too: a program that waits on its channel sees each come; and
+        // the GPU's ready bits, which a program waits on to draw again.
         let now = self.clock.now();
         let slice = self.transfers.iter().flatten().map(|transfer| transfer.due.saturating_sub(now)).min();
-        match (self.clock.until_next(), slice) {
-            (Some(event), Some(slice)) => event.min(slice),
-            (event, slice) => event.or(slice).unwrap_or(0),
-        }
+        let gpu = [self.gpu.queued(), self.gpu.busy()].into_iter().filter(|&cycles| cycles > 0).min();
+        [self.clock.until_next(), slice, gpu].into_iter().flatten().min().unwrap_or(0)
     }
 
     fn stacks(&self) -> Option<crate::Stacks> {
