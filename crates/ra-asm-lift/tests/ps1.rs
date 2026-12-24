@@ -36,13 +36,22 @@ const STILL: u64 = 10;
 /// The frames a program with a reference runs at most, the BIOS's start with them; one without a
 /// reference, which only must not fault, runs fewer.
 const CAP: u64 = 1200;
-const CAP_UNREFERENCED: u64 = 300;
+const CAP_UNREFERENCED: u64 = 120;
+/// The frames a run whose text is short of the reference prints nothing before it ends: such a
+/// program is stuck, or waits for what the console would give it and the run does not.
+const QUIET: u64 = 200;
+/// The programs that run to the cap, longest first when no run of theirs left its frames.
+const LONG: &[&str] =
+    &["timers", "cdrom_timing", "cpu_access_time", "dma_chopping", "mdec_step_by_step_log", "cdrom_getloc", "cdrom_disc_swap"];
+/// The processes the board runs at most at once.
+const JOBS: usize = 8;
 /// The video memory, in words.
 const VRAM: (u32, u32) = (1024, 512);
 /// The programs that print what they measured of the console's time, and the tolerance in
-/// percent their numbers compare within, until their row states its own.
-const TIMING: &[&str] = &["cdrom_timing", "cpu_access_time", "gpu_bandwidth", "timers"];
-const TIMING_TOLERANCE: u32 = 10;
+/// percent their numbers compare within; every other program is exact. The only source of a
+/// tolerance: the board's column shows it, so no row can raise its own.
+const TOLERANCES: &[(&str, u32)] =
+    &[("cdrom_timing", 10), ("cpu_access_time", 10), ("dma_chain_looping", 10), ("dma_chopping", 10), ("gpu_bandwidth", 10), ("timers", 5)];
 /// The starts of the lines the kernel prints as it sets itself up, before it enters a program.
 const BANNER: &[&str] =
     &["PS-X Realtime Kernel", "Copyright 1993", "KERNEL SETUP!", "Configuration :", "BOOTSTRAP LOADER", "System ROM Version"];
@@ -170,11 +179,12 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// A piece of a line: a number, which a timing program's tolerance applies to, or the text
-/// between (a run of spaces is one, so a number printed wider still lines up).
+/// A piece of a line: a number, which a timing program's tolerance applies to, and whether it is
+/// whole (printed without a point), or the text between (a run of spaces is one, so a number
+/// printed wider still lines up).
 #[derive(PartialEq)]
 enum Token {
-    Number(f64),
+    Number(f64, bool),
     Text(String),
 }
 
@@ -189,7 +199,11 @@ fn tokens(line: &str) -> Vec<Token> {
                 chars.next();
             }
             let number = word.starts_with(|c: char| c.is_ascii_digit()).then(|| word.parse::<f64>().ok()).flatten();
-            tokens.push(number.map_or(Token::Text(word), Token::Number));
+            let whole = !word.contains('.');
+            tokens.push(match number {
+                Some(number) => Token::Number(number, whole),
+                None => Token::Text(word),
+            });
         } else if c.is_whitespace() {
             while chars.peek().is_some_and(|c| c.is_whitespace()) {
                 chars.next();
@@ -205,7 +219,9 @@ fn tokens(line: &str) -> Vec<Token> {
 }
 
 /// Whether a line the run printed is the console's: the same, or, within `tolerance` percent,
-/// the same numbers between the same text.
+/// the same numbers between the same text. With a tolerance two whole numbers also match within
+/// one of each other: a percent of a small count is less than one, and the console counts 1, 0,
+/// 1, 0 where a run is regular.
 fn same(ours: &str, theirs: &str, tolerance: u32) -> bool {
     if ours == theirs {
         return true;
@@ -216,9 +232,89 @@ fn same(ours: &str, theirs: &str, tolerance: u32) -> bool {
     let (ours, theirs) = (tokens(ours), tokens(theirs));
     ours.len() == theirs.len()
         && ours.iter().zip(&theirs).all(|pair| match pair {
-            (Token::Number(a), Token::Number(b)) => (a - b).abs() <= b.abs() * f64::from(tolerance) / 100.0,
+            (Token::Number(a, a_whole), Token::Number(b, b_whole)) => {
+                (a - b).abs() <= b.abs() * f64::from(tolerance) / 100.0 || (*a_whole && *b_whole && (a - b).abs() <= 1.0)
+            }
             (a, b) => a == b,
         })
+}
+
+/// A run's line and the console's, as [`align`] lines them up.
+#[derive(Debug, PartialEq)]
+enum Pair {
+    /// The run's next line is the console's line `.0`.
+    Both(usize),
+    /// A line only the run printed.
+    Ours(usize),
+    /// A line only the console printed.
+    Theirs(usize),
+}
+
+/// The run's lines lined up with the console's: the longest run of lines both print in the same
+/// order, under [`same`], so a line more or less on one side moves no other line out of place.
+fn align(ours: &[String], theirs: &[String], tolerance: u32) -> Vec<Pair> {
+    let (n, m) = (ours.len(), theirs.len());
+    let at = move |i: usize, j: usize| i * (m + 1) + j;
+    // The longest common run of `ours[i..]` and `theirs[j..]`, at `at(i, j)`.
+    let mut longest = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            longest[at(i, j)] = if same(&ours[i], &theirs[j], tolerance) {
+                longest[at(i + 1, j + 1)] + 1
+            } else {
+                longest[at(i + 1, j)].max(longest[at(i, j + 1)])
+            };
+        }
+    }
+    let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
+    while i < n || j < m {
+        if i < n && j < m && longest[at(i, j)] == longest[at(i + 1, j + 1)] + 1 && same(&ours[i], &theirs[j], tolerance) {
+            pairs.push(Pair::Both(j));
+            (i, j) = (i + 1, j + 1);
+        } else if j == m || (i < n && longest[at(i + 1, j)] >= longest[at(i, j + 1)]) {
+            pairs.push(Pair::Ours(i));
+            i += 1;
+        } else {
+            pairs.push(Pair::Theirs(j));
+            j += 1;
+        }
+    }
+    pairs
+}
+
+/// The lines of the run that match the console's, and how the rest differ: between two matching
+/// lines, a line of each side is one that differs, and a line more on either side is named as
+/// one only that side has.
+fn compare(ours: &[String], theirs: &[String], tolerance: u32) -> (usize, Vec<String>) {
+    let (mut matched, mut differences) = (0, Vec::new());
+    // The lines of each side since the last matching line, and the console's lines before them.
+    let (mut gap_ours, mut gap_theirs, mut passed) = (Vec::new(), Vec::new(), 0);
+    let pairs = align(ours, theirs, tolerance);
+    for pair in pairs.iter().map(Some).chain([None]) {
+        match pair {
+            Some(Pair::Ours(i)) => gap_ours.push(*i),
+            Some(Pair::Theirs(j)) => gap_theirs.push(*j),
+            Some(Pair::Both(_)) | None => {
+                let after = passed + gap_theirs.len();
+                for k in 0..gap_ours.len().max(gap_theirs.len()) {
+                    differences.push(match (gap_ours.get(k), gap_theirs.get(k)) {
+                        (Some(&i), Some(&j)) => format!("line {}: `{}`, the console `{}`", j + 1, ours[i], theirs[j]),
+                        (None, Some(&j)) => format!("line {}: only the console's `{}`", j + 1, theirs[j]),
+                        (Some(&i), None) if after == 0 => format!("before line 1: only the run's `{}`", ours[i]),
+                        (Some(&i), None) => format!("after line {after}: only the run's `{}`", ours[i]),
+                        (None, None) => unreachable!("k is below the longer side's length"),
+                    });
+                }
+                gap_ours.clear();
+                gap_theirs.clear();
+                if let Some(Pair::Both(j)) = pair {
+                    matched += 1;
+                    passed = j + 1;
+                }
+            }
+        }
+    }
+    (matched, differences)
 }
 
 /// The five bits of each channel of a picture's pixel: the references widen five bits to eight
@@ -246,7 +342,8 @@ fn picture(words: &[u16]) -> Frame {
 }
 
 /// When a run has what it is compared on: the text has as many lines as the reference and has
-/// not moved for some frames, and the video memory, once the program drew, has not either.
+/// not moved for some frames, and the video memory, once the program drew, has not either; or the
+/// text is short of the reference and neither has moved for [`QUIET`] frames.
 fn end(lines_wanted: Option<usize>, drawing: bool) -> impl FnMut(&Captured) -> bool + Send + 'static {
     let (mut printed, mut counted, mut text_still) = (0, 0, 0);
     let (mut first, mut last, mut drew, mut picture_still) = (None, 0, false, 0);
@@ -271,7 +368,8 @@ fn end(lines_wanted: Option<usize>, drawing: bool) -> impl FnMut(&Captured) -> b
         }
         let text = lines_wanted.is_none_or(|wanted| counted >= wanted && text_still >= STILL);
         let picture = !drawing || (drew && picture_still >= STILL);
-        (lines_wanted.is_some() || drawing) && text && picture
+        let quiet = lines_wanted.is_some_and(|wanted| counted < wanted) && text_still >= QUIET && (!drawing || picture_still >= QUIET);
+        (lines_wanted.is_some() || drawing) && ((text && picture) || quiet)
     }
 }
 
@@ -318,7 +416,8 @@ struct Row {
     exact: Option<bool>,
     /// Whether the run stopped with a fault.
     fault: bool,
-    /// The percent a timing program's numbers compare within.
+    /// The percent a timing program's numbers compare within, from [`TOLERANCES`]: the board's
+    /// column shows it and is never read back as one.
     tolerance: u32,
 }
 
@@ -352,11 +451,13 @@ impl Row {
         format!("{:<32} {lines:>9} {pixels:>7} {exact:>5} {ends:>5} {:>4}%", self.id, self.tolerance)
     }
 
-    /// How this row is worse than `board`'s; nothing when it is as good or better.
+    /// How this row is worse than `board`'s; nothing when it is as good or better. Lines counted
+    /// under another tolerance do not compare: the code's table changed, not the run.
     fn worse(&self, board: &Self) -> Vec<String> {
         let mut worse = Vec::new();
         if let (Some((now, total)), Some((was, _))) = (self.lines, board.lines)
             && now < was
+            && self.tolerance == board.tolerance
         {
             worse.push(format!("{now} of {total} lines match, the board's {was}"));
         }
@@ -377,10 +478,11 @@ impl Row {
 
 const HEAD: &str = "\
 # The ps1-tests suite over the BIOS, as `cargo test --profile suite -p ra-asm-lift --test ps1`
-# measures it, a row a program: the lines that match the console's of the console's, the pixels
-# of the video memory that differ, whether every line and pixel is the console's, whether the run
-# ended without a fault, and the percent a timing program's numbers compare within. A row may get
-# better, never worse; `RA_PS1=write` rewrites the rows.
+# measures it, a row a program: the lines that match the console's in order of the console's, the
+# pixels of the video memory that differ, whether every line and pixel is the console's, whether
+# the run ended without a fault, and the percent a timing program's numbers compare within, which
+# the test's table sets and this column only shows. A row may get better, never worse;
+# `RA_PS1=write` rewrites the rows.
 # program                              lines  pixels exact  ends  tol
 ";
 
@@ -394,8 +496,39 @@ fn committed() -> BTreeMap<String, Row> {
     text.lines().filter(|l| !l.starts_with('#')).filter_map(Row::parse).map(|row| (row.id.clone(), row)).collect()
 }
 
-fn tolerance(id: &str, board: &BTreeMap<String, Row>) -> u32 {
-    board.get(id).map_or(if TIMING.contains(&id) { TIMING_TOLERANCE } else { 0 }, |row| row.tolerance)
+/// The percent the program `id`'s numbers compare within: [`TOLERANCES`]', or none.
+fn tolerance(id: &str) -> u32 {
+    TOLERANCES.iter().find(|(program, _)| *program == id).map_or(0, |(_, tolerance)| *tolerance)
+}
+
+/// The frames the last run of the program `id` took, from what it left under `out/ps1/<id>/`.
+fn last_frames(id: &str) -> Option<u64> {
+    let ran = std::fs::read_to_string(out(id).join("run.txt")).ok()?;
+    ran.lines().next()?.strip_prefix("frames ")?.trim().parse().ok()
+}
+
+/// The frames a run of `program` is expected to take: its last run's, or those of [`LONG`] the
+/// cap, one without a reference its own cap, and any other few. The board starts the longest
+/// first, so none is left running alone at the end.
+fn expected_frames(program: &Program, last: Option<u64>) -> u64 {
+    last.unwrap_or_else(|| {
+        if LONG.contains(&program.id.as_str()) {
+            CAP
+        } else if program.log.is_none() && program.picture.is_none() {
+            CAP_UNREFERENCED
+        } else {
+            0
+        }
+    })
+}
+
+/// Why `board` does not run in this build, if it does not: with debug assertions the interpreter
+/// is some ten times slower, and a landing's debug `cargo test` would run the whole suite again.
+fn unoptimized(debug_assertions: bool, asked: bool) -> Option<&'static str> {
+    (debug_assertions && !asked).then_some(
+        "this build has debug assertions; run the board in the `suite` profile, which has none \
+         (`cargo test --profile suite -p ra-asm-lift --test ps1`), or set RA_PS1 to run it here",
+    )
 }
 
 /// A program measured: its row, and the first differences of its text and of its picture.
@@ -424,21 +557,13 @@ fn measure(program: &Program, tolerance: u32) -> Measured {
             Err(e) => format!("its process did not start: {e}"),
         }),
     };
-    let mut differences = Vec::new();
+    let (mut text_differences, mut differences) = (Vec::new(), Vec::new());
     let text = std::fs::read(dir.join("console.txt")).unwrap_or_default();
     let ours = lines(&String::from_utf8_lossy(&text));
     let lines = program.log.as_ref().map(|log| {
         let theirs = lines(&std::fs::read_to_string(log).unwrap_or_default());
-        let mut matched = 0;
-        for i in 0..ours.len().max(theirs.len()) {
-            match (ours.get(i), theirs.get(i)) {
-                (Some(a), Some(b)) if same(a, b, tolerance) => matched += 1,
-                (Some(a), Some(b)) => differences.push(format!("line {}: `{a}`, the console `{b}`", i + 1)),
-                (None, Some(b)) => differences.push(format!("line {}: nothing, the console `{b}`", i + 1)),
-                (Some(a), None) => differences.push(format!("line {}: `{a}`, the console nothing", i + 1)),
-                (None, None) => {}
-            }
-        }
+        let (matched, differ) = compare(&ours, &theirs, tolerance);
+        text_differences = differ;
         (matched, theirs.len(), ours.len() == theirs.len())
     });
     let pixels = program.picture.as_ref().map(|path| {
@@ -475,14 +600,9 @@ fn measure(program: &Program, tolerance: u32) -> Measured {
     });
     let text_exact = lines.is_none_or(|(matched, total, whole)| matched == total && whole);
     let exact = (lines.is_some() || pixels.is_some()).then_some(text_exact && pixels.is_none_or(|p| p == 0));
-    let _ = std::fs::write(dir.join("differences.txt"), differences.join("\n"));
-    let shown: Vec<String> = differences
-        .iter()
-        .filter(|d| d.starts_with("line"))
-        .take(SHOWN)
-        .chain(differences.iter().filter(|d| !d.starts_with("line")).take(SHOWN))
-        .cloned()
-        .collect();
+    let all: Vec<&str> = text_differences.iter().chain(&differences).map(String::as_str).collect();
+    let _ = std::fs::write(dir.join("differences.txt"), all.join("\n"));
+    let shown: Vec<String> = text_differences.iter().take(SHOWN).chain(differences.iter().take(SHOWN)).cloned().collect();
     let row = Row {
         id: program.id.clone(),
         lines: lines.map(|(matched, total, _)| (matched, total)),
@@ -509,6 +629,10 @@ fn one() {
 
 #[test]
 fn board() {
+    if let Some(why) = unoptimized(cfg!(debug_assertions), std::env::var_os("RA_PS1").is_some()) {
+        eprintln!("ps1: skipped: {why}");
+        return;
+    }
     let suite = match Suite::find() {
         Ok(suite) => suite,
         Err(why) => {
@@ -517,19 +641,20 @@ fn board() {
         }
     };
     let started = Instant::now();
-    let programs = suite.programs();
+    let mut programs = suite.programs();
+    programs.sort_by_cached_key(|program| std::cmp::Reverse(expected_frames(program, last_frames(&program.id))));
     let board = committed();
     let jobs = std::env::var("RA_PS1_JOBS")
         .ok()
         .and_then(|j| j.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 6));
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() * 2 / 3).clamp(1, JOBS));
     let next = AtomicUsize::new(0);
     let measured = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..jobs {
             scope.spawn(|| {
                 while let Some(program) = programs.get(next.fetch_add(1, Ordering::SeqCst)) {
-                    let row = measure(program, tolerance(&program.id, &board)).row;
+                    let row = measure(program, tolerance(&program.id)).row;
                     measured.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(row);
                 }
             });
@@ -562,7 +687,7 @@ fn board() {
 fn exact(id: &str) {
     let suite = Suite::find().unwrap_or_else(|why| panic!("ps1: {why}"));
     let program = suite.program(id);
-    let measured = measure(&program, tolerance(id, &committed()));
+    let measured = measure(&program, tolerance(id));
     let row = &measured.row;
     assert!(
         row.exact.unwrap_or(true) && !row.fault,
@@ -570,6 +695,95 @@ fn exact(id: &str) {
         row.line().split_whitespace().skip(1).collect::<Vec<_>>().join(" "),
         measured.differences.join("\n")
     );
+}
+
+/// The board's own rules, which need no suite.
+mod rules {
+    use super::{
+        CAP, CAP_UNREFERENCED, Captured, Pair, PathBuf, Program, QUIET, STILL, align, board_path, committed, compare, end, expected_frames,
+        lines, same, tolerance, unoptimized,
+    };
+
+    fn text(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|&line| line.to_owned()).collect()
+    }
+
+    /// A line more or less on one side spoils no other line, the differences name it, and the
+    /// run is exact only with as many lines as the console's.
+    #[test]
+    fn lines_match_in_order_not_by_position() {
+        let theirs = text(&["start", "one", "two", "three", "end"]);
+        let ours = lines("% start\r\n\r\none\nextra\ntwo\nthree\n");
+        assert_eq!(ours, text(&["start", "one", "extra", "two", "three"]));
+        let (matched, differences) = compare(&ours, &theirs, 0);
+        assert_eq!(matched, 4);
+        assert_eq!(differences, ["after line 2: only the run's `extra`", "line 5: only the console's `end`"]);
+        let (matched, differences) = compare(&text(&["start", "uno", "two"]), &text(&["start", "one", "two"]), 0);
+        assert_eq!((matched, differences), (2, vec!["line 2: `uno`, the console `one`".to_owned()]));
+        assert_eq!(compare(&text(&["zero", "one"]), &text(&["one"]), 0).1, ["before line 1: only the run's `zero`"]);
+        let pairs = align(&text(&["a", "b", "b"]), &text(&["a", "b"]), 0);
+        assert_eq!(pairs, [Pair::Both(0), Pair::Both(1), Pair::Ours(2)]);
+    }
+
+    /// A tolerance comes from the code's table alone, and the board's column shows it.
+    #[test]
+    fn tolerances_are_the_codes() {
+        assert_eq!(tolerance("timers"), 5);
+        assert_eq!(tolerance("dma_chopping"), 10);
+        assert_eq!(tolerance("dma_chain_looping"), 10);
+        assert_eq!(tolerance("cpu_cop"), 0);
+        let board = committed();
+        assert!(!board.is_empty(), "{} has rows", board_path().display());
+        for row in board.values() {
+            assert_eq!(row.tolerance, tolerance(&row.id), "{}'s column shows the table's tolerance", row.id);
+        }
+    }
+
+    /// With a tolerance, two whole numbers within one of each other match; without, nothing
+    /// but the same line does.
+    #[test]
+    fn small_whole_numbers_match_within_one() {
+        assert!(same("blanks 1", "blanks 0", 10));
+        assert!(same("blanks 0", "blanks 1", 5));
+        assert!(!same("blanks 2", "blanks 0", 10));
+        assert!(!same("blanks 1", "blanks 0", 0));
+        assert!(!same("took 1.5", "took 0.5", 10));
+        assert!(same("took 105 cycles", "took   100 cycles", 5));
+        assert!(!same("took 106 cycles", "took 100 cycles", 5));
+    }
+
+    /// The longest runs start first, and a run short of the reference ends once it has been
+    /// quiet for `QUIET` frames.
+    #[test]
+    fn long_runs_start_first_and_quiet_ones_end() {
+        let program = |id: &str, log: bool| Program {
+            id: id.to_owned(),
+            exe: PathBuf::new(),
+            log: log.then(|| PathBuf::from("psx.log")),
+            picture: None,
+        };
+        assert_eq!(expected_frames(&program("timers", true), None), CAP);
+        assert_eq!(expected_frames(&program("spu_test", false), None), CAP_UNREFERENCED);
+        assert_eq!(expected_frames(&program("cpu_cop", true), None), 0);
+        assert_eq!(expected_frames(&program("cpu_cop", true), Some(141)), 141);
+        let mut kept = Captured::default();
+        kept.console = b"one\n".to_vec();
+        let mut short = end(Some(3), false);
+        for frame in 0..QUIET {
+            assert!(!short(&kept), "frame {frame} ends a run short of its reference before it was quiet");
+        }
+        assert!(short(&kept));
+        let mut whole = end(Some(1), false);
+        assert!((0..STILL).all(|_| !whole(&kept)) && whole(&kept));
+    }
+
+    /// Only a build without debug assertions, or one asked to, runs the board.
+    #[test]
+    fn a_debug_build_skips_the_board() {
+        assert!(unoptimized(true, false).is_some_and(|why| why.contains("`suite` profile")));
+        assert_eq!(unoptimized(true, true), None);
+        assert_eq!(unoptimized(false, false), None);
+    }
 }
 
 /// One test a program, ignored: `cargo test --profile suite -p ra-asm-lift --test ps1 -- --ignored

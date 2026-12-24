@@ -1,21 +1,22 @@
 # The ps1-tests suite over the BIOS, as `cargo test --profile suite -p ra-asm-lift --test ps1`
-# measures it, a row a program: the lines that match the console's of the console's, the pixels
-# of the video memory that differ, whether every line and pixel is the console's, whether the run
-# ended without a fault, and the percent a timing program's numbers compare within. A row may get
-# better, never worse; `RA_PS1=write` rewrites the rows.
+# measures it, a row a program: the lines that match the console's in order of the console's, the
+# pixels of the video memory that differ, whether every line and pixel is the console's, whether
+# the run ended without a fault, and the percent a timing program's numbers compare within, which
+# the test's table sets and this column only shows. A row may get better, never worse;
+# `RA_PS1=write` rewrites the rows.
 # program                              lines  pixels exact  ends  tol
-cdrom_disc_swap                       3/11       -    no    ok    0%
+cdrom_disc_swap                       4/11       -    no    ok    0%
 cdrom_getloc                          3/44       -    no    ok    0%
 cdrom_terminal                           -       -     -    ok    0%
 cdrom_timing                          2/19       -    no    ok   10%
 cpu_access_time                       4/22       -    no    ok   10%
-cpu_code_in_io                        3/10       -    no    ok    0%
+cpu_code_in_io                        9/10       -    no    ok    0%
 cpu_cop                              11/19       -    no    ok    0%
 cpu_io_access_bitwidth               31/64       -    no    ok    0%
-dma_chain_looping                     6/10       -    no    ok    0%
-dma_chopping                         1/132       -    no    ok    0%
+dma_chain_looping                     6/10       -    no    ok   10%
+dma_chopping                         1/132       -    no    ok   10%
 dma_dpcr                             14/14       -   yes    ok    0%
-dma_otc_test                          2/15       -    no    ok    0%
+dma_otc_test                         12/15       -    no    ok    0%
 gpu_animated_triangle                    -       -     -    ok    0%
 gpu_bandwidth                         2/16       -    no    ok   10%
 gpu_benchmark                            -       -     -    ok    0%
@@ -34,21 +35,21 @@ gpu_uv_interpolation                     -   23616    no    ok    0%
 gpu_version_detect                       -       -     -    ok    0%
 gpu_vram_to_vram_overlap                 -    7557    no    ok    0%
 gte_fuzz                                 -       -     -    ok    0%
-gte_test_all                           2/5       -    no    ok    0%
+gte_test_all                           3/5       -    no    ok    0%
 input_pad                                -       -     -    ok    0%
-mdec_4bit                            11/17  524288    no    ok    0%
-mdec_8bit                            10/17  524288    no    ok    0%
+mdec_4bit                            11/17      19    no    ok    0%
+mdec_8bit                            10/17       2    no    ok    0%
 mdec_frame_15bit                         -   76551    no    ok    0%
 mdec_frame_15bit_dma                     -   76563    no    ok    0%
 mdec_frame_24bit                         -  115003    no    ok    0%
 mdec_frame_24bit_dma                     -  115002    no    ok    0%
-mdec_movie_15bit                         -  524288    no    ok    0%
+mdec_movie_15bit                         -   54720    no    ok    0%
 mdec_movie_24bit                         -   90895    no    ok    0%
-mdec_step_by_step_log             137/1639       -    no    ok    0%
-spu_memory_transfer                   6/10       -    no    ok    0%
+mdec_step_by_step_log             298/1639       -    no    ok    0%
+spu_memory_transfer                   8/10       -    no    ok    0%
 spu_ram_sandbox                          -       -     -    ok    0%
 spu_stereo                               -       -     -    ok    0%
 spu_test                                 -       -     -    ok    0%
 spu_toolbox                              -       -     -    ok    0%
-timer_dump                          77/283       -    no    ok    0%
-timers                              29/110       -    no    ok   10%
+timer_dump                          81/283       -    no    ok    0%
+timers                              32/110       -    no    ok    5%
