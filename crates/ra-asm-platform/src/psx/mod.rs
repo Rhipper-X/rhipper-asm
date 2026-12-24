@@ -482,6 +482,15 @@ impl Psx {
 
     // endregion
 
+    /// The serial port's internal register (`0x1f80105c`) as it reads: what was written with its
+    /// bytes swapped, five bits of each kept and the top ones set, both by the character length
+    /// in the mode register. psx-spx gives `C0C0h or 8080h` by that length without saying which;
+    /// the eight-bit character, whose top bit alone is no data, is taken as the second.
+    fn sio_internal(&self) -> u16 {
+        let top = if self.sio[0] >> 2 & 3 == 3 { 0x8080 } else { 0xc0c0 };
+        self.sio[2].rotate_right(8) & 0x1f1f | top
+    }
+
     /// The port at `register` as a word, whatever part of it the access reads.
     fn port_read(&mut self, register: u64) -> u32 {
         let offset = register - PORTS;
@@ -498,7 +507,7 @@ impl Psx {
             // The serial port: ready to send, nothing received.
             0x054 => 0x05,
             0x058 => u32::from(self.sio[0]) | u32::from(self.sio[1]) << 16,
-            0x05c => u32::from(self.sio[2]) | u32::from(self.sio[3]) << 16,
+            0x05c => u32::from(self.sio_internal()) | u32::from(self.sio[3]) << 16,
             0x070 => self.i_stat,
             0x074 => self.i_mask,
             0x0f0 => self.dpcr,

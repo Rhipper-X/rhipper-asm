@@ -1613,3 +1613,61 @@ fn psx_unaligned_access_raises_the_address_error() {
     let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
     assert!(wrong.is_empty(), "the unaligned accesses differ from the R3000's on {wrong:?}");
 }
+
+/// A compiler reads a word at an address it knows is no multiple of four with `lwl` and `lwr`,
+/// which raise no address error, so a word read of the serial port's control at `0x1f80105a`
+/// is no faulting load: its upper half is the low half of the word after it, the port's
+/// internal register, which reads back what was written with its bytes swapped, five bits of
+/// each kept and the top two set (with characters shorter than eight bits).
+#[test]
+fn psx_lwl_lwr_of_sio_ctrl_is_no_faulting_load() {
+    use ra_asm_lift::run::{Console, Options};
+    const A1: u32 = 5;
+    const T0: u32 = 8;
+    const S1: u32 = 17;
+    const S5: u32 = 21;
+    const K0: u32 = 26;
+    let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
+    image.loaded = true;
+    assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
+    let main = image.image_base();
+    let mfc0 = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
+
+    // The handler at the RAM's vector: one more in `s5`, and back after the instruction.
+    let handler = [mfc0(K0, 14), i_type(9, S5, S5, 1), i_type(9, K0, K0, 4), r_type(K0, 0, 0, 0, 8), 0x4200_0010];
+    let mut setup = vec![r_type(0, 0, S5, 0, 0x25), i_type(0x0f, 0, T0, 0x8000)];
+    for (k, word) in (0u16..).zip(handler) {
+        setup.extend(want(word));
+        setup.push(i_type(0x2b, T0, WANT, 0x80 + 4 * k));
+    }
+    // `s1` the ports; the serial port's mode, control and internal register cleared.
+    setup.extend([i_type(0x0f, 0, S1, 0x1f80), i_type(0x29, S1, 0, 0x1058), i_type(0x29, S1, 0, 0x105a), i_type(0x29, S1, 0, 0x105c)]);
+    let cases: Vec<Case> = vec![
+        ("the internal register after a zero", vec![i_type(0x25, S1, GOT, 0x105c)], 0xc0c0),
+        // `lwl $11, 3(..)`, `lwr $11, 0(..)` of `0x1f80105a`, as the compiler writes a word's read there.
+        ("lwl and lwr of SIO_CTRL", vec![i_type(0x22, S1, GOT, 0x105d), i_type(0x26, S1, GOT, 0x105a)], 0xc0c0_0000),
+        (
+            "the internal register after 0x1234",
+            vec![i_type(0x0d, 0, A1, 0x1234), i_type(0x29, S1, A1, 0x105c), i_type(0x25, S1, GOT, 0x105c)],
+            0xd4d2,
+        ),
+        ("the exceptions taken", vec![r_type(S5, 0, GOT, 0, 0x25)], 0),
+    ];
+    let program = vfpu_program(&setup, &cases);
+    let bytes: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
+    image.write(main, &bytes).unwrap();
+    image.headers.optional.entry_point = 0;
+    assert_eq!(image.entry_point(), Some(main), "the program is entered at its start");
+
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    lifted.entry = Some(main);
+    let options = Options { console: Some(Console::default()), ..Options::default() };
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options).unwrap();
+    assert_eq!(outcome.stop, None, "the run stopped ({} steps)", outcome.steps);
+    let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
+    assert!(wrong.is_empty(), "the serial port's reads differ from the console's on {wrong:?}");
+}
