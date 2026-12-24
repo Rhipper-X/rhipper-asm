@@ -58,6 +58,12 @@
 
 #include "image.h"
 
+#ifdef RA_PSX
+// A PlayStation program's port: its BIOS calls and the console's memory.
+#define RA_PSX_RUNTIME
+#include "psx.h"
+#endif
+
 #ifdef _WIN32
 // The window adapters below call user32 whether or not the program does: the library comes with
 // the driver, so a link that names only kernel32 still resolves them.
@@ -5330,6 +5336,10 @@ int main(int argc, char **argv) {
 #endif
     ra_argc = argc;
     ra_argv = argv;
+#ifdef RA_PSX
+    // The console's memory is mapped before anything else takes its addresses.
+    if (!ra_psx_start(argc > 1 ? argv[1] : "image.bin")) return 2;
+#endif
 #ifdef RA_STANDALONE
     // The data sections are globals of the program and the imports are linked by name: there is
     // no image to map and nothing to bind.

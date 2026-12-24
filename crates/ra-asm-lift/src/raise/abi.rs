@@ -1015,7 +1015,10 @@ fn infer_from(
             // function it jumps to popped, which `forwards` has its callers ask the runtime.
             // Popping nothing by its signature, it left its caller's stack pointer twelve bytes
             // off at its cookie check.
-            let variadic = !target.is_64() && (fact.stack.argument_address_escapes || fact.stack.dynamic);
+            // One that hands on the address of its home slots (o32) takes the block as well, and
+            // copies it above them, where the words its caller stored stay at their distance.
+            let variadic =
+                !target.is_64() && (fact.stack.argument_address_escapes || fact.stack.dynamic || fact.stack.home_address_escapes);
             // The bytes of arguments the function reads at known places.
             let extent =
                 fact.stack.argument_reads.iter().map(|(&at, &bits)| at + i64::from(bits / 8).max(slot) - first).max().unwrap_or(0).max(0);

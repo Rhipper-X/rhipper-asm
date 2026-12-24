@@ -507,6 +507,11 @@ fn emit(fixture: &Fixture, tag: &str, functions_per_file: usize, dialect: ra_asm
     std::fs::write(dir.join("image.h"), ra_asm_lift::image_header(&image, &analysis, &lifted, Some(&signatures))).unwrap();
     std::fs::write(dir.join("functions.json"), ra_asm_emit::table(&unit.functions, &files, &infos)).unwrap();
     write_resources(&dir, &image);
+    // A PlayStation program reads its own bytes at their addresses in the console's RAM, where the
+    // port's runtime loads them.
+    if image.psx.is_some() {
+        std::fs::write(dir.join("image.bin"), image.mapped()).unwrap();
+    }
     (dir, unit.text(), u32::from(image.pointer_size()) * 8)
 }
 
@@ -776,6 +781,7 @@ fn build_port_as_c(
     // clang compiles each file in its own language by its extension; the driver stays C. The
     // debug information lets a crash report name its function and line. The port, the runtime
     // and the driver build warning-free under the strict flags.
+    let psx = dir.join("image.bin").is_file();
     let mut build = Command::new("clang");
     build.args(["-O1", "-g", "-Wall", "-Wextra", "-Werror"]);
     // A C translation embeds its large data sections (`#embed`, C23), as the port's build compiles
@@ -786,7 +792,13 @@ fn build_port_as_c(
     if cfg!(windows) {
         // A 32-bit program's port keeps its 32-bit pointers: the binary is not large-address-aware.
         build.args(["-gcodeview", "-fuse-ld=lld"]);
-        if bits == 32 {
+        if psx {
+            // A PlayStation program's port maps the console's RAM at 2 GB, past what a binary that
+            // is not large-address-aware reaches: it is linked aware at a fixed low base, and the
+            // driver's cage keeps everything it allocates below 4 GB, where the program's
+            // pointers reach.
+            build.args(["-DRA_PSX", "-Wl,/base:0x400000", "-Wl,/dynamicbase:no"]);
+        } else if bits == 32 {
             build.arg("-Wl,/largeaddressaware:no");
         }
         if dir.join("resources.res").is_file() {
@@ -1120,6 +1132,14 @@ fn classes64_runs_as_rust() {
 #[test]
 fn hello32_runs_as_c() {
     run_oracle("hello32.exe", "hello.txt");
+}
+
+/// The PlayStation's hello program as C: its `printf` is the BIOS's (`runtime/psx.h`), whose fifth
+/// argument the caller leaves on its stack, and the program's absolute addresses are the console's
+/// RAM the driver maps.
+#[test]
+fn hello_psx_runs_as_c() {
+    run_oracle("hello_psx.exe", "hello_psx.txt");
 }
 
 #[test]
