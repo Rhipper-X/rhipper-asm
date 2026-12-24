@@ -138,13 +138,14 @@ endif()
 # a call of the port into code of the image that no lifted function has runs there, over the
 # reference's bytes, which the driver maps at the image's base. At exit the port prints what the
 # engine entered and lists it in build/residual.json. The library is Rust's, built against the
-# DLL C runtime, which the port then takes as well; its system libraries are those of Rust's std.
+# DLL C runtime, which the port then takes as well; its system libraries are those of Rust's std and
+# the sound output of a console's runtime.
 set(RA_RESIDUAL "@RESIDUAL@")
 if(WIN32 AND RA_RESIDUAL)
   target_compile_definitions(@TARGET@ PRIVATE RA_RESIDUAL=1 "RA_RESIDUAL_IMAGE=\"@EXE@\""
     "RA_RESIDUAL_FACTS=\"${CMAKE_CURRENT_SOURCE_DIR}/build/residual.json\"")
   set_property(TARGET @TARGET@ PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
-  target_link_libraries(@TARGET@ PRIVATE "${RA_RESIDUAL}" advapi32 ntdll userenv ws2_32 dbghelp bcrypt synchronization)
+  target_link_libraries(@TARGET@ PRIVATE "${RA_RESIDUAL}" advapi32 ntdll userenv ws2_32 dbghelp bcrypt synchronization winmm)
 endif()
 
 # A 32-bit program keeps its 32-bit pointers in the port: every address of the process must fit

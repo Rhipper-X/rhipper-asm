@@ -1010,7 +1010,7 @@ mod fixtures {
         }
         let (ok, text) = ras(&dir, &["--from", "build"]);
         assert!(ok, "{text}");
-        let expected = std::fs::read_to_string(root().join("testdata/mips/control.txt")).unwrap();
+        let expected = std::fs::read_to_string(root().join("testdata/mips/control.txt")).unwrap().replace("\r\n", "\n");
         let run_log = std::fs::read_to_string(dir.join("build/pipeline/run.log")).unwrap().replace("\r\n", "\n");
         assert!(run_log.contains(expected.trim_end()), "the run log:\n{run_log}");
         let runs = std::fs::read_to_string(dir.join("build/pipeline/runs.jsonl")).unwrap();
