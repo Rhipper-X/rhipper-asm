@@ -32,6 +32,7 @@ use crate::Lifted;
 use crate::raise::abi::{Kind, Signature};
 pub use console::{Console, Native};
 use host::Runtime;
+pub use r3000::loaded as loaded_code;
 pub use r3000::stats as processor_stats;
 pub use ra_asm_platform::host::Capture;
 pub use ra_asm_platform::profile::{

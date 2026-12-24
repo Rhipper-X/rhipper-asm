@@ -81,10 +81,10 @@ pub struct Now {
 /// The entries of a processor's write queue.
 const QUEUE: usize = 4;
 
-/// The hash of an instruction's address in [`Memory`]'s windows: one multiply, as the keys are
-/// the program's own code addresses and a load looks one up.
+/// The hash of an address of the program's code: one multiply, as the program itself has the keys
+/// and a load or a call looks one up.
 #[derive(Default)]
-struct Spread(u64);
+pub struct Spread(u64);
 
 impl std::hash::Hasher for Spread {
     fn finish(&self) -> u64 {

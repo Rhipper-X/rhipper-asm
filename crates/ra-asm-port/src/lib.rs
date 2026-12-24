@@ -267,7 +267,8 @@ The port of a console's program.
   --frame-dir <DIR>   Write each frame there as a PNG (headless)
   --pad <F>:<BUTTONS> Hold these buttons from frame F on (headless): `300:start`, `360:none`
   --wav <FILE>        Write the run's sound there (headless)
-  --entries <FILE>    Write the entries of the functions the run called and had no lift of
+  --entries <FILE>    Write the entries of the functions the run called and had no lift of, and
+                      the code it loaded at run time to the directory <FILE stem>-loaded beside it
   --stats             Say how many instructions ran, how fast and where, as the run ends";
 
 fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
@@ -300,6 +301,13 @@ fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
     }
     out.headless |= out.frames.is_some() || out.frame_dir.is_some();
     Ok(out)
+}
+
+/// The directory beside the `--entries` file the run records the code its program loads into:
+/// the file's name with `-loaded` after its stem.
+fn loaded_dir(entries: &std::path::Path) -> PathBuf {
+    let stem = entries.file_stem().map_or_else(|| "entries".into(), |stem| stem.to_string_lossy());
+    entries.with_file_name(format!("{stem}-loaded"))
 }
 
 /// The sound a headless run kept as a WAV file's bytes: sixteen bits, two channels, at `rate`.
@@ -423,6 +431,10 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var("RA_RUN_STATS", "1") };
     }
+    if let Some(path) = &arguments.entries {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("RA_LOADED_CODE", loaded_dir(path)) };
+    }
     ra_asm_lift::run::phase_sampler();
     let started = std::time::Instant::now();
     let outcome = ra_asm_lift::run::run(&image, &whole.lifted, &whole.signatures, &options)?;
@@ -498,6 +510,10 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         lines
             .extend(ra_asm_lift::run::processor_stats::continued().into_iter().map(|(entry, count)| format!("{entry:08x} {count} jump\n")));
         std::fs::write(path, lines.concat())?;
+        // The code the program loaded into RAM as it ran, a record a content, beside the file.
+        if let Some((dir, added)) = ra_asm_lift::run::loaded_code::finish()? {
+            eprintln!("ra: {added} new programs loaded at run time in {}", dir.display());
+        }
     }
     if let Some(path) = &arguments.wav {
         let kept = kept.lock();

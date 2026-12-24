@@ -1265,9 +1265,8 @@ impl<'a> Runtime<'a> {
             let result = (|| {
                 match self.psx_lifted(vm, target)? {
                     Some(at) => {
-                        let name = vm.name_at(at).unwrap_or_default().to_owned();
                         let link = vm.memory.read_u64(state + 8 * 31)? as u32;
-                        vm.call_named(self, &name, vec![Value::Int(u128::from(state))])?;
+                        vm.call_lifted(self, at, state)?;
                         self.psx_returned(vm, state, link)?;
                     }
                     None => self.r3000_call(vm, state, target)?,

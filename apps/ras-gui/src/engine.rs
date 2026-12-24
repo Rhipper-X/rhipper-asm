@@ -36,6 +36,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 fn quiet(program: &Path) -> Command {
     #[allow(unused_mut)]
     let mut command = Command::new(program);
+    // A port says of the frames that ran late, and what of, as they happen.
+    command.env("RA_SLOW_FRAMES", "1");
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
     command

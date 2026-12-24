@@ -1251,6 +1251,7 @@ impl Platform for Psx {
                 Event::VBlank => {
                     self.frames += 1;
                     gpu::Gpu::trace_frame(self.frames);
+                    crate::profile::frame(self.frames, self.system().0 as f64 / CLOCK as f64);
                     self.blank_at = self.clock.now();
                     self.raise(irq::VBLANK);
                     // A person turns the lid between two frames.

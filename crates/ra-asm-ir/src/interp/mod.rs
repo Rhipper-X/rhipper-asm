@@ -223,7 +223,7 @@ pub struct Vm<'m> {
     /// The index of each block of each function, by id.
     blocks: Vec<Quick<BlockId, usize>>,
     symbols: HashMap<String, u64>,
-    by_address: HashMap<u64, Symbol>,
+    by_address: HashMap<u64, Symbol, std::hash::BuildHasherDefault<memory::Spread>>,
     statics: Bump,
     frames: Bump,
     depth: usize,
@@ -266,7 +266,7 @@ impl<'m> Vm<'m> {
             named,
             blocks,
             symbols: HashMap::new(),
-            by_address: HashMap::new(),
+            by_address: HashMap::default(),
             statics: Bump::default(),
             frames: Bump::default(),
             depth: 0,
@@ -528,6 +528,23 @@ impl<'m> Vm<'m> {
             Some(i) => self.invoke(host, i, &module.functions[i].ty, args),
             None => Err(Stop::fault(format!("no function @{name} to call"))),
         }
+    }
+
+    /// Calls the lifted function at `address` with the machine state at `state`: nothing, when the
+    /// address names no function of the module's. A program over a run calls so thousands of times
+    /// a frame, and compiled code is entered without a list of arguments made.
+    pub fn call_lifted(&mut self, host: &mut dyn Host, address: u64, state: u64) -> Result<(), Stop> {
+        let Some(&Symbol::Function(index)) = self.by_address.get(&address) else {
+            return Err(Stop::fault(format!("a call to {address:#x}, which is no function")));
+        };
+        if !self.trace
+            && let Some(code) = self.natives.get(index).copied().flatten()
+        {
+            self.seen.entered.insert(index);
+            return native::call(self, host, code, state);
+        }
+        let module = self.module;
+        self.invoke(host, index, &module.functions[index].ty, vec![Value::Int(u128::from(state))]).map(|_| ())
     }
 
     /// Calls whatever `address` names with `args`, which the caller typed as `ty`.

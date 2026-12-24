@@ -140,11 +140,16 @@ fn edge_step(dx: i32, dy: i32) -> i64 {
     d / i64::from(dy)
 }
 
-/// Calls `plot` for every pixel of `clip` the triangle `p` covers as the first PlayStation's GPU
-/// walks it: the vertices sorted by row, the edges stepped a row at a time by their slopes in
+/// Calls `plot` for every pixel of `clip` the triangle `p` covers, as [`rows`] gives them.
+pub fn scanlines(p: [(i32, i32); 3], clip: Rect, mut plot: impl FnMut(i32, i32)) {
+    rows(p, clip, |y, from, to| (from..to).for_each(|x| plot(x, y)));
+}
+
+/// Calls `plot` with each row of `clip` the triangle `p` covers, the pixel it starts at and the
+/// one after its last, none empty, as the first PlayStation's GPU walks it: the vertices sorted by row, the edges stepped a row at a time by their slopes in
 /// fixed point, each row from its left edge up to its right one. A half whose leftmost vertex is
 /// at its bottom is walked upward from there, which rounds its edges otherwise.
-pub fn scanlines(p: [(i32, i32); 3], clip: Rect, mut plot: impl FnMut(i32, i32)) {
+pub fn rows(p: [(i32, i32); 3], clip: Rect, mut plot: impl FnMut(i32, i32, i32)) {
     let mut v = p;
     // The leftmost vertex as one bit of three, which follows it through the sort.
     let mut core = 1u32 << leftmost(p);
@@ -173,8 +178,9 @@ pub fn scanlines(p: [(i32, i32); 3], clip: Rect, mut plot: impl FnMut(i32, i32))
         if y < clip.top || y >= clip.bottom {
             return;
         }
-        for x in ((left >> 32) as i32).max(clip.left)..((right >> 32) as i32).min(clip.right) {
-            plot(x, y);
+        let (from, to) = (((left >> 32) as i32).max(clip.left), ((right >> 32) as i32).min(clip.right));
+        if from < to {
+            plot(y, from, to);
         }
     };
     // Each half: the row it starts at, the row it ends before or after, which way it goes, and

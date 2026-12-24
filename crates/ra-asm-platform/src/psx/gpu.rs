@@ -106,10 +106,89 @@ impl Plane {
         Self { origin: p[core], at: ((values[core] as u32) << 24) + (1 << 23), dx: slope(cross(vs, ys)), dy: slope(cross(xs, vs)) }
     }
 
-    fn at(&self, x: i32, y: i32) -> i32 {
+    /// The value at a pixel, whose top eight bits are the attribute's.
+    fn raw(&self, x: i32, y: i32) -> u32 {
         let step = |slope: u32, by: i32| slope.wrapping_mul(by as u32);
-        (self.at.wrapping_add(step(self.dx, x - self.origin.0)).wrapping_add(step(self.dy, y - self.origin.1)) >> 24) as i32
+        self.at.wrapping_add(step(self.dx, x - self.origin.0)).wrapping_add(step(self.dy, y - self.origin.1))
     }
+}
+
+/// Where a primitive's texels come from: the page and the depth of the drawing mode, through the
+/// texture window.
+#[derive(Debug, Clone, Copy)]
+struct Texture {
+    page: (usize, usize),
+    depth: u32,
+    /// The bits of each coordinate the window keeps, and those it sets.
+    keep: [u32; 2],
+    set: [u32; 2],
+}
+
+impl Texture {
+    fn new(mode: u32, window: [u32; 4]) -> Self {
+        Self {
+            page: ((mode & 0xf) as usize * 64, ((mode >> 4) & 1) as usize * 256),
+            depth: (mode >> 7) & 3,
+            keep: [!(window[0] * 8), !(window[1] * 8)],
+            set: [(window[2] & window[0]) * 8, (window[3] & window[1]) * 8],
+        }
+    }
+
+    /// The texel at `uv`, for the two paletted depths through the palette cache.
+    #[inline(always)]
+    fn texel(&self, vram: &[u16; VRAM_WIDTH * VRAM_HEIGHT], palette: &[u16; 256], uv: [i32; 2]) -> u16 {
+        let [u, v] = [0, 1].map(|n| ((uv[n] as u32 & self.keep[n]) | self.set[n]) as usize);
+        let at = |x: usize| vram[((self.page.1 + v) & 0x1ff) * VRAM_WIDTH + ((self.page.0 + x) & 0x3ff)];
+        match self.depth {
+            0 => palette[usize::from((at(u / 4) >> ((u & 3) * 4)) & 0xf)],
+            1 => palette[usize::from((at(u / 2) >> ((u & 1) * 8)) & 0xff)],
+            _ => at(u),
+        }
+    }
+}
+
+/// What a pixel of a primitive stores, but for the mask bit the drawing sets: the texel or the
+/// colour, modulated, dithered and blended with what is `behind` it; none for a clear texel.
+#[inline(always)]
+fn made<const TEXTURED: bool, const BEHIND: bool>(
+    behind: u16,
+    dither: i32,
+    rgb: [i32; 3],
+    texel: u16,
+    shade: Shade,
+    mode: u32,
+) -> Option<u16> {
+    let (mut colour, mut blend, mut mask) = ([0i32; 3], shade.semi, 0);
+    if TEXTURED {
+        if texel == 0 {
+            return None;
+        }
+        mask = texel & 0x8000;
+        blend = shade.semi && mask != 0;
+        for (c, out) in colour.iter_mut().enumerate() {
+            let five = i32::from((texel >> (5 * c)) & 0x1f);
+            // The primitive's colour scales the texel's, 0x80 leaving it as it is.
+            let eight = if shade.raw { five << 3 } else { (five * rgb[c]) >> 4 };
+            *out = (eight + dither).clamp(0, 255) >> 3;
+        }
+    } else {
+        for (c, out) in colour.iter_mut().enumerate() {
+            *out = (rgb[c] + dither).clamp(0, 255) >> 3;
+        }
+    }
+    if BEHIND && blend {
+        for (c, out) in colour.iter_mut().enumerate() {
+            let back = i32::from((behind >> (5 * c)) & 0x1f);
+            *out = match (mode >> 5) & 3 {
+                0 => (back + *out) / 2,
+                1 => back + *out,
+                2 => back - *out,
+                _ => back + *out / 4,
+            }
+            .clamp(0, 31);
+        }
+    }
+    Some((colour[0] | (colour[1] << 5) | (colour[2] << 10)) as u16 | mask)
 }
 
 /// A copy between the processor and the video memory in flight: the rectangle and the pixel the
@@ -657,13 +736,9 @@ impl Gpu {
         let (flip_x, flip_y) = (self.mode & 0x1000 != 0, self.mode & 0x2000 != 0);
         let (first_u, step_u) = if flip_x { (corner.uv[0] | 1, -1) } else { (corner.uv[0], 1) };
         let step_v = if flip_y { -1 } else { 1 };
-        let mut pixels = Vec::new();
         raster::rect(Rect::new(corner.x, corner.y, corner.x + width, corner.y + height), self.area, |x, y, u, v| {
-            pixels.push((x, y, [(first_u + step_u * u) & 0xff, (corner.uv[1] + step_v * v) & 0xff]));
+            self.pixel(x, y, corner.rgb, [(first_u + step_u * u) & 0xff, (corner.uv[1] + step_v * v) & 0xff], shade);
         });
-        for (x, y, uv) in pixels {
-            self.pixel(x, y, corner.rgb, uv, shade);
-        }
     }
 
     fn draw_triangle(&mut self, v: [Vertex; 3], shade: Shade) {
@@ -682,14 +757,66 @@ impl Gpu {
         let plane = |value: fn(&Vertex) -> i32| Plane::new(p, denominator, core, [value(&v[0]), value(&v[1]), value(&v[2])]);
         let rgb = [plane(|v| v.rgb[0]), plane(|v| v.rgb[1]), plane(|v| v.rgb[2])];
         let uv = [plane(|v| v.uv[0]), plane(|v| v.uv[1])];
-        let mut pixels = Vec::new();
-        raster::scanlines(p, self.area, |x, y| {
-            let colour = if shade.shaded { rgb.map(|c| c.at(x, y)) } else { v[0].rgb };
-            let texel = if shade.textured { uv.map(|c| c.at(x, y)) } else { [0, 0] };
-            pixels.push((x, y, colour, texel));
-        });
-        for (x, y, rgb, uv) in pixels {
-            self.pixel(x, y, rgb, uv, shade);
+        raster::rows(p, self.area, |y, from, to| self.row(y, from..to, &rgb, &uv, v[0].rgb, shade));
+    }
+
+    /// A row of a triangle: what [`Self::pixel`] stores for each of its pixels, with what stays
+    /// the same over the row looked at once and the colour and the texel's place stepped.
+    fn row(&mut self, y: i32, xs: std::ops::Range<i32>, rgb: &[Plane; 3], uv: &[Plane; 2], flat: [i32; 3], shade: Shade) {
+        match (shade.textured, shade.shaded, shade.semi || self.check_mask) {
+            (false, false, false) => self.row_of::<false, false, false>(y, xs, rgb, uv, flat, shade),
+            (false, false, true) => self.row_of::<false, false, true>(y, xs, rgb, uv, flat, shade),
+            (false, true, false) => self.row_of::<false, true, false>(y, xs, rgb, uv, flat, shade),
+            (false, true, true) => self.row_of::<false, true, true>(y, xs, rgb, uv, flat, shade),
+            (true, false, false) => self.row_of::<true, false, false>(y, xs, rgb, uv, flat, shade),
+            (true, false, true) => self.row_of::<true, false, true>(y, xs, rgb, uv, flat, shade),
+            (true, true, false) => self.row_of::<true, true, false>(y, xs, rgb, uv, flat, shade),
+            (true, true, true) => self.row_of::<true, true, true>(y, xs, rgb, uv, flat, shade),
+        }
+    }
+
+    /// [`Self::row`] for one kind of primitive: `TEXTURED`, its colour `SHADED`, and with a look
+    /// at the pixel `BEHIND`, which only a blend or the mask's check needs.
+    fn row_of<const TEXTURED: bool, const SHADED: bool, const BEHIND: bool>(
+        &mut self,
+        y: i32,
+        xs: std::ops::Range<i32>,
+        rgb: &[Plane; 3],
+        uv: &[Plane; 2],
+        flat: [i32; 3],
+        shade: Shade,
+    ) {
+        self.drawn += xs.len() as u64;
+        let dithers = if self.mode & 0x200 != 0 && shade.dither { DITHER[(y & 3) as usize] } else { [0; 4] };
+        let source = Texture::new(self.mode, self.window);
+        let (check_mask, set_mask, mode) = (self.check_mask, u16::from(self.set_mask) << 15, self.mode);
+        let palette = &self.palette;
+        let Ok(vram) = <&mut [u16; VRAM_WIDTH * VRAM_HEIGHT]>::try_from(self.vram.as_mut_slice()) else { return };
+        let start = (y as usize & 0x1ff) * VRAM_WIDTH;
+        let mut colours = rgb.map(|plane| plane.raw(xs.start, y));
+        let mut texels = uv.map(|plane| plane.raw(xs.start, y));
+        for x in xs {
+            let colour = if SHADED { colours.map(|c| (c >> 24) as i32) } else { flat };
+            let place = texels.map(|c| (c >> 24) as i32);
+            if SHADED {
+                for (c, plane) in colours.iter_mut().zip(rgb) {
+                    *c = c.wrapping_add(plane.dx);
+                }
+            }
+            if TEXTURED {
+                for (c, plane) in texels.iter_mut().zip(uv) {
+                    *c = c.wrapping_add(plane.dx);
+                }
+            }
+            let at = start + (x as usize & 0x3ff);
+            let behind = if BEHIND { vram[at] } else { 0 };
+            if check_mask && behind & 0x8000 != 0 {
+                continue;
+            }
+            let texel = if TEXTURED { source.texel(vram, palette, place) } else { 0 };
+            if let Some(pixel) = made::<TEXTURED, BEHIND>(behind, dithers[(x & 3) as usize], colour, texel, shade, mode) {
+                vram[at] = pixel | set_mask;
+            }
         }
     }
 
@@ -742,70 +869,26 @@ impl Gpu {
         }
     }
 
-    /// The texel at `uv` of the texture page the drawing mode names, through the texture window
-    /// and, for the two paletted depths, the palette cache.
-    fn texel(&self, uv: [i32; 2]) -> u16 {
-        let through = |v: i32, mask: u32, offset: u32| ((v as u32) & !(mask * 8)) | ((offset & mask) * 8);
-        let u = through(uv[0], self.window[0], self.window[2]) as usize;
-        let v = through(uv[1], self.window[1], self.window[3]) as usize;
-        let (page_x, page_y) = ((self.mode & 0xf) as usize * 64, ((self.mode >> 4) & 1) as usize * 256);
-        let at = |x: usize, y: usize| self.vram[(y & 0x1ff) * VRAM_WIDTH + (x & 0x3ff)];
-        match (self.mode >> 7) & 3 {
-            0 => {
-                let index = (at(page_x + u / 4, page_y + v) >> ((u & 3) * 4)) & 0xf;
-                self.palette[usize::from(index)]
-            }
-            1 => {
-                let index = (at(page_x + u / 2, page_y + v) >> ((u & 1) * 8)) & 0xff;
-                self.palette[usize::from(index)]
-            }
-            _ => at(page_x + u, page_y + v),
-        }
-    }
-
     /// One pixel of a primitive: the texel or the colour, modulated, dithered, blended with what
     /// the video memory holds, and stored under the mask.
     fn pixel(&mut self, x: i32, y: i32, rgb: [i32; 3], uv: [i32; 2], shade: Shade) {
         self.drawn += 1;
+        let Ok(vram) = <&mut [u16; VRAM_WIDTH * VRAM_HEIGHT]>::try_from(self.vram.as_mut_slice()) else { return };
         let at = (y as usize & 0x1ff) * VRAM_WIDTH + (x as usize & 0x3ff);
-        let behind = self.vram[at];
+        let behind = vram[at];
         if self.check_mask && behind & 0x8000 != 0 {
             return;
         }
         let dither = if self.mode & 0x200 != 0 && shade.dither { DITHER[(y & 3) as usize][(x & 3) as usize] } else { 0 };
-        let (mut colour, mut blend, mut mask) = ([0i32; 3], shade.semi, false);
-        if shade.textured {
-            let texel = self.texel(uv);
-            if texel == 0 {
-                return;
-            }
-            mask = texel & 0x8000 != 0;
-            blend = shade.semi && mask;
-            for (c, out) in colour.iter_mut().enumerate() {
-                let five = i32::from((texel >> (5 * c)) & 0x1f);
-                // The primitive's colour scales the texel's, 0x80 leaving it as it is.
-                let eight = if shade.raw { five << 3 } else { (five * rgb[c]) >> 4 };
-                *out = (eight + dither).clamp(0, 255) >> 3;
-            }
+        let pixel = if shade.textured {
+            let texel = Texture::new(self.mode, self.window).texel(vram, &self.palette, uv);
+            made::<true, true>(behind, dither, rgb, texel, shade, self.mode)
         } else {
-            for (c, out) in colour.iter_mut().enumerate() {
-                *out = (rgb[c] + dither).clamp(0, 255) >> 3;
-            }
+            made::<false, true>(behind, dither, rgb, 0, shade, self.mode)
+        };
+        if let Some(pixel) = pixel {
+            vram[at] = pixel | (u16::from(self.set_mask) << 15);
         }
-        if blend {
-            for (c, out) in colour.iter_mut().enumerate() {
-                let back = i32::from((behind >> (5 * c)) & 0x1f);
-                *out = match (self.mode >> 5) & 3 {
-                    0 => (back + *out) / 2,
-                    1 => back + *out,
-                    2 => back - *out,
-                    _ => back + *out / 4,
-                }
-                .clamp(0, 31);
-            }
-        }
-        let pixel = (colour[0] | (colour[1] << 5) | (colour[2] << 10)) as u16;
-        self.vram[at] = pixel | (u16::from(mask || self.set_mask) << 15);
     }
 
     /// The whole video memory as a picture, 1024 by 512: what a person looks at to see where a
@@ -927,6 +1010,61 @@ mod tests {
         assert_eq!((middle & 0x1f, (middle >> 5) & 0x1f), (16, 16), "half red, half green along the top");
         assert_ne!(at(&gpu, 63, 0), 0, "the top row reaches the right vertex's column less one");
         assert_eq!(at(&gpu, 64, 0), 0);
+    }
+
+    /// A triangle's rows store what its pixels one at a time do, whatever the kind of primitive,
+    /// the mode, the texture window and the mask.
+    #[test]
+    fn a_triangles_rows_are_its_pixels() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        let mut filled = Gpu::new();
+        filled.vram.iter_mut().for_each(|word| *word = if next() & 3 == 0 { 0 } else { next() as u16 });
+        filled.palette.iter_mut().for_each(|word| *word = if next() & 7 == 0 { 0 } else { next() as u16 });
+        let (mut rows, mut pixels) = (Gpu::new(), Gpu::new());
+        let mut stored = 0;
+        for _ in 0..600 {
+            let mode = next() & 0x7ff;
+            let window = [next() & 0x1f, next() & 0x1f, next() & 0x1f, next() & 0x1f].map(|w| if next() & 1 == 0 { 0 } else { w });
+            let (set_mask, check_mask) = (next() & 1 != 0, next() & 1 != 0);
+            for gpu in [&mut rows, &mut pixels] {
+                gpu.vram.copy_from_slice(&filled.vram);
+                gpu.palette = filled.palette;
+                (gpu.mode, gpu.window, gpu.set_mask, gpu.check_mask) = (mode, window, set_mask, check_mask);
+                (gpu.area, gpu.drawn) = (Rect::new(16, 8, 300, 200), 0);
+            }
+            let v = [0; 3].map(|_| Vertex {
+                x: (next() % 340) as i32 - 10,
+                y: (next() % 240) as i32 - 10,
+                rgb: [next(), next(), next()].map(|c| (c & 0xff) as i32),
+                uv: [next(), next()].map(|c| (c & 0xff) as i32),
+            });
+            let [textured, raw, semi, shaded, dither] = [0; 5].map(|_| next() & 1 != 0);
+            let shade = Shade { textured, raw, semi, shaded, dither };
+            let p = v.map(|v| (v.x, v.y));
+            let denominator =
+                i64::from(p[1].0 - p[0].0) * i64::from(p[2].1 - p[1].1) - i64::from(p[2].0 - p[1].0) * i64::from(p[1].1 - p[0].1);
+            if denominator == 0 {
+                continue;
+            }
+            rows.draw_triangle(v, shade);
+            let plane = |values: [i32; 3]| Plane::new(p, denominator, raster::leftmost(p), values);
+            let rgb = [0, 1, 2].map(|c| plane(v.map(|v| v.rgb[c])));
+            let uv = [0, 1].map(|c| plane(v.map(|v| v.uv[c])));
+            raster::scanlines(p, pixels.area, |x, y| {
+                let top = |plane: Plane| (plane.raw(x, y) >> 24) as i32;
+                pixels.pixel(x, y, if shaded { rgb.map(top) } else { v[0].rgb }, uv.map(top), shade);
+            });
+            assert_eq!(rows.drawn, pixels.drawn);
+            assert!(rows.vram == pixels.vram, "{shade:?}, mode {mode:#x}, window {window:?}, masks {set_mask} {check_mask}, {v:?}");
+            stored += rows.drawn;
+        }
+        assert!(stored > 100_000, "the triangles have pixels: {stored}");
     }
 
     #[test]

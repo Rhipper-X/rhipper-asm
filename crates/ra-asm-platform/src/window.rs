@@ -441,9 +441,12 @@ impl Video for Shared {
         let now = Instant::now();
         if due > now {
             std::thread::sleep(due - now);
+            crate::profile::waited(now.elapsed());
             window.shown = due;
         } else {
-            window.shown = now;
+            // A late frame's time is made up by the next ones, unless the run is further behind
+            // than a person would not see it hurry.
+            window.shown = due.max(now.checked_sub(window.frame_time * 3).unwrap_or(now));
         }
         true
     }
@@ -484,8 +487,10 @@ impl Audio for Shared {
             }
             window.wave = device;
             window.wave_rate = rate;
-            window.frame_time = Duration::from_nanos(1_000_000_000 * samples.len() as u64 / u64::from(rate));
         }
+        // The samples of a frame last as long as the frame: a program may turn from one television
+        // system to the other.
+        window.frame_time = Duration::from_nanos(1_000_000_000 * samples.len() as u64 / u64::from(rate));
         let size = size_of::<WaveHeader>() as u32;
         // The buffers the device finished are taken back.
         while window.queued.front().is_some_and(|b| b.header.flags & WAVE_DONE != 0) {

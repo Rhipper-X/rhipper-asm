@@ -66,3 +66,67 @@ fn the_stats_count_the_processors_instructions_by_why_each_was_not_compiled() {
     assert_eq!(counts.crossings, [3, 2]);
     assert_eq!(Why::Middle.name(), "entered in the middle");
 }
+
+/// The RAM of a made program that loads two pieces of code at `0x8000_0100` in turn, the second
+/// over the first, and calls into each: with the calls and the continuation it meets, in order.
+fn loads() -> (Vec<u8>, Vec<(Vec<u8>, Vec<(u32, bool)>)>) {
+    let first = vec![0; 0x1000];
+    let piece = |base: u32| {
+        let mut ram = first.clone();
+        for n in 0..16u32 {
+            ram[0x100 + 4 * n as usize..][..4].copy_from_slice(&(base + n).to_le_bytes());
+        }
+        ram
+    };
+    let calls = vec![
+        // The first piece: its entry, a function after it, and the entry again.
+        (piece(0x2408_0000), vec![(0x8000_0100, false), (0x8000_0120, false), (0x8000_0100, false)]),
+        // The second: its entry, and where a context it switched away from goes on.
+        (piece(0x2409_0000), vec![(0x8000_0100, false), (0x8000_0108, true)]),
+    ];
+    (first, calls)
+}
+
+/// A run that meets code the program loaded records it a content a record, with its range, its
+/// bytes and its entries; RAM as the run began records nothing, and a second run over the first's
+/// records adds none.
+#[test]
+fn loaded_code_is_recorded_once_for_each_content() {
+    use super::loaded::{Recorder, written};
+    let dir = std::env::temp_dir().join(format!("ra-loaded-code-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (first, calls) = loads();
+    assert_eq!(written(&first, &calls[0].0, 0x110), Some(0x100..0x140));
+    assert_eq!(written(&first, &calls[0].0, 0x200), None);
+
+    let run = |mut recorder: Recorder| {
+        recorder.meet(&first, 0x8000_0400, false);
+        for (ram, met) in &calls {
+            for &(at, continuation) in met {
+                recorder.meet(ram, at, continuation);
+            }
+        }
+        recorder
+    };
+    let recorder = run(Recorder::new(first.clone()));
+    assert_eq!(recorder.records.len(), 2);
+    for (record, (ram, _)) in recorder.records.iter().zip(&calls) {
+        assert_eq!(record.start, 0x8000_0100);
+        assert_eq!(record.bytes, ram[0x100..0x140]);
+    }
+    assert_eq!(recorder.records[0].entries, BTreeSet::from([0x8000_0100, 0x8000_0120]));
+    assert!(recorder.records[0].continuations.is_empty());
+    assert_eq!(recorder.records[1].entries, BTreeSet::from([0x8000_0100]));
+    assert_eq!(recorder.records[1].continuations, BTreeSet::from([0x8000_0108]));
+    assert_eq!(recorder.write(&dir).unwrap(), 2);
+
+    let again = run(Recorder::read(first.clone(), &dir).unwrap());
+    let by_bytes = |recorder: &Recorder| {
+        let mut records = recorder.records.clone();
+        records.sort_by(|a, b| a.bytes.cmp(&b.bytes));
+        records
+    };
+    assert_eq!(by_bytes(&again), by_bytes(&recorder));
+    assert_eq!(again.write(&dir).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
