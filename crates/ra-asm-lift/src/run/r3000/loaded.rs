@@ -2,7 +2,8 @@
 //! game loads other code at the same addresses for each part of it, which no program the port
 //! was made with has, and the processor runs. A call to an address no lifted function is, in RAM
 //! written since the run began, records the program there: its range, its bytes as they are
-//! when it first runs, and the entries and continuations met in it, one record a content.
+//! when it first runs, and the entries and continuations met in it, one record a program: its
+//! variables, which lie among its code and change as it runs, make no other of it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -14,9 +15,12 @@ const RAM: u32 = 0x8000_0000;
 /// The most bytes a load left as they were that still join the writes on each side of them
 /// into one range: the zeroes and the tables of a program loaded over RAM that held the same.
 const JOIN: usize = 0x400;
-/// The bytes of a record looked at again, at each end and around an address met before:
-/// whether the RAM still holds the record's program there.
-const SAMPLE: usize = 0x100;
+/// The most words of a record looked at to tell whether the RAM holds its program, spread over it.
+const SAMPLES: usize = 64;
+/// The most words of code looked at from an address met on, which end with a return.
+const CODE: usize = 16;
+/// `jr ra`, whose delay slot is a function's last word.
+const RETURN: [u8; 4] = 0x03e0_0008u32.to_le_bytes();
 
 /// The program in RAM at an address the run called, as it was when it first ran.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,14 +39,35 @@ impl Record {
         format!("{:08x}-{:016x}", self.start, fnv(&self.bytes))
     }
 
-    /// Whether `ram` still holds the record's bytes where it was met at `at`, by its two ends
-    /// and the bytes around `at`.
-    fn still(&self, ram: &[u8], at: u32) -> bool {
-        let (from, len) = ((self.start - RAM) as usize, self.bytes.len());
-        let near = at.saturating_sub(self.start) as usize;
-        let windows =
-            [0..len.min(SAMPLE), near.saturating_sub(SAMPLE / 2).min(len)..(near + SAMPLE / 2).min(len), len.saturating_sub(SAMPLE)..len];
-        ram.get(from..from + len).is_some_and(|now| windows.into_iter().all(|w| now[w.clone()] == self.bytes[w]))
+    /// Whether `ram` holds the record's program and the record the code at `at`: the same words
+    /// from there to the return, and over the record three in four of the words looked at, the
+    /// zeroes of both apart. A program's variables change as it runs; another's code differs.
+    fn holds(&self, ram: &[u8], at: u32) -> bool {
+        let Some(near) = at.checked_sub(self.start).map(|near| near as usize & !3).filter(|&near| near + 4 <= self.bytes.len()) else {
+            return false;
+        };
+        let from = (self.start - RAM) as usize;
+        let Some(now) = ram.get(from..from + self.bytes.len()) else { return false };
+        let (was, is) = (self.bytes[near..].chunks_exact(4), now[near..].chunks_exact(4));
+        let mut returned = false;
+        for (was, is) in was.zip(is).take(CODE) {
+            if was != is {
+                return false;
+            }
+            if returned {
+                break;
+            }
+            returned = was == RETURN;
+        }
+        let step = (self.bytes.len() / 4).div_ceil(SAMPLES).max(1);
+        let (mut looked, mut same) = (0, 0);
+        for (was, is) in self.bytes.chunks_exact(4).zip(now.chunks_exact(4)).step_by(step) {
+            if was != [0; 4] || is != [0; 4] {
+                looked += 1;
+                same += usize::from(was == is);
+            }
+        }
+        4 * same >= 3 * looked
     }
 
     /// The record's entries as a file holds them: a line each, `jump` after a continuation.
@@ -137,25 +162,27 @@ impl Recorder {
 
     /// A call came to `at` (a `kseg0` address), or the processor went on there when
     /// `continuation`, and `ram` is the RAM now: the address goes to the record of the program
-    /// there, a new one when no record has the program's range and bytes. Nothing is recorded
+    /// there, a new one when no record holds the program. Nothing is recorded
     /// where the RAM holds what it held as the run began.
     pub fn meet(&mut self, ram: &[u8], at: u32, continuation: bool) {
         let Some(offset) = at.checked_sub(RAM).map(|offset| offset as usize).filter(|&offset| offset + 4 <= ram.len()) else {
             return;
         };
         if let Some(&index) = self.met.get(&(at, continuation))
-            && self.records[index].still(ram, at)
+            && self.records[index].holds(ram, at)
         {
             return;
         }
-        let Some(range) = written(&self.first, ram, offset) else { return };
-        let start = RAM + range.start as u32;
-        let bytes = &ram[range];
-        let index = if let Some(index) = self.records.iter().position(|record| record.start == start && record.bytes == bytes) {
+        let word = offset & !3;
+        if self.first.get(word..word + 4) == ram.get(word..word + 4) {
+            return;
+        }
+        let index = if let Some(index) = self.records.iter().position(|record| record.holds(ram, at)) {
             index
         } else {
-            let record = Record { start, bytes: bytes.to_vec(), entries: BTreeSet::new(), continuations: BTreeSet::new() };
-            self.records.push(record);
+            let Some(range) = written(&self.first, ram, offset) else { return };
+            let start = RAM + range.start as u32;
+            self.records.push(Record { start, bytes: ram[range].to_vec(), entries: BTreeSet::new(), continuations: BTreeSet::new() });
             self.records.len() - 1
         };
         let record = &mut self.records[index];
@@ -260,11 +287,36 @@ mod tests {
         (first, calls)
     }
 
-    /// A run that meets code the program loaded records it a content a record, with its range,
+    /// A program whose variables lie after its code, and change between its calls, is one record;
+    /// a patch of the code called makes another.
+    #[test]
+    fn a_program_that_writes_its_variables_is_one_record() {
+        let first = vec![0; 0x1000];
+        let mut ram = first.clone();
+        for n in 0..64u32 {
+            ram[0x100 + 4 * n as usize..][..4].copy_from_slice(&(0x2408_0000 + n).to_le_bytes());
+        }
+        // The function called returns in its second word; the variable lies right after it.
+        ram[0x104..0x108].copy_from_slice(&0x03e0_0008u32.to_le_bytes());
+        let mut recorder = Recorder::new(first);
+        for count in 1..100u32 {
+            ram[0x10c..0x110].copy_from_slice(&count.to_le_bytes());
+            ram[0x1fc..0x200].copy_from_slice(&count.to_le_bytes());
+            recorder.meet(&ram, 0x8000_0100, false);
+            recorder.meet(&ram, 0x8000_0140, false);
+        }
+        assert_eq!(recorder.records.len(), 1);
+        assert_eq!(recorder.records[0].entries, BTreeSet::from([0x8000_0100, 0x8000_0140]));
+        ram[0x100..0x104].copy_from_slice(&0x2409_0000u32.to_le_bytes());
+        recorder.meet(&ram, 0x8000_0100, false);
+        assert_eq!(recorder.records.len(), 2);
+    }
+
+    /// A run that meets code the program loaded records it a program a record, with its range,
     /// its bytes and its entries; RAM as the run began records nothing, and a second run over the
     /// first's records adds none.
     #[test]
-    fn loaded_code_is_recorded_once_for_each_content() {
+    fn loaded_code_is_recorded_once_for_each_program() {
         let dir = std::env::temp_dir().join(format!("ra-loaded-code-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (first, calls) = loads();
