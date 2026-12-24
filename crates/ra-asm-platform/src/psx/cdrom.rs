@@ -14,6 +14,26 @@ use crate::disc::{Track, address};
 const FIRST: u64 = 20_000;
 const SECOND: u64 = 200_000;
 const SECTOR: u64 = 33_868_800 / 75;
+/// The first answer with a disc in the drive. The console's comes some 24000 to 180000 cycles
+/// after the command, by what the controller is busy with (`cdrom/timing`, psx-spx: 0xc4e1 on
+/// average for Getstat): one time that lies inside every command's range there. Init's first
+/// sets the drive up (psx-spx: 0x13cce on average; `cdrom/timing`: 69456 to 93696).
+const ACKNOWLEDGE_DISC: u64 = 42_000;
+const ACKNOWLEDGE_INIT: u64 = 80_000;
+/// A Pause's second answer while a read goes: some 1.01 million cycles at single speed and 1.04
+/// at double (`cdrom/timing`).
+const PAUSE_READING: u64 = 1_030_000;
+/// A seek: the time the head settles in, then the distance, a whole disc of 72 minutes in a
+/// second. psx-spx has no seek time; the settling is what `cdrom/timing`'s first sectors leave
+/// after a short seek (668488 to 1024016 cycles with the sector), and a seek of forty minutes
+/// still goes after `cdrom/getloc`'s million-step loop.
+const SETTLE: u64 = 400_000;
+const SWEEP: u64 = 33_868_800;
+const DISC: u64 = 72 * 60 * 75;
+/// How long the motor takes to stop once the lid opens and to start once it closes: the console
+/// says it still turns at the first Getstat after an open and not yet at the first after a close
+/// (`cdrom/disc-swap`).
+const SPIN: u64 = 33_868_800;
 
 /// The answers by their interrupt's number.
 const DATA_READY: u8 = 1;
@@ -26,6 +46,7 @@ const ERROR: u8 = 5;
 const MOTOR: u8 = 0x02;
 const OPEN: u8 = 0x10;
 const READING: u8 = 0x20;
+const SEEKING: u8 = 0x40;
 const PLAYING: u8 = 0x80;
 
 /// The mode byte's bits: sound tracks play, a play ends at its track's end, a play reports where
@@ -47,8 +68,19 @@ pub(super) struct Cdrom {
     data: VecDeque<u8>,
     /// The sector the drive read last, which the program asks into the data port.
     sector: Vec<u8>,
-    /// The address, mode and subheader of the data sector read last.
+    /// The address, mode and subheader of the data sector read last, and whether the drive has
+    /// read one since it was powered on.
     header: [u8; 8],
+    header_read: bool,
+    /// The cycles the head still moves for a seek, and whether it reads the header where it lands.
+    seeking: u64,
+    seek_header: bool,
+    /// Whether the lid is open; the status's shell bit, which holds from its opening to a Getstat
+    /// with it closed; whether the motor stands, and the cycles until it follows the lid.
+    lid_open: bool,
+    shell: bool,
+    stopped: bool,
+    spin: Option<u64>,
     enable: u8,
     flag: u8,
     /// The answers still to come: the cycles after the one before, the interrupt, the bytes.
@@ -92,11 +124,47 @@ fn to_bcd(v: u32) -> u8 {
 }
 
 impl Cdrom {
+    /// The status: during a seek its bit alone of the three of what the drive does (psx-spx).
     fn stat(&self) -> u8 {
-        if !self.disc {
+        if !self.disc && !self.shell {
             return OPEN;
         }
-        MOTOR | if self.reading { READING } else { 0 } | if self.playing { PLAYING } else { 0 }
+        let busy = match (self.seeking > 0, self.reading, self.playing) {
+            (true, ..) => SEEKING,
+            (false, reading, playing) => (u8::from(reading) * READING) | (u8::from(playing) * PLAYING),
+        };
+        let motor = if self.stopped { 0 } else { MOTOR };
+        busy | motor | if self.shell { OPEN } else { 0 }
+    }
+
+    /// The cycles from a command to its first answer.
+    fn acknowledge_time(&self, command: u8) -> u64 {
+        match command {
+            0x0a => ACKNOWLEDGE_INIT,
+            _ if self.disc => ACKNOWLEDGE_DISC,
+            _ => FIRST,
+        }
+    }
+
+    /// The lid opened or closed. Opening it ends what the drive does and says so at once, an
+    /// error of 08h with the error bit alone in its status (`cdrom/disc-swap`); the shell bit holds
+    /// from then, and the motor follows the lid a while later.
+    pub(super) fn lid(&mut self, open: bool) {
+        if open == self.lid_open {
+            return;
+        }
+        if crate::tracing() {
+            eprintln!("cdrom: lid {}", if open { "opened" } else { "closed" });
+        }
+        self.lid_open = open;
+        self.spin = Some(SPIN);
+        if open {
+            self.halt();
+            self.seeking = 0;
+            self.shell = true;
+            self.pending.clear();
+            self.answer(0, ERROR, vec![1, 0x08]);
+        }
     }
 
     /// The cycles from one sector to the next at the mode's speed.
@@ -161,11 +229,13 @@ impl Cdrom {
         self.next = None;
     }
 
-    /// The head goes where the last `Setloc` said, when one did since the last read or seek.
-    fn seek(&mut self) {
-        if let Some(target) = self.target.take() {
-            self.position = target;
-        }
+    /// The head goes where the last `Setloc` said, when one did since the last read or seek: the
+    /// cycles it takes, none where it stays.
+    fn seek(&mut self) -> u64 {
+        let Some(target) = self.target.take() else { return 0 };
+        let distance = u64::from(self.position.abs_diff(target));
+        self.position = target;
+        SETTLE + distance * SWEEP / DISC
     }
 
     fn command(&mut self, command: u8) {
@@ -175,23 +245,27 @@ impl Cdrom {
             eprintln!("cdrom: command {command:#04x} {parameters:02x?}");
         }
         let needs_disc = matches!(command, 0x02 | 0x03 | 0x06 | 0x09 | 0x13 | 0x14 | 0x15 | 0x16 | 0x1b | 0x1e);
-        if needs_disc && !self.disc {
-            self.answer(FIRST, ERROR, vec![stat | 1, 0x80]);
+        let ack = self.acknowledge_time(command);
+        if needs_disc && (!self.disc || self.lid_open) {
+            self.answer(ack, ERROR, vec![stat | 1, 0x80]);
             return;
         }
         match command {
-            // Getstat, Mute, Demute.
+            // Getstat, Mute, Demute. Getstat answers with the shell bit as it was, and clears it
+            // for the next once the lid is closed (psx-spx).
             0x01 | 0x0b | 0x0c => {
-                if command != 0x01 {
+                if command == 0x01 {
+                    self.shell &= self.lid_open;
+                } else {
                     self.muted = command == 0x0b;
                 }
-                self.answer(FIRST, ACKNOWLEDGE, vec![stat]);
+                self.answer(ack, ACKNOWLEDGE, vec![stat]);
             }
             // Setloc: minutes, seconds and frames in BCD, from the two seconds of the lead-in.
             0x02 => {
                 let field = |i: usize| parameters.get(i).copied().map_or(0, bcd);
                 self.target = Some(((field(0) * 60 + field(1)) * 75 + field(2)).saturating_sub(150));
-                self.answer(FIRST, ACKNOWLEDGE, vec![stat]);
+                self.answer(ack, ACKNOWLEDGE, vec![stat]);
             }
             // Play: from the track named, or from where the head is; a sector's time apart.
             0x03 => {
@@ -202,48 +276,68 @@ impl Cdrom {
                         self.position =
                             self.tracks.iter().find(|t| u32::from(t.number) == number).or(self.tracks.last()).map_or(0, |t| t.start);
                     }
-                    None => self.seek(),
+                    None => {
+                        self.seek();
+                    }
                 }
                 self.playing = true;
-                self.answer(FIRST, ACKNOWLEDGE, vec![self.stat()]);
-                self.next = Some(FIRST + SECTOR);
+                self.answer(ack, ACKNOWLEDGE, vec![self.stat()]);
+                self.next = Some(ack + SECTOR);
             }
-            // ReadN, ReadS: an acknowledge, then a sector an interrupt until a pause.
+            // ReadN, ReadS: an acknowledge, then after the seek a sector an interrupt until a
+            // pause.
             0x06 | 0x1b => {
                 self.halt();
-                self.seek();
+                let seek = self.seek();
                 self.reading = true;
-                self.answer(FIRST, ACKNOWLEDGE, vec![self.stat()]);
-                self.next = Some(FIRST + self.rate());
-            }
-            // MotorOn, Stop, Pause, Init, SeekL, SeekP, ReadTOC: an acknowledge, then the end.
-            0x07 | 0x08 | 0x09 | 0x0a | 0x15 | 0x16 | 0x1e => {
-                if matches!(command, 0x08 | 0x09 | 0x0a) {
-                    self.halt();
+                self.answer(ack, ACKNOWLEDGE, vec![self.stat()]);
+                if seek > 0 {
+                    self.seeking = ack + seek;
                 }
-                if matches!(command, 0x15 | 0x16) {
+                self.next = Some(ack + seek + self.rate());
+            }
+            // SeekL, SeekP: an acknowledge, then the end once the head is there; SeekL reads the
+            // header of the sector it lands on.
+            0x15 | 0x16 => {
+                self.halt();
+                let seek = self.seek();
+                self.answer(ack, ACKNOWLEDGE, vec![stat]);
+                self.answer(if seek > 0 { seek } else { SECOND }, COMPLETE, vec![self.stat()]);
+                self.seeking = ack + seek;
+                self.seek_header = command == 0x15;
+            }
+            // MotorOn, Stop, Pause, Init, ReadTOC: an acknowledge, then the end; a pause of a
+            // read waits for the sectors under way.
+            0x07 | 0x08 | 0x09 | 0x0a | 0x1e => {
+                let busy = self.reading || self.playing;
+                if matches!(command, 0x08..=0x0a) {
                     self.halt();
-                    self.seek();
+                    self.seeking = 0;
+                }
+                if matches!(command, 0x07 | 0x0a) {
+                    (self.stopped, self.spin) = (false, None);
                 }
                 if command == 0x0a {
                     self.mode = MODE_WHOLE;
                 }
-                self.answer(FIRST, ACKNOWLEDGE, vec![stat]);
-                self.answer(SECOND, COMPLETE, vec![self.stat()]);
+                self.answer(ack, ACKNOWLEDGE, vec![stat]);
+                self.answer(if command == 0x09 && busy { PAUSE_READING } else { SECOND }, COMPLETE, vec![self.stat()]);
             }
             // Setfilter: the file and the channel of the sound sectors that play.
             0x0d => {
                 self.filter = (parameters.first().copied().unwrap_or(0), parameters.get(1).copied().unwrap_or(0));
-                self.answer(FIRST, ACKNOWLEDGE, vec![stat]);
+                self.answer(ack, ACKNOWLEDGE, vec![stat]);
             }
             0x0e => {
                 self.mode = parameters.first().copied().unwrap_or(0);
-                self.answer(FIRST, ACKNOWLEDGE, vec![stat]);
+                self.answer(ack, ACKNOWLEDGE, vec![stat]);
             }
             // Getparam: the mode and the filter.
-            0x0f => self.answer(FIRST, ACKNOWLEDGE, vec![stat, self.mode, 0, self.filter.0, self.filter.1]),
-            // GetlocL: the header of the data sector read last.
-            0x10 => self.answer(FIRST, ACKNOWLEDGE, self.header.to_vec()),
+            0x0f => self.answer(ack, ACKNOWLEDGE, vec![stat, self.mode, 0, self.filter.0, self.filter.1]),
+            // GetlocL: the header of the data sector read last; an error before the drive read
+            // one, and while the head seeks, which reads no header (psx-spx, `cdrom/getloc`).
+            0x10 if !self.header_read || self.seeking > 0 => self.answer(ack, ERROR, vec![stat | 1, 0x80]),
+            0x10 => self.answer(ack, ACKNOWLEDGE, self.header.to_vec()),
             // GetlocP: the track, its index, and the head's place in the track and on the disc.
             0x11 => {
                 let track = self.tracks.iter().rev().find(|t| t.start <= self.position).or(self.tracks.first()).copied();
@@ -251,12 +345,12 @@ impl Cdrom {
                 let within = self.position.saturating_sub(start);
                 let relative = [to_bcd(within / 4500), to_bcd(within / 75 % 60), to_bcd(within % 75)];
                 let absolute = address(self.position);
-                self.answer(FIRST, ACKNOWLEDGE, [&[to_bcd(number), 1][..], &relative, &absolute].concat());
+                self.answer(ack, ACKNOWLEDGE, [&[to_bcd(number), 1][..], &relative, &absolute].concat());
             }
             // GetTN: the first track and the last.
             0x13 => {
                 let (first, last) = (self.tracks.first().map_or(1, |t| t.number), self.tracks.last().map_or(1, |t| t.number));
-                self.answer(FIRST, ACKNOWLEDGE, vec![stat, to_bcd(first.into()), to_bcd(last.into())]);
+                self.answer(ack, ACKNOWLEDGE, vec![stat, to_bcd(first.into()), to_bcd(last.into())]);
             }
             // GetTD: where a track starts, or the lead-out for track zero.
             0x14 => {
@@ -268,9 +362,9 @@ impl Cdrom {
                 match start {
                     Some(start) => {
                         let [minutes, seconds, _] = address(start);
-                        self.answer(FIRST, ACKNOWLEDGE, vec![stat, minutes, seconds]);
+                        self.answer(ack, ACKNOWLEDGE, vec![stat, minutes, seconds]);
                     }
-                    None => self.answer(FIRST, ERROR, vec![stat | 1, 0x10]),
+                    None => self.answer(ack, ERROR, vec![stat | 1, 0x10]),
                 }
             }
             // Test, by its first parameter. 20: the controller's version. 04: count the licence
@@ -278,21 +372,21 @@ impl Cdrom {
             // none where the head is in the program area, which has no such string (a program
             // that finds one there has found a chip that feeds it).
             0x19 => match parameters.first() {
-                Some(0x20) => self.answer(FIRST, ACKNOWLEDGE, vec![0x94, 0x09, 0x19, 0xc0]),
-                Some(0x04) => self.answer(FIRST, ACKNOWLEDGE, vec![stat]),
-                Some(0x05) => self.answer(FIRST, ACKNOWLEDGE, vec![stat, 0, 0]),
-                _ => self.answer(FIRST, ERROR, vec![stat | 1, 0x10]),
+                Some(0x20) => self.answer(ack, ACKNOWLEDGE, vec![0x94, 0x09, 0x19, 0xc0]),
+                Some(0x04) => self.answer(ack, ACKNOWLEDGE, vec![stat]),
+                Some(0x05) => self.answer(ack, ACKNOWLEDGE, vec![stat, 0, 0]),
+                _ => self.answer(ack, ERROR, vec![stat | 1, 0x10]),
             },
             // GetID: a licensed data disc, or none.
             0x1a => {
                 if self.disc {
-                    self.answer(FIRST, ACKNOWLEDGE, vec![stat]);
+                    self.answer(ack, ACKNOWLEDGE, vec![stat]);
                     self.answer(SECOND, COMPLETE, vec![0x02, 0x00, 0x20, 0x00, b'S', b'C', b'E', b'A']);
                 } else {
-                    self.answer(FIRST, ERROR, vec![0x11, 0x80]);
+                    self.answer(ack, ERROR, vec![0x11, 0x80]);
                 }
             }
-            _ => self.answer(FIRST, ERROR, vec![stat | 1, 0x40]),
+            _ => self.answer(ack, ERROR, vec![stat | 1, 0x40]),
         }
     }
 
@@ -303,6 +397,22 @@ impl Cdrom {
         self.wait = self.wait.saturating_sub(cycles);
         if let Some(due) = &mut self.next {
             *due = due.saturating_sub(cycles);
+        }
+        if self.seeking > 0 {
+            self.seeking = self.seeking.saturating_sub(cycles);
+            if self.seeking == 0
+                && std::mem::take(&mut self.seek_header)
+                && let Some(raw) = sector(self.position).filter(|raw| raw.len() >= 20 && raw[..12] == SYNC)
+            {
+                self.header.copy_from_slice(&raw[12..20]);
+                self.header_read = true;
+            }
+        }
+        if let Some(left) = &mut self.spin {
+            *left = left.saturating_sub(cycles);
+            if *left == 0 {
+                (self.stopped, self.spin) = (self.lid_open, None);
+            }
         }
         if self.flag != 0 {
             return false;
@@ -336,6 +446,7 @@ impl Cdrom {
         } else {
             self.header = [raw[12], raw[13], raw[14], raw[15], 0, 0, 0, 0];
         }
+        self.header_read = true;
         // A sound sector of a data track plays when the mode says so, and is none of the
         // program's data: the one of the filter's file and channel, or any.
         if whole && self.mode & MODE_XA != 0 && raw[18] & SUB_AUDIO != 0 {
@@ -444,7 +555,7 @@ mod tests {
     fn a_command_answers_with_its_interrupt_and_waits_for_the_acknowledge() {
         let mut cd = drive();
         cd.write(1, 0x0a);
-        assert!(!cd.advance(FIRST - 1, |_| None));
+        assert!(!cd.advance(ACKNOWLEDGE_INIT - 1, |_| None));
         assert!(cd.advance(1, |_| None), "the acknowledge raises the line");
         cd.write(0, 1);
         assert_eq!(cd.read(3) & 7, ACKNOWLEDGE);
@@ -464,13 +575,16 @@ mod tests {
             cd.write(2, parameter);
         }
         cd.write(1, 0x02);
-        assert!(cd.advance(FIRST, |_| None));
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         acknowledge(&mut cd);
         cd.write(1, 0x06);
-        assert!(cd.advance(FIRST, |_| None));
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         acknowledge(&mut cd);
+        assert_eq!(cd.stat(), MOTOR | SEEKING, "the head seeks before it reads");
+        let seek = SETTLE + 16 * SWEEP / DISC;
+        assert!(!cd.advance(seek + SECTOR - 1, |lba| raw(lba, 8, lba as u8)));
         let mut asked = Vec::new();
-        assert!(cd.advance(SECTOR, |lba| {
+        assert!(cd.advance(1, |lba| {
             asked.push(lba);
             raw(lba, 8, lba as u8)
         }));
@@ -483,9 +597,62 @@ mod tests {
         // The header of the sector read last is what GetlocL answers.
         acknowledge(&mut cd);
         cd.write(1, 0x10);
-        assert!(cd.advance(FIRST, |_| None));
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         let header: Vec<u8> = (0..8).map(|_| cd.read(1)).collect();
         assert_eq!(header, [0x00, 0x02, 0x17, 2, 1, 2, 8, 0]);
+    }
+
+    #[test]
+    fn getlocl_fails_until_a_header_was_read_and_a_seek_reads_one() {
+        let mut cd = drive();
+        cd.write(1, 0x10);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        cd.write(0, 1);
+        assert_eq!(cd.read(3) & 7, ERROR, "no header was read since power on");
+        acknowledge(&mut cd);
+        for parameter in [0x00, 0x02, 0x16] {
+            cd.write(2, parameter);
+        }
+        cd.write(1, 0x02);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        acknowledge(&mut cd);
+        cd.write(1, 0x15);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        acknowledge(&mut cd);
+        let made = |lba| Some(crate::disc::made(lba));
+        assert!(cd.advance(SETTLE + 16 * SWEEP / DISC, made), "the seek completes");
+        acknowledge(&mut cd);
+        cd.write(1, 0x10);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        let header: Vec<u8> = (0..4).map(|_| cd.read(1)).collect();
+        assert_eq!(header, [0x00, 0x02, 0x16, 2], "the header where the head landed");
+    }
+
+    #[test]
+    fn the_lid_breaks_off_with_an_error_and_the_motor_follows_it() {
+        let mut cd = drive();
+        cd.lid(true);
+        assert!(cd.advance(0, |_| None));
+        assert_eq!((cd.read(1), cd.read(1)), (1, 0x08), "the error bit alone");
+        acknowledge(&mut cd);
+        cd.write(1, 0x01);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        assert_eq!(cd.read(1), OPEN | MOTOR, "the motor still turns");
+        acknowledge(&mut cd);
+        assert!(!cd.advance(SPIN, |_| None));
+        cd.write(1, 0x01);
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+        assert_eq!(cd.read(1), OPEN);
+        acknowledge(&mut cd);
+        cd.lid(false);
+        for want in [OPEN, 0] {
+            cd.write(1, 0x01);
+            assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
+            assert_eq!(cd.read(1), want, "a Getstat clears the shell bit for the next");
+            acknowledge(&mut cd);
+        }
+        assert!(!cd.advance(SPIN, |_| None));
+        assert_eq!(cd.stat(), MOTOR);
     }
 
     #[test]
@@ -494,10 +661,10 @@ mod tests {
         // The whole sector, the sound sectors played, at double speed.
         cd.write(2, MODE_WHOLE | MODE_XA | MODE_DOUBLE);
         cd.write(1, 0x0e);
-        assert!(cd.advance(FIRST, |_| None));
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         acknowledge(&mut cd);
         cd.write(1, 0x06);
-        assert!(cd.advance(FIRST, |_| None));
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         acknowledge(&mut cd);
         assert!(!cd.advance(SECTOR / 2, |lba| raw(lba, 0x64, 9)), "a sound sector is none of the program's");
         assert!(cd.advance(SECTOR / 2, |lba| raw(lba, 8, 9)));
@@ -510,12 +677,12 @@ mod tests {
         let mut cd = drive();
         cd.tracks.push(Track { number: 2, audio: true, start: 4500 - 150 });
         cd.write(1, 0x13);
-        assert!(cd.advance(FIRST, |_| None));
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         assert_eq!((cd.read(1), cd.read(1), cd.read(1)), (MOTOR, 1, 2));
         acknowledge(&mut cd);
         cd.write(2, 0x02);
         cd.write(1, 0x14);
-        assert!(cd.advance(FIRST, |_| None));
+        assert!(cd.advance(ACKNOWLEDGE_DISC, |_| None));
         assert_eq!((cd.read(1), cd.read(1), cd.read(1)), (MOTOR, 0x01, 0x00), "track 2 starts at 01:00");
     }
 

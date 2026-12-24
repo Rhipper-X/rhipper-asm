@@ -85,6 +85,25 @@ const UNRECORDED: &[(&str, &[&str])] = &[
     ("gte_test_all", &["Total tests: 1150"]),
     ("spu_memory_transfer", &["pass - testDMAWriteToRamSyncMode0", "pass - testDMAReadToRamSyncMode0"]),
 ];
+/// The lines a program's log has in another wording than the released program prints, by the
+/// program's id: the log's line, the program's and the reason. The log's line is read as the
+/// program's.
+const REWORDED: &[(&str, &str, &str, &str)] =
+    &[("cdrom_disc_swap", "> Disc inserted?", "> Disc detected", "the log is of an earlier build, which printed its last line so")];
+/// The programs that go on past where their log stops, with the reason: the run's lines after as
+/// many as the log has are none of the comparison.
+const PAST_LOG: &[(&str, &str)] =
+    &[("cdrom_disc_swap", "it waits for a disc to be swapped for ever, and its log stops after the first swap")];
+/// The programs that wait for a disc, and the sectors of the program area of the one made for
+/// them ([`Capture::disc`]): a data track as long as the console's disc was, whose lead-out
+/// `cdrom/getloc` finds at 70:25:16.
+const DISCS: &[(&str, u32)] = &[("cdrom_disc_swap", DISC_SECTORS), ("cdrom_getloc", DISC_SECTORS), ("cdrom_timing", DISC_SECTORS)];
+const DISC_SECTORS: u32 = (70 * 60 + 25) * 75 + 16 - 150;
+/// The programs that ask a person to open and close the drive's lid: what each prints to ask, the
+/// frames a person takes to do it, and whether the lid opens. `cdrom/disc-swap` sees the motor still
+/// turn after the lid opened and stand when it closes, so the lid stays open some seconds.
+const LIDS: &[(&str, &[(&str, u64, bool)])] =
+    &[("cdrom_disc_swap", &[("*** Open the shell now ***", 30, true), ("*** Close the shell now ***", 150, false)])];
 /// The programs that stay short of the console for a reason no change of the runtime can reach,
 /// with the reason: what the console's run held that no program sets, or what no public source
 /// has exact. The board writes them under its rows and a failing `exact::` names its program's.
@@ -270,6 +289,11 @@ fn unrecorded(id: &str) -> &'static [&'static str] {
     UNRECORDED.iter().find(|(program, _)| *program == id).map(|&(_, listed)| listed).unwrap_or_default()
 }
 
+/// The line the program `id` prints where its log has `line`, when [`REWORDED`] names one.
+fn reworded(id: &str, line: &str) -> Option<&'static str> {
+    REWORDED.iter().find(|(program, log, ..)| *program == id && *log == line).map(|&(_, _, printed, _)| printed)
+}
+
 /// A run's lines without the first copy of each `listed` line, which its log is too old to have.
 fn recorded(mut ours: Vec<String>, listed: &[&str]) -> Vec<String> {
     for line in listed {
@@ -332,20 +356,97 @@ fn tokens(line: &str) -> Vec<Token> {
 /// one of each other: a percent of a small count is less than one, and the console counts 1, 0,
 /// 1, 0 where a run is regular.
 fn same(ours: &str, theirs: &str, tolerance: u32) -> bool {
+    within(ours, theirs, &[], tolerance)
+}
+
+/// [`same`], with each of the console's numbers standing for the range `spread` gives it, in the
+/// order the line has them ([`spreads`]): a number of the run's matches anywhere in its range,
+/// widened by the tolerance. A number `spread` has no range for stands for itself.
+fn within(ours: &str, theirs: &str, spread: &[(f64, f64)], tolerance: u32) -> bool {
     if ours == theirs {
         return true;
     }
     if tolerance == 0 {
         return false;
     }
+    let slack = f64::from(tolerance) / 100.0;
     let (ours, theirs) = (tokens(ours), tokens(theirs));
+    let mut nth = 0;
     ours.len() == theirs.len()
         && ours.iter().zip(&theirs).all(|pair| match pair {
             (Token::Number(a, a_whole), Token::Number(b, b_whole)) => {
-                (a - b).abs() <= b.abs() * f64::from(tolerance) / 100.0 || (*a_whole && *b_whole && (a - b).abs() <= 1.0)
+                let (least, most) = spread.get(nth).copied().unwrap_or((*b, *b));
+                nth += 1;
+                (least - least.abs() * slack..=most + most.abs() * slack).contains(a) || (*a_whole && *b_whole && (a - b).abs() <= 1.0)
             }
             (a, b) => a == b,
         })
+}
+
+/// The range each number of the console's lines stands for: a time that varies on the console
+/// compares inside its least and most, never one sample of it. A line that prints a measure's
+/// least and most (`min 24024, max 137104, average 45993`) bounds those numbers and the average by
+/// them; a run of such lines alike but for their numbers, a measure the program repeats, bounds
+/// each column by its least and most. Every other number stands for itself: lines alike that print
+/// no least and most are measures of different things, as `dma/chopping`'s are.
+fn spreads(theirs: &[String]) -> Vec<Vec<(f64, f64)>> {
+    // Each line's text, a number's place in it empty, and the numbers.
+    let parsed: Vec<(Vec<Option<String>>, Vec<f64>)> = theirs
+        .iter()
+        .map(|line| {
+            let (mut skeleton, mut numbers) = (Vec::new(), Vec::new());
+            for token in tokens(line) {
+                match token {
+                    Token::Number(n, _) => {
+                        skeleton.push(None);
+                        numbers.push(n);
+                    }
+                    Token::Text(text) => skeleton.push(Some(text)),
+                }
+            }
+            (skeleton, numbers)
+        })
+        .collect();
+    let mut spreads: Vec<Vec<(f64, f64)>> = parsed.iter().map(|(_, numbers)| numbers.iter().map(|&n| (n, n)).collect()).collect();
+    let varies = |skeleton: &[Option<String>]| ["min", "max"].iter().all(|word| skeleton.iter().flatten().any(|text| text == word));
+    let mut start = 0;
+    while start < parsed.len() {
+        let end = (start..parsed.len()).find(|&j| parsed[j].0 != parsed[start].0).unwrap_or(parsed.len());
+        let columns = if varies(&parsed[start].0) { parsed[start].1.len() } else { 0 };
+        for column in 0..columns {
+            let (least, most) = parsed[start..end]
+                .iter()
+                .map(|(_, numbers)| numbers[column])
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(least, most), n| (least.min(n), most.max(n)));
+            for spread in &mut spreads[start..end] {
+                spread[column] = (least, most);
+            }
+        }
+        start = end;
+    }
+    for ((skeleton, _), spread) in parsed.iter().zip(&mut spreads) {
+        // The numbers that follow a word of the measure, by the word.
+        let (mut word, mut nth, mut named) = ("", 0, Vec::new());
+        for token in skeleton {
+            match token {
+                None => {
+                    if matches!(word, "min" | "max" | "average" | "avg") {
+                        named.push((word, nth));
+                    }
+                    nth += 1;
+                }
+                Some(text) if !text.is_empty() && text.chars().all(char::is_alphanumeric) => word = text.as_str(),
+                Some(_) => {}
+            }
+        }
+        let find = |wanted: &str| named.iter().find(|(word, _)| *word == wanted).map(|&(_, nth)| spread[nth]);
+        if let (Some(least), Some(most)) = (find("min"), find("max")) {
+            for &(_, nth) in &named {
+                spread[nth] = (spread[nth].0.min(least.0), spread[nth].1.max(most.1));
+            }
+        }
+    }
+    spreads
 }
 
 /// A run's line and the console's, as [`align`] lines them up.
@@ -364,20 +465,18 @@ enum Pair {
 fn align(ours: &[String], theirs: &[String], tolerance: u32) -> Vec<Pair> {
     let (n, m) = (ours.len(), theirs.len());
     let at = move |i: usize, j: usize| i * (m + 1) + j;
+    let spread = spreads(theirs);
+    let same = |i: usize, j: usize| within(&ours[i], &theirs[j], &spread[j], tolerance);
     // The longest common run of `ours[i..]` and `theirs[j..]`, at `at(i, j)`.
     let mut longest = vec![0u32; (n + 1) * (m + 1)];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            longest[at(i, j)] = if same(&ours[i], &theirs[j], tolerance) {
-                longest[at(i + 1, j + 1)] + 1
-            } else {
-                longest[at(i + 1, j)].max(longest[at(i, j + 1)])
-            };
+            longest[at(i, j)] = if same(i, j) { longest[at(i + 1, j + 1)] + 1 } else { longest[at(i + 1, j)].max(longest[at(i, j + 1)]) };
         }
     }
     let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
     while i < n || j < m {
-        if i < n && j < m && longest[at(i, j)] == longest[at(i + 1, j + 1)] + 1 && same(&ours[i], &theirs[j], tolerance) {
+        if i < n && j < m && longest[at(i, j)] == longest[at(i + 1, j + 1)] + 1 && same(i, j) {
             pairs.push(Pair::Both(j));
             (i, j) = (i + 1, j + 1);
         } else if j == m || (i < n && longest[at(i + 1, j)] >= longest[at(i, j + 1)]) {
@@ -510,7 +609,13 @@ fn end(lines_wanted: Option<usize>, drawing: bool, listed: &'static [&'static st
 fn run_here(suite: &Suite, program: &Program) {
     let wanted = program.log.as_ref().map(|log| lines(&std::fs::read_to_string(log).unwrap_or_default()).len());
     let cap = if wanted.is_some() || program.picture.is_some() { CAP } else { CAP_UNREFERENCED };
-    let capture = Capture::new().limit(cap).keep_video_memory().until(end(wanted, program.picture.is_some(), unrecorded(&program.id)));
+    let mut capture = Capture::new().limit(cap).keep_video_memory().until(end(wanted, program.picture.is_some(), unrecorded(&program.id)));
+    if let Some(&(_, sectors)) = DISCS.iter().find(|(id, _)| *id == program.id) {
+        capture = capture.disc(sectors);
+    }
+    for &(prompt, after, open) in LIDS.iter().filter(|(id, _)| *id == program.id).flat_map(|(_, steps)| *steps) {
+        capture = capture.lid(prompt, after, open);
+    }
     let fault = start(suite, program, &capture).unwrap_or_else(|e| Some(format!("{e:#}")));
     let kept = capture.lock();
     let dir = out(&program.id);
@@ -723,9 +828,15 @@ fn measure(program: &Program, tolerance: u32) -> Measured {
     let decoded = |lines: Vec<String>| {
         if HUNDREDTHS.iter().any(|(id, _)| *id == program.id) { lines.iter().map(|line| hundredths(line)).collect() } else { lines }
     };
-    let ours = decoded(lines(&String::from_utf8_lossy(&text)));
+    let mut ours = decoded(lines(&String::from_utf8_lossy(&text)));
     let lines = program.log.as_ref().map(|log| {
-        let theirs = decoded(lines(&std::fs::read_to_string(log).unwrap_or_default()));
+        let theirs: Vec<String> = decoded(lines(&std::fs::read_to_string(log).unwrap_or_default()))
+            .into_iter()
+            .map(|line| reworded(&program.id, &line).map_or(line, str::to_owned))
+            .collect();
+        if PAST_LOG.iter().any(|(id, _)| *id == program.id) {
+            ours.truncate(theirs.len() + unrecorded(&program.id).len());
+        }
         let (matched, differ, exact) = against(unrecorded(&program.id), ours, &theirs, tolerance);
         text_differences = differ;
         (matched, theirs.len(), exact)
@@ -1013,6 +1124,31 @@ mod rules {
         assert_eq!(compare(&text(&["zero", "one"]), &text(&["one"]), 0).1, ["before line 1: only the run's `zero`"]);
         let pairs = align(&text(&["a", "b", "b"]), &text(&["a", "b"]), 0);
         assert_eq!(pairs, [Pair::Both(0), Pair::Both(1), Pair::Ours(2)]);
+    }
+
+    /// A time the console prints with its least and most, or on lines that repeat such a measure,
+    /// is matched anywhere between them; a number that does not vary stays one number, and so does
+    /// each of lines alike that print no least and most.
+    #[test]
+    fn a_varying_time_matches_between_its_least_and_most() {
+        let theirs = text(&[
+            "CdlNop: min 24024, max 137104, average 45993 over 100 runs",
+            "speed: ack = 50240 ticks, sector = min 400 max 500",
+            "speed: ack = 118112 ticks, sector = min 410 max 490",
+            "window: 1 took 50240 ticks",
+            "window: 2 took 118112 ticks",
+        ]);
+        assert_eq!(compare(&text(&["CdlNop: min 42000, max 42000, average 42000 over 100 runs"]), &theirs[..1], 10).0, 1);
+        assert_eq!(compare(&text(&["CdlNop: min 42000, max 42000, average 42000 over 50 runs"]), &theirs[..1], 10).0, 0);
+        assert_eq!(compare(&text(&["CdlNop: min 20000, max 20000, average 20000 over 100 runs"]), &theirs[..1], 10).0, 0);
+        let speed = "speed: ack = 80000 ticks, sector = min 450 max 450";
+        let ours = text(&[speed, speed, "window: 1 took 80000 ticks", "window: 2 took 118112 ticks"]);
+        let (matched, differences) = compare(&ours, &theirs[1..], 10);
+        assert_eq!(
+            (matched, differences),
+            (3, vec!["line 3: `window: 1 took 80000 ticks`, the console `window: 1 took 50240 ticks`".to_owned()])
+        );
+        assert!(!same("speed: ack = 80000 ticks", "speed: ack = 50240 ticks", 10));
     }
 
     /// A tolerance comes from the code's table alone, and the board's column shows it.

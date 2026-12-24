@@ -412,7 +412,12 @@ impl Machine {
         // A window's run has nowhere else to show the console's text.
         capture.lock().live |= live || console.capture.is_none();
         let mut host = Host::headless(&capture);
-        host.storage = Box::new(Directory::new(console.disc.clone(), console.files.clone()));
+        // A capture with a disc made for the run is the drive itself.
+        let storage: Box<dyn ra_asm_platform::host::Storage> = match &console.capture {
+            Some(capture) if capture.lock().disc.is_some() => Box::new(capture.clone()),
+            _ => Box::new(Directory::new(console.disc.clone(), console.files.clone())),
+        };
+        host.storage = storage;
         if console.capture.is_none() {
             Self::show(&mut host, image);
         }

@@ -63,6 +63,17 @@ pub fn address(lba: u32) -> [u8; 3] {
     [bcd(at / 4500), bcd(at / 75 % 60), bcd(at % 75)]
 }
 
+/// The sector `lba` of a disc made for a run, never read off one: a whole mode 2 data sector,
+/// its sync, its address in the header, a subheader of data and user data of zeros.
+pub fn made(lba: u32) -> Vec<u8> {
+    let mut raw = vec![0u8; RAW];
+    raw[..12].copy_from_slice(&SYNC);
+    raw[12..15].copy_from_slice(&address(lba));
+    raw[15] = 2;
+    raw[16..24].copy_from_slice(&[0, 0, 8, 0, 0, 0, 8, 0]);
+    raw
+}
+
 impl Disc {
     /// The disc the file at `path` is, or is the cue sheet of.
     pub fn open(path: &Path) -> Result<Self, String> {

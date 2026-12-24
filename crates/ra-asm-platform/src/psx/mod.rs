@@ -1154,6 +1154,9 @@ impl Platform for Psx {
                     gpu::Gpu::trace_frame(self.frames);
                     self.blank_at = self.clock.now();
                     self.raise(irq::VBLANK);
+                    // A person turns the lid between two frames.
+                    let open = self.host.storage.shell_open();
+                    self.cdrom.lid(open);
                     let started = crate::profile::start();
                     let samples = std::mem::take(&mut self.spu.out);
                     self.host.audio.play(&samples, spu::RATE);

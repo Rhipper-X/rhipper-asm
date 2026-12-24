@@ -100,6 +100,10 @@ pub trait Storage {
     fn tracks(&mut self) -> (Vec<crate::disc::Track>, u32) {
         (Vec::new(), 0)
     }
+    /// Whether the drive's lid is open now.
+    fn shell_open(&mut self) -> bool {
+        false
+    }
 }
 
 /// The host's side of a runtime.
@@ -157,6 +161,35 @@ pub struct Captured {
     /// test's end, which knows what it waits for.
     #[allow(clippy::type_complexity)]
     pub until: Option<Box<dyn FnMut(&Captured) -> bool + Send>>,
+    /// The sectors of the program area of a disc made for the run ([`crate::disc::made`]), when
+    /// [`Capture::disc`] put one in the drive: the run's storage is then this capture.
+    pub disc: Option<u32>,
+    /// Whether the drive's lid is open, as the lid script left it.
+    pub shell_open: bool,
+    /// The lid script, in order: when the program prints the text, the lid opens or closes the
+    /// frames after; how far the text was searched, and the frame the next turn is due.
+    lid: Vec<(String, u64, bool)>,
+    lid_searched: usize,
+    lid_due: Option<u64>,
+}
+
+impl Captured {
+    /// Turns the lid when the next step of its script is due.
+    fn turn_lid(&mut self) {
+        let Some((prompt, after, open)) = self.lid.first() else { return };
+        if self.lid_due.is_none() {
+            let text = &self.console[self.lid_searched.min(self.console.len())..];
+            if let Some(at) = text.windows(prompt.len()).position(|w| w == prompt.as_bytes()) {
+                self.lid_searched += at + prompt.len();
+                self.lid_due = Some(self.frames + after);
+            }
+        }
+        if self.lid_due.is_some_and(|due| self.frames >= due) {
+            self.shell_open = *open;
+            self.lid.remove(0);
+            self.lid_due = None;
+        }
+    }
 }
 
 impl Capture {
@@ -202,12 +235,53 @@ impl Capture {
         self.lock().until = Some(Box::new(until));
         self
     }
+
+    /// Puts a disc made for the run in the drive, of `sectors` in its program area: one data
+    /// track, each sector with its address ([`crate::disc::made`]).
+    #[must_use]
+    pub fn disc(self, sectors: u32) -> Self {
+        self.lock().disc = Some(sectors);
+        self
+    }
+
+    /// When the program prints `prompt`, as it asks a person to turn the lid, the lid opens (or
+    /// closes) `after` frames later, a person's time; each step once, in the order given.
+    #[must_use]
+    pub fn lid(self, prompt: &str, after: u64, open: bool) -> Self {
+        self.lock().lid.push((prompt.to_owned(), after, open));
+        self
+    }
+}
+
+/// The made disc of [`Capture::disc`]; nothing else of the console's files opens.
+impl Storage for Capture {
+    fn open(&mut self, _name: &str, _write: bool) -> Option<Box<dyn File>> {
+        None
+    }
+
+    fn sector(&mut self, lba: u32) -> Option<Vec<u8>> {
+        self.raw_sector(lba).map(|raw| raw[24..24 + crate::disc::DATA].to_vec())
+    }
+
+    fn raw_sector(&mut self, lba: u32) -> Option<Vec<u8>> {
+        let sectors = self.lock().disc?;
+        (lba < sectors).then(|| crate::disc::made(lba))
+    }
+
+    fn tracks(&mut self) -> (Vec<crate::disc::Track>, u32) {
+        self.lock().disc.map_or((Vec::new(), 0), |sectors| (vec![crate::disc::Track { number: 1, audio: false, start: 0 }], sectors))
+    }
+
+    fn shell_open(&mut self) -> bool {
+        self.lock().shell_open
+    }
 }
 
 impl Video for Capture {
     fn present(&mut self, frame: &Frame) -> bool {
         let mut kept = self.lock();
         kept.frames += 1;
+        kept.turn_lid();
         let number = kept.frames;
         if kept.keep.contains(&number) {
             kept.kept.insert(number, frame.clone());
