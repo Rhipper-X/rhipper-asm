@@ -60,7 +60,6 @@ struct Shade {
     /// The GPU dithers the pixels while the drawing mode asks it to: a line's, a shaded
     /// polygon's and a polygon's whose texels the colour scales, never a rectangle's.
     dither: bool,
-    clut: u16,
 }
 
 /// An attribute of a triangle's vertices as the GPU steps it over the pixels: 8.24 fixed point,
@@ -152,6 +151,12 @@ pub struct Gpu {
     /// A polyline in flight: its command, and the last vertex drawn to.
     polyline: Option<(u8, Vertex)>,
     read_latch: u32,
+    /// The palette cache: the entries the last paletted primitive loaded, and from where and
+    /// whether all 256 of them. A program that rewrites the palette's memory in between still
+    /// draws with these until the place changes, an 8-bit texture needs more than a 4-bit one
+    /// loaded, or `GP0(01h)` clears it.
+    palette: [u16; 256],
+    palette_from: Option<(u16, bool)>,
 }
 
 impl Default for Gpu {
@@ -196,7 +201,32 @@ impl Gpu {
             store: None,
             polyline: None,
             read_latch: 0,
+            palette: [0; 256],
+            palette_from: None,
         }
+    }
+
+    /// Loads the palette at `clut` into the cache for a primitive about to be drawn, unless the
+    /// cache already holds every entry the drawing mode's depth reads; a 15-bit texture leaves
+    /// the cache as it is.
+    fn load_palette(&mut self, clut: u16) {
+        let depth = (self.mode >> 7) & 3;
+        if depth >= 2 {
+            return;
+        }
+        let eight = depth == 1;
+        if let Some((from, all)) = self.palette_from
+            && from == clut
+            && (all || !eight)
+        {
+            return;
+        }
+        let (x, y) = (usize::from(clut & 0x3f) * 16, usize::from((clut >> 6) & 0x1ff));
+        let entries = if eight { 256 } else { 16 };
+        for (i, entry) in self.palette.iter_mut().enumerate().take(entries) {
+            *entry = self.vram[y * VRAM_WIDTH + ((x + i) & 0x3ff)];
+        }
+        self.palette_from = Some((clut, eight));
     }
 
     /// The bits of `bits` a write of the drawing mode takes: the texture disable bit only while
@@ -367,6 +397,7 @@ impl Gpu {
 
     fn draw(&mut self, command: u8, w: &[u32]) {
         match command {
+            0x01 => self.palette_from = None,
             0x02 => self.fill(w[0], w[1], w[2]),
             0x1f => self.interrupt = true,
             0x20..=0x3f => self.polygon(command, w),
@@ -445,7 +476,8 @@ impl Gpu {
         let raw = textured && command & 0x01 != 0;
         // A raw texel is stored as it is, whatever the shading says.
         let dither = if textured { !raw } else { gouraud };
-        let mut shade = Shade { textured, raw, semi: command & 0x02 != 0, shaded: gouraud, dither, clut: 0 };
+        let shade = Shade { textured, raw, semi: command & 0x02 != 0, shaded: gouraud, dither };
+        let mut clut = 0;
         for (i, vertex) in vertices.iter_mut().enumerate().take(count) {
             let rgb = if i == 0 || gouraud {
                 at += 1;
@@ -462,12 +494,15 @@ impl Gpu {
                 0
             };
             match i {
-                0 => shade.clut = (uv >> 16) as u16,
+                0 => clut = (uv >> 16) as u16,
                 // The second vertex's word carries the texture page: the drawing mode takes it.
                 1 if textured => self.mode = (self.mode & !0x9ff) | ((uv >> 16) & self.page_bits(0x9ff)),
                 _ => {}
             }
             *vertex = self.vertex(xy, rgb, uv);
+        }
+        if textured {
+            self.load_palette(clut);
         }
         self.draw_triangle([vertices[0], vertices[1], vertices[2]], shade);
         if quad {
@@ -491,14 +526,10 @@ impl Gpu {
             _ => (16, 16),
         };
         let corner = self.vertex(w[1], rgb_of(w[0]), uv);
-        let shade = Shade {
-            textured,
-            raw: textured && command & 0x01 != 0,
-            semi: command & 0x02 != 0,
-            shaded: false,
-            dither: false,
-            clut: (uv >> 16) as u16,
-        };
+        let shade = Shade { textured, raw: textured && command & 0x01 != 0, semi: command & 0x02 != 0, shaded: false, dither: false };
+        if textured {
+            self.load_palette((uv >> 16) as u16);
+        }
         // The flip bits of `GP0(E1)` turn a rectangle's texture, and no other primitive's: a
         // flipped axis counts its coordinate down, and across from the odd one of its pair.
         let (flip_x, flip_y) = (self.mode & 0x1000 != 0, self.mode & 0x2000 != 0);
@@ -590,22 +621,21 @@ impl Gpu {
     }
 
     /// The texel at `uv` of the texture page the drawing mode names, through the texture window
-    /// and, for the two paletted depths, the lookup table at `clut`.
-    fn texel(&self, uv: [i32; 2], clut: u16) -> u16 {
+    /// and, for the two paletted depths, the palette cache.
+    fn texel(&self, uv: [i32; 2]) -> u16 {
         let through = |v: i32, mask: u32, offset: u32| ((v as u32) & !(mask * 8)) | ((offset & mask) * 8);
         let u = through(uv[0], self.window[0], self.window[2]) as usize;
         let v = through(uv[1], self.window[1], self.window[3]) as usize;
         let (page_x, page_y) = ((self.mode & 0xf) as usize * 64, ((self.mode >> 4) & 1) as usize * 256);
         let at = |x: usize, y: usize| self.vram[(y & 0x1ff) * VRAM_WIDTH + (x & 0x3ff)];
-        let (clut_x, clut_y) = (usize::from(clut & 0x3f) * 16, usize::from((clut >> 6) & 0x1ff));
         match (self.mode >> 7) & 3 {
             0 => {
                 let index = (at(page_x + u / 4, page_y + v) >> ((u & 3) * 4)) & 0xf;
-                at(clut_x + usize::from(index), clut_y)
+                self.palette[usize::from(index)]
             }
             1 => {
                 let index = (at(page_x + u / 2, page_y + v) >> ((u & 1) * 8)) & 0xff;
-                at(clut_x + usize::from(index), clut_y)
+                self.palette[usize::from(index)]
             }
             _ => at(page_x + u, page_y + v),
         }
@@ -622,7 +652,7 @@ impl Gpu {
         let dither = if self.mode & 0x200 != 0 && shade.dither { DITHER[(y & 3) as usize][(x & 3) as usize] } else { 0 };
         let (mut colour, mut blend, mut mask) = ([0i32; 3], shade.semi, false);
         if shade.textured {
-            let texel = self.texel(uv, shade.clut);
+            let texel = self.texel(uv);
             if texel == 0 {
                 return;
             }
@@ -864,6 +894,20 @@ mod tests {
         assert_eq!(at(&gpu, 6, 5), 0, "texel 0 is clear");
         assert_eq!(at(&gpu, 7, 5), 0x03e0);
         assert_eq!(at(&gpu, 8, 5), 0x801f);
+        // Index 1 turns blue in the video memory: the cached palette still draws it red, until
+        // `GP0(01h)` clears the cache.
+        for word in [0xa000_0000, 0x01e0_0000, 0x0001_0002, 0x7c00_0000] {
+            gpu.gp0(word);
+        }
+        for word in [0x6580_8080, 0x0006_0005, clut << 16, 0x0001_0004] {
+            gpu.gp0(word);
+        }
+        assert_eq!(at(&gpu, 5, 6), 0x801f, "the cached palette");
+        gpu.gp0(0x0100_0000);
+        for word in [0x6580_8080, 0x0007_0005, clut << 16, 0x0001_0004] {
+            gpu.gp0(word);
+        }
+        assert_eq!(at(&gpu, 5, 7), 0x7c00, "the palette loaded again");
     }
 
     #[test]
