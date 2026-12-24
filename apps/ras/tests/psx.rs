@@ -29,6 +29,27 @@ fn ras_info_names_the_platform_psx() {
     assert_eq!(json["psx"]["text_size"], 0x800);
 }
 
+/// A PlayStation program's C port has what its build and run read: the program's image as
+/// `ras lift --out` writes it, and the console's runtime `psx.h` beside `rhipper.h` and `driver.c`.
+#[test]
+fn ras_emit_writes_the_console_image_and_runtime() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("psx-emit");
+    let _ = std::fs::remove_dir_all(&root);
+    let (emitted, lifted) = (root.join("emit"), root.join("lift"));
+    ras(&["emit", "--quiet", "--out", emitted.to_str().unwrap()]);
+    ras(&["lift", "--quiet", "--out", lifted.to_str().unwrap()]);
+
+    let image = std::fs::read(emitted.join("image.bin")).expect("ras emit writes image.bin");
+    assert!(!image.is_empty(), "image.bin is empty");
+    assert!(image == std::fs::read(lifted.join("image.bin")).unwrap(), "image.bin is not the image ras lift writes");
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    for name in ["psx.h", "rhipper.h", "driver.c"] {
+        let written = std::fs::read_to_string(emitted.join("runtime").join(name)).unwrap_or_else(|e| panic!("runtime/{name}: {e}"));
+        let ours = std::fs::read_to_string(runtime.join(name)).unwrap();
+        assert!(written.replace("\r\n", "\n") == ours.replace("\r\n", "\n"), "runtime/{name} is not the runtime's");
+    }
+}
+
 /// A function of code a run loaded at `0x80100000`: it calls the program's function at `callee`
 /// with 7 and returns what that gives.
 fn loaded_code(callee: u32) -> Vec<u8> {

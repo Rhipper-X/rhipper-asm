@@ -19,6 +19,8 @@ use crate::annotations::Annotation;
 /// The C runtime, written beside a C or C++ translation; a Rust translation carries its own.
 pub(crate) const RHIPPER_H: &str = include_str!("../../../runtime/rhipper.h");
 pub(crate) const DRIVER_C: &str = include_str!("../../../runtime/driver.c");
+/// The `PlayStation`'s BIOS calls and memory, written beside the C runtime of a `PlayStation` program.
+pub(crate) const PSX_H: &str = include_str!("../../../runtime/psx.h");
 
 /// A translation: the files to write, the functions in them, and what the analysis knows.
 pub(crate) struct Translation {
@@ -222,15 +224,12 @@ pub(crate) fn translate(
         let objects = ra_asm_emit::functions::objects(&infos);
         unit.module_files(&objects).unwrap_or_else(|| unit.files(ra_asm_emit::FUNCTIONS_PER_FILE))
     });
-    Ok(Translation {
-        files,
-        functions: unit.functions,
-        infos,
-        runtime: vec![("runtime/rhipper.h", RHIPPER_H), ("runtime/driver.c", DRIVER_C)],
-        resources,
-        exports,
-        warnings,
-    })
+    let mut runtime = vec![("runtime/rhipper.h", RHIPPER_H), ("runtime/driver.c", DRIVER_C)];
+    // A PlayStation program's port answers its BIOS calls from the console's runtime.
+    if image.platform() == Some("psx") {
+        runtime.push(("runtime/psx.h", PSX_H));
+    }
+    Ok(Translation { files, functions: unit.functions, infos, runtime, resources, exports, warnings })
 }
 
 /// What a call on the platform interface asks the runtime bound for.
@@ -1153,6 +1152,10 @@ pub(crate) fn emit(
             staged("write", || -> Result<()> {
                 std::fs::write(dir.join("image.h"), header.unwrap_or_default())?;
                 std::fs::write(dir.join("functions.json"), translation.table())?;
+                // A console's port maps the program's memory from its image, as `ras lift` writes it.
+                if image.platform() == Some("psx") {
+                    std::fs::write(dir.join("image.bin"), image.mapped())?;
+                }
                 Ok(())
             })?;
             let regenerated = staged("regenerate", || regenerate(dir, &identities.unwrap_or_default(), &translation))?;
