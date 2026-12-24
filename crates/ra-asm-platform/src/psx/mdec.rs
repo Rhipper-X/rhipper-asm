@@ -5,7 +5,9 @@
 //!
 //! A colour macroblock is six blocks, the two halved colour differences and four of brightness,
 //! and decodes to 16 by 16 pixels of 15 or 24 bits; a monochrome one is one block of 8 by 8
-//! pixels of 4 or 8 bits. The decoder here takes a command's data whole before it decodes it.
+//! pixels of 4 or 8 bits. A block decodes as soon as its last word is written, and a block of
+//! brightness is read back as its own 8 by 8 pixels; the DMA channel takes a whole macroblock
+//! line by line.
 
 use std::collections::VecDeque;
 
@@ -44,7 +46,20 @@ pub struct Mdec {
     remaining: u32,
     /// No word came since power-on, when the status's count reads zero rather than none.
     fresh: bool,
+    /// The data of a table command, kept until its last word.
     data: Vec<u8>,
+    /// The halfwords of a decode command not yet a whole block.
+    pending: Vec<u16>,
+    /// The block of a colour macroblock that comes next: 0 and 1 the colour differences,
+    /// 2 to 5 the brightness.
+    stage: usize,
+    /// The colour differences of the macroblock at work.
+    cr: [i16; 64],
+    cb: [i16; 64],
+    /// A block of brightness of the command was decoded: until then the status says block 4.
+    put_out: bool,
+    /// The bytes read since the command began, for where a macroblock starts.
+    served: usize,
     /// The quantization tables of the brightness and of the colour, and the transform's.
     luma: [u8; 64],
     chroma: [u8; 64],
@@ -69,6 +84,12 @@ impl Default for Mdec {
             remaining: 0,
             fresh: true,
             data: Vec::new(),
+            pending: Vec::new(),
+            stage: 0,
+            cr: [0; 64],
+            cb: [0; 64],
+            put_out: false,
+            served: 0,
             luma: [0; 64],
             chroma: [0; 64],
             scale: SCALE.map(u16::cast_signed),
@@ -83,16 +104,34 @@ fn signed10(word: u16) -> i32 {
     (i32::from(word) << 22) >> 22
 }
 
+/// A coefficient `ci` by its quantization `q`, kept with four bits of fraction and half a unit
+/// less toward zero; the first of a block is not divided by eight. A quantization of zero
+/// takes the coefficient twice as it is.
+fn dequantize(ci: i32, q: i32, first: bool) -> i32 {
+    let value = if q == 0 {
+        ci * 32
+    } else {
+        let product = if first { ci * q } else { (ci * q) >> 3 };
+        (product << 4) - 8 * ci.signum()
+    };
+    value.clamp(-0x4000, 0x3fff)
+}
+
 impl Mdec {
     /// The status register: nothing to read, a command at work, the requests the control
-    /// register enabled, the format, and the count of the data words still to come, less one.
+    /// register enabled, the format, the block the decoder is at, and the count of the data
+    /// words still to come, less one.
     pub fn status(&self) -> u32 {
         let busy = self.command != Command::None;
         let mut status = u32::from(self.out.is_empty()) << 31 | u32::from(busy) << 29 | self.format << 23;
         status |= u32::from(self.control & 2 != 0 && self.remaining > 0) << 28;
         status |= u32::from(self.control & 1 != 0 && !self.out.is_empty()) << 27;
-        // The block the decoder is at: the first of brightness between two macroblocks.
-        status |= 4 << 16;
+        // The blocks count 0 to 3 for brightness, 4 and 5 for the colour differences; the
+        // console shows 4 until the command's first block of brightness is out, and always
+        // for a monochrome one.
+        let colour = self.command == Command::Decode && (self.format >> 2) & 3 >= 2;
+        let block = if colour && self.put_out { [4, 5, 0, 1, 2, 3][self.stage] } else { 4 };
+        status |= block << 16;
         if self.fresh { status } else { status | (self.remaining.wrapping_sub(1) & 0xffff) }
     }
 
@@ -101,7 +140,9 @@ impl Mdec {
         if value & (1 << 31) != 0 {
             (self.command, self.format, self.remaining) = (Command::None, 0, 0);
             self.data.clear();
+            self.pending.clear();
             self.out.clear();
+            (self.stage, self.put_out, self.served) = (0, false, 0);
         }
         self.control = (value >> 29) & 3;
     }
@@ -118,19 +159,30 @@ impl Mdec {
                 _ => (Command::None, 0),
             };
             self.data.clear();
+            self.pending.clear();
+            (self.stage, self.put_out, self.served) = (0, false, 0);
             if self.remaining == 0 {
                 self.command = Command::None;
             }
             return;
         }
-        self.data.extend_from_slice(&word.to_le_bytes());
         self.remaining -= 1;
+        if self.command == Command::Decode {
+            self.pending.extend([word as u16, (word >> 16) as u16]);
+            self.decode();
+            if self.remaining == 0 {
+                // A block the data leaves unfinished is never decoded.
+                self.command = Command::None;
+                self.pending.clear();
+            }
+            return;
+        }
+        self.data.extend_from_slice(&word.to_le_bytes());
         if self.remaining > 0 {
             return;
         }
         let data = std::mem::take(&mut self.data);
         match std::mem::replace(&mut self.command, Command::None) {
-            Command::Decode => self.decode(&data),
             Command::Quantization(colour) => {
                 self.luma.copy_from_slice(&data[..64]);
                 if colour {
@@ -142,7 +194,7 @@ impl Mdec {
                     *entry = i16::from_le_bytes([bytes[0], bytes[1]]);
                 }
             }
-            Command::None => {}
+            Command::Decode | Command::None => {}
         }
     }
 
@@ -152,108 +204,127 @@ impl Mdec {
         for byte in &mut bytes {
             *byte = self.out.pop_front().unwrap_or(0);
         }
+        self.served += 4;
         u32::from_le_bytes(bytes)
     }
 
-    /// One block off `words`: its coefficients by the quantization `table` and the block's own
-    /// scale, in their places, through the inverse transform. `None` at the end of the data.
-    fn block(&self, words: &mut impl Iterator<Item = u16>, table: &[u8; 64]) -> Option<[i16; 64]> {
-        let mut first = words.next()?;
-        while first == END {
-            first = words.next()?;
-        }
-        let scale = i32::from(first >> 10);
-        let mut coefficients = [0i32; 64];
-        let mut k = 0;
-        let mut value = signed10(first) * i32::from(table[0]);
-        let mut word = first;
-        loop {
-            // A scale of zero is the block as it is: no table, no reordering.
-            if scale == 0 {
-                value = signed10(word) * 2;
+    /// A word of what was decoded as the DMA channel takes it: a colour macroblock comes line
+    /// by line over its 16 by 16 pixels, where the port gives its four blocks one after another.
+    pub fn read_dma(&mut self) -> u32 {
+        let depth = match (self.format >> 2) & 3 {
+            2 => 3,
+            3 => 2,
+            _ => 0,
+        };
+        let size = depth * 256;
+        if depth != 0 && self.served.is_multiple_of(size) && self.out.len() >= size {
+            let blocks: Vec<u8> = self.out.drain(..size).collect();
+            for pixel in (0..256).rev() {
+                let (x, line) = (pixel % 16, pixel / 16);
+                let at = ((line / 8) * 2 + x / 8) * 64 + (line % 8) * 8 + x % 8;
+                for byte in blocks[at * depth..(at + 1) * depth].iter().rev() {
+                    self.out.push_front(*byte);
+                }
             }
-            let place = if scale == 0 { k } else { usize::from(self.places[k]) };
-            coefficients[place] = value.clamp(-0x400, 0x3ff);
-            let Some(next) = words.next() else { break };
-            word = next;
-            k += usize::from(word >> 10) + 1;
-            if k >= 64 {
-                break;
-            }
-            value = (signed10(word) * i32::from(table[k]) * scale + 4) / 8;
         }
-        Some(self.transform(&coefficients))
+        self.read()
     }
 
-    /// The inverse transform: the table over the columns, then over the rows, and the sum
-    /// rounded to the nine bits a sample has, held to a signed byte.
+    /// The first block of `words`, the end words before it skipped: its coefficients by the
+    /// quantization `table` and the block's own scale, in their places, through the inverse
+    /// transform, and the count of the words it took. A block ends at its end word or at its
+    /// last coefficient; `None` while its words have not all come.
+    fn block(&self, words: &[u16], table: &[u8; 64]) -> Option<([i16; 64], usize)> {
+        let start = words.iter().position(|word| *word != END)?;
+        let first = words[start];
+        let scale = i32::from(first >> 10);
+        // A scale of zero is the block as it is: no table, no reordering.
+        let place = |k: usize| if scale == 0 { k } else { usize::from(self.places[k]) };
+        let mut coefficients = [0i32; 64];
+        coefficients[place(0)] = dequantize(signed10(first), if scale == 0 { 0 } else { i32::from(table[0]) }, true);
+        let mut k = 0;
+        for (i, &word) in words.iter().enumerate().skip(start + 1) {
+            if word != END {
+                k += usize::from(word >> 10) + 1;
+                if k < 64 {
+                    coefficients[place(k)] = dequantize(signed10(word), i32::from(table[k]) * scale, false);
+                }
+            }
+            if word == END || k >= 63 {
+                return Some((self.transform(&coefficients), i + 1));
+            }
+        }
+        None
+    }
+
+    /// The inverse transform: the table, an eighth of what was sent, over the rows and then
+    /// over the columns, each sum rounded off its fifteen bits of fraction; the last cut to the
+    /// nine bits a sample has and held to a signed byte.
     fn transform(&self, block: &[i32; 64]) -> [i16; 64] {
-        let mut columns = [0i64; 64];
-        for x in 0..8 {
-            for y in 0..8 {
-                columns[x + y * 8] = (0..8).map(|u| i64::from(block[u * 8 + x]) * i64::from(self.scale[u * 8 + y])).sum();
+        let table = self.scale.map(|entry| i64::from(entry >> 3));
+        let mut rows = [0i64; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let sum: i64 = (0..8).map(|u| i64::from(block[y * 8 + u]) * table[u * 8 + x]).sum();
+                rows[x + y * 8] = (sum + 0x4000) >> 15;
             }
         }
         let mut out = [0i16; 64];
-        for x in 0..8 {
-            for y in 0..8 {
-                let sum: i64 = (0..8).map(|u| columns[u + y * 8] * i64::from(self.scale[u * 8 + x])).sum();
-                let rounded = ((sum >> 32) + ((sum >> 31) & 1)) as i32;
-                out[x + y * 8] = ((rounded << 23) >> 23).clamp(-128, 127) as i16;
+        for y in 0..8 {
+            for x in 0..8 {
+                let sum: i64 = (0..8).map(|v| rows[x + v * 8] * table[v * 8 + y]).sum();
+                let sample = ((sum + 0x4000) >> 15) as i32;
+                out[x + y * 8] = ((sample << 23) >> 23).clamp(-128, 127) as i16;
             }
         }
         out
     }
 
-    /// Decodes the macroblocks of a command's data into what is read back.
-    fn decode(&mut self, data: &[u8]) {
-        let mut words = data.chunks_exact(2).map(|w| u16::from_le_bytes([w[0], w[1]]));
+    /// Decodes the blocks the command's data holds whole so far into what is read back.
+    fn decode(&mut self) {
         let (depth, signed, mask) = ((self.format >> 2) & 3, self.format & 2 != 0, self.format & 1 != 0);
         let flip = if signed { 0 } else { 0x80 };
-        if depth < 2 {
-            // Monochrome: a block of brightness, a pixel a nibble or a byte.
-            while let Some(block) = self.block(&mut words, &self.luma) {
-                let pixels = block.map(|sample| (sample as u8) ^ flip);
-                if depth == 1 {
-                    self.out.extend(pixels);
-                } else {
-                    self.out.extend(pixels.chunks_exact(2).map(|pair| (pair[0] >> 4) | (pair[1] & 0xf0)));
-                }
-            }
-            return;
-        }
         loop {
-            let Some(cr) = self.block(&mut words, &self.chroma) else { break };
-            let Some(cb) = self.block(&mut words, &self.chroma) else { break };
-            let mut pixels = [[0u8; 3]; 256];
-            let mut whole = true;
-            for quarter in 0..4 {
-                let Some(y) = self.block(&mut words, &self.luma) else {
-                    whole = false;
-                    break;
-                };
-                let (left, top) = ((quarter & 1) * 8, (quarter >> 1) * 8);
-                for row in 0..8 {
-                    for column in 0..8 {
-                        let (x, line) = (left + column, top + row);
-                        let (r, b) = (i32::from(cr[x / 2 + line / 2 * 8]), i32::from(cb[x / 2 + line / 2 * 8]));
-                        let brightness = i32::from(y[column + row * 8]);
-                        let channel = |difference: i32| ((brightness + difference).clamp(-128, 127) as u8) ^ flip;
-                        pixels[x + line * 16] = [channel((359 * r) >> 8), channel((-88 * b - 183 * r) >> 8), channel((454 * b) >> 8)];
-                    }
-                }
-            }
-            if !whole {
-                break;
-            }
-            for [r, g, b] in pixels {
-                if depth == 2 {
-                    self.out.extend([r, g, b]);
+            let table = if depth >= 2 && self.stage < 2 { self.chroma } else { self.luma };
+            let Some((block, used)) = self.block(&self.pending, &table) else { break };
+            self.pending.drain(..used);
+            if depth < 2 {
+                // Monochrome: a block of brightness, a pixel a nibble or a byte.
+                if depth == 1 {
+                    self.out.extend(block.map(|sample| (sample as u8) ^ flip));
                 } else {
-                    let pixel = u16::from(r >> 3) | u16::from(g >> 3) << 5 | u16::from(b >> 3) << 10 | u16::from(mask) << 15;
-                    self.out.extend(pixel.to_le_bytes());
+                    // Four bits are the sample rounded to sixteenths, not its upper half.
+                    let nibbles = block.map(|sample| (((sample + 8) >> 4).clamp(-8, 7) as u8 & 0xf) ^ (flip >> 4));
+                    self.out.extend(nibbles.as_chunks::<2>().0.iter().map(|pair| pair[0] | pair[1] << 4));
+                }
+                continue;
+            }
+            match self.stage {
+                0 => self.cr = block,
+                1 => self.cb = block,
+                stage => {
+                    // A block of brightness is a quarter of the macroblock, given out as it is.
+                    let quarter = stage - 2;
+                    let (left, top) = ((quarter & 1) * 8, (quarter >> 1) * 8);
+                    for row in 0..8 {
+                        for column in 0..8 {
+                            let (x, line) = (left + column, top + row);
+                            let (r, b) = (i32::from(self.cr[x / 2 + line / 2 * 8]), i32::from(self.cb[x / 2 + line / 2 * 8]));
+                            let brightness = i32::from(block[column + row * 8]);
+                            let channel = |difference: i32| ((brightness + difference).clamp(-128, 127) as u8) ^ flip;
+                            let [r, g, b] = [channel((359 * r) >> 8), channel((-88 * b - 183 * r) >> 8), channel((454 * b) >> 8)];
+                            if depth == 2 {
+                                self.out.extend([r, g, b]);
+                            } else {
+                                let pixel = u16::from(r >> 3) | u16::from(g >> 3) << 5 | u16::from(b >> 3) << 10 | u16::from(mask) << 15;
+                                self.out.extend(pixel.to_le_bytes());
+                            }
+                        }
+                    }
+                    self.put_out = true;
                 }
             }
+            self.stage = (self.stage + 1) % 6;
         }
     }
 }
@@ -285,7 +356,7 @@ mod tests {
     fn the_status_counts_the_data_words_down_and_says_what_is_to_read() {
         let mut mdec = Mdec::default();
         mdec.control(1 << 31);
-        assert_eq!(mdec.status(), IDLE | 0xffff);
+        assert_eq!(mdec.status(), IDLE, "no word since power-on: the count reads zero");
         mdec.write(0x4000_0001);
         assert_eq!(mdec.status() & 0x2000_ffff, 0x2000_001f, "busy, thirty-two words to come");
         for _ in 0..32 {
@@ -306,6 +377,17 @@ mod tests {
         // The transform takes an eighth of the first coefficient to every sample.
         assert_eq!(pixels, [8; 64]);
         assert_eq!(mdec.status() >> 31, 1);
+    }
+
+    #[test]
+    fn four_bits_are_the_sample_rounded() {
+        let mut mdec = decoder();
+        // Monochrome at four bits, unsigned: a first coefficient of 192 makes a flat block of 24.
+        mdec.write(0x2000_0001);
+        mdec.write(u32::from(1u16 << 10 | 192) | u32::from(END) << 16);
+        let words: Vec<u32> = (0..8).map(|_| mdec.read()).collect();
+        // 24 is a sixteenth and a half: it rounds to 2, 0xa unsigned, where its upper half is 9.
+        assert_eq!(words, [0xaaaa_aaaa; 8]);
     }
 
     #[test]
@@ -334,5 +416,84 @@ mod tests {
         }
         assert_eq!(mdec.out.len(), 768);
         assert_eq!(mdec.read(), 0x4040_4040);
+    }
+
+    /// The block of ps1-tests' `mdec/8bit`, its brightness quantization table, and the bytes
+    /// the console gives for it unsigned.
+    const HEART: [u8; 128] = [
+        0x1e, 0x04, 0x74, 0x00, 0xbd, 0x00, 0x93, 0x03, 0x24, 0x00, 0x2b, 0x03, 0x15, 0x00, 0xf9, 0x03, 0xe9, 0x03, 0xda, 0x03, 0xee, 0x03,
+        0xfe, 0x03, 0x2b, 0x00, 0x3f, 0x00, 0xc0, 0x03, 0xfe, 0x03, 0xbe, 0x03, 0xfe, 0x03, 0xca, 0x03, 0xfd, 0x03, 0xf3, 0x03, 0xf3, 0x03,
+        0xfd, 0x03, 0x07, 0x00, 0xd7, 0x03, 0x00, 0x00, 0xe0, 0x03, 0xf5, 0x03, 0x05, 0x00, 0x02, 0x00, 0xec, 0x03, 0x07, 0x00, 0x0c, 0x00,
+        0x08, 0x00, 0xfe, 0x03, 0xf7, 0x03, 0xff, 0x03, 0xf9, 0x03, 0x01, 0x00, 0xdd, 0x03, 0xd8, 0x03, 0x09, 0x00, 0x16, 0x00, 0x01, 0x00,
+        0x13, 0x00, 0xca, 0x03, 0x04, 0x00, 0xfa, 0x03, 0xfc, 0x03, 0xfe, 0x03, 0x00, 0x00, 0x09, 0x00, 0x0f, 0x00, 0x06, 0x00, 0xfe, 0x03,
+        0xfc, 0x03, 0xf2, 0x03, 0xfa, 0x03, 0xf6, 0x03, 0x08, 0x00, 0xfa, 0x03, 0x15, 0x00, 0x01, 0x00, 0xf5, 0x03,
+    ];
+    const HEART_QUANTIZATION: [u8; 64] = [
+        0x02, 0x10, 0x10, 0x13, 0x10, 0x13, 0x16, 0x16, 0x16, 0x16, 0x16, 0x16, 0x1a, 0x18, 0x1a, 0x1b, 0x1b, 0x1b, 0x1a, 0x1a, 0x1a, 0x1a,
+        0x1b, 0x1b, 0x1b, 0x1d, 0x1d, 0x1d, 0x22, 0x22, 0x22, 0x1d, 0x1d, 0x1d, 0x1b, 0x1b, 0x1d, 0x1d, 0x20, 0x20, 0x22, 0x22, 0x25, 0x26,
+        0x25, 0x23, 0x23, 0x22, 0x23, 0x26, 0x26, 0x28, 0x28, 0x28, 0x30, 0x30, 0x2e, 0x2e, 0x38, 0x38, 0x3a, 0x45, 0x45, 0x53,
+    ];
+    const HEART_CONSOLE: [u8; 64] = [
+        0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x04, 0x00, 0xc9, 0xec, 0xef, 0xed, 0xef, 0xfc, 0xf2, 0x00, 0xd5, 0xdb, 0xfa, 0xe8, 0xfe, 0xe8,
+        0xff, 0x00, 0xb7, 0xf3, 0xec, 0xef, 0xeb, 0xff, 0xe3, 0x00, 0x00, 0xfb, 0xff, 0xf5, 0xf2, 0xff, 0x03, 0x00, 0x00, 0x05, 0xff, 0xfc,
+        0xff, 0x08, 0x1a, 0x00, 0x0f, 0x28, 0x1e, 0xff, 0x05, 0x2a, 0x23, 0x00, 0x10, 0x38, 0x40, 0x29, 0x32, 0x32, 0x16, 0x0f,
+    ];
+
+    #[test]
+    fn a_block_of_a_program_decodes_within_a_unit_of_the_console() {
+        let mut mdec = decoder();
+        mdec.write(0x4000_0000);
+        for quad in HEART_QUANTIZATION.chunks_exact(4) {
+            mdec.write(u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]));
+        }
+        // Monochrome at eight bits, unsigned, by thirty-two words; the block ends at its last
+        // coefficient, with no end word.
+        mdec.write(0x2800_0020);
+        for quad in HEART.chunks_exact(4) {
+            mdec.write(u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]));
+        }
+        let pixels: Vec<u8> = (0..16).flat_map(|_| mdec.read().to_le_bytes()).collect();
+        let same = pixels.iter().zip(HEART_CONSOLE).filter(|(ours, console)| **ours == *console).count();
+        let worst = pixels.iter().zip(HEART_CONSOLE).map(|(ours, console)| ours.abs_diff(console)).max();
+        assert!(same >= 55, "{same} of 64 bytes are the console's: {pixels:02x?}");
+        assert!(worst <= Some(2), "a byte is {worst:?} away from the console's: {pixels:02x?}");
+    }
+
+    #[test]
+    fn the_status_follows_a_colour_macroblock_written_word_by_word() {
+        let mut mdec = decoder();
+        mdec.control(0x6000_0000);
+        // Fifteen bits, unsigned: no colour difference, the first block of brightness at the
+        // middle, the other three an eighth of 64 above it.
+        let blocks: Vec<u16> = [0u16, 0, 0, 64, 64, 64].iter().flat_map(|dc| [1 << 10 | *dc, END]).collect();
+        let words: Vec<u32> = blocks.chunks_exact(2).map(|pair| u32::from(pair[0]) | u32::from(pair[1]) << 16).collect();
+        mdec.write(0x3800_0006);
+        // Nothing out, busy, data wanted, fifteen bits, block 4, five words to come after one.
+        assert_eq!(mdec.status(), 0xb604_0005);
+        mdec.write(words[0]);
+        mdec.write(words[1]);
+        assert_eq!(mdec.status(), 0xb604_0003, "the colour differences put nothing out");
+        mdec.write(words[2]);
+        assert_eq!(mdec.status(), 0x3e01_0002, "the first block of brightness is out, the second is next");
+        mdec.write(words[3]);
+        mdec.write(words[4]);
+        assert_eq!(mdec.status(), 0x3e03_0000);
+        mdec.write(words[5]);
+        assert_eq!(mdec.status(), 0x0e04_ffff, "done, the macroblock to read");
+        // The port gives the blocks one after another, the DMA channel the lines of the macroblock.
+        let (middle, above) = (16 * 0x421u32, 17 * 0x421u32);
+        let port: Vec<u32> = (0..128).map(|_| mdec.read()).collect();
+        assert_eq!(mdec.status(), 0x8604_ffff);
+        assert_eq!(port[..32], [middle | middle << 16; 32]);
+        assert_eq!(port[32..], [above | above << 16; 96]);
+        mdec.write(0x3800_0006);
+        for word in &words {
+            mdec.write(*word);
+        }
+        let dma: Vec<u32> = (0..128).map(|_| mdec.read_dma()).collect();
+        for line in dma.chunks_exact(8).take(8) {
+            assert_eq!(line, [[middle | middle << 16; 4], [above | above << 16; 4]].concat());
+        }
+        assert_eq!(dma[64..], [above | above << 16; 64]);
     }
 }

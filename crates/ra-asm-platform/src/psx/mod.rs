@@ -371,7 +371,7 @@ impl Psx {
                     if channel == 0 {
                         self.mdec.write(memory.u32(Self::ram(address)));
                     } else {
-                        memory.set_u32(Self::ram(address), self.mdec.read());
+                        memory.set_u32(Self::ram(address), self.mdec.read_dma());
                     }
                     address = address.wrapping_add(step);
                 }
