@@ -1671,3 +1671,99 @@ fn psx_lwl_lwr_of_sio_ctrl_is_no_faulting_load() {
     let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
     assert!(wrong.is_empty(), "the serial port's reads differ from the console's on {wrong:?}");
 }
+
+/// The sampling loop of a program that times itself, as `timers` does, at `at`: a function that
+/// reads the halfword register at `a0` into `t1`, then at `at + 12` the sampler, which reads it
+/// once and then `SAMPLES` times more, a call each, and leaves in `$11` the last read less the
+/// first.
+fn sampler(at: u64) -> Vec<u32> {
+    const A0: u32 = 4;
+    const T1: u32 = 9;
+    const S2: u32 = 18;
+    const S3: u32 = 19;
+    const S4: u32 = 20;
+    let jal = 0x0c00_0000 | ((at as u32 >> 2) & 0x03ff_ffff);
+    vec![
+        i_type(0x25, A0, T1, 0),
+        r_type(31, 0, 0, 0, 8),
+        i_type(0x0c, T1, T1, 0xffff),
+        r_type(31, 0, S4, 0, 0x25),
+        i_type(0x0d, 0, S2, SAMPLES),
+        jal,
+        0,
+        r_type(T1, 0, S3, 0, 0x25),
+        // The loop: the call and its slot, the count and the branch back with its slot.
+        jal,
+        0,
+        i_type(9, S2, S2, 0xffff),
+        i_type(5, S2, 0, 0xfffc),
+        0,
+        r_type(T1, S3, GOT, 0, 0x23),
+        r_type(S4, 0, 31, 0, 0x25),
+        r_type(31, 0, 0, 0, 8),
+        0,
+    ]
+}
+
+/// The reads of [`sampler`]'s loop.
+const SAMPLES: u16 = 8;
+
+/// A loop that reads a timer costs the console its instructions, a cycle each from the cache, and
+/// each read of the timer the two cycles more its bus takes (`cpu/access-time`); a `jal` is one
+/// instruction though its delay slot runs before its call. Between the first read and the last,
+/// the sampler runs three instructions after the first read, then each of its reads the call, the
+/// slot and the load, and each read but the last the return, its slot and the loop's three: the
+/// timer counts `3 + 8 * 3 + 7 * 5 + 8 * 2` cycles. The lifted sampler and its copy in the RAM,
+/// which no lifted function is and the processor runs, count the same.
+#[test]
+fn psx_loop_cost_of_a_timer_read_loop_is_its_instructions_and_reads() {
+    use ra_asm_lift::run::{Console, Options};
+    const T0: u32 = 8;
+    const T2: u32 = 10;
+    const S1: u32 = 17;
+    const A0: u32 = 4;
+    let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
+    image.loaded = true;
+    assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
+    let base = image.image_base();
+    let copy = 0x8018_0000u64;
+    let lifted_sampler = sampler(base);
+    let main = base + 4 * lifted_sampler.len() as u64;
+
+    // `s1` the ports: no interrupt taken, the second timer counting the system's clock from
+    // zero, and `a0` its counter; the sampler copied to the RAM at `t0`.
+    let mut setup = vec![
+        i_type(0x0f, 0, S1, 0x1f80),
+        i_type(0x2b, S1, 0, 0x1074),
+        i_type(0x29, S1, 0, 0x1124),
+        i_type(0x0d, S1, A0, 0x1120),
+        i_type(0x0f, 0, T0, (copy >> 16) as u16),
+    ];
+    for (k, word) in (0u16..).zip(sampler(copy)) {
+        setup.extend(want(word));
+        setup.push(i_type(0x2b, T0, WANT, 4 * k));
+    }
+    let expected = 3 + 3 * u32::from(SAMPLES) + 5 * u32::from(SAMPLES - 1) + 2 * u32::from(SAMPLES);
+    let call = 0x0c00_0000 | (((base as u32 + 12) >> 2) & 0x03ff_ffff);
+    let cases: Vec<Case> = vec![
+        ("the lifted loop", vec![call, 0], expected),
+        ("the processor's loop", vec![i_type(0x0d, T0, T2, 12), r_type(T2, 0, 31, 0, 9), 0], expected),
+    ];
+    let program = vfpu_program(&setup, &cases);
+    let bytes: Vec<u8> = lifted_sampler.iter().chain(&program).flat_map(|w| w.to_le_bytes()).collect();
+    image.write(base, &bytes).unwrap();
+    image.headers.optional.entry_point = (main - base) as u32;
+    assert_eq!(image.entry_point(), Some(main), "the program is entered past its sampler");
+
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    lifted.entry = Some(main);
+    let options = Options { console: Some(Console::default()), ..Options::default() };
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options).unwrap();
+    assert_eq!(outcome.stop, None, "the run stopped ({} steps)", outcome.steps);
+    let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
+    assert!(wrong.is_empty(), "the loop's time differs from the console's {expected} cycles on {wrong:?}");
+}
