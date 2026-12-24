@@ -1,6 +1,6 @@
 # The nightly slow tier. The oracles behind the `oracle` feature of ra-asm-lift, ra-asm-emit
 # and ras lift every fixture, compile the IR, the C, C++ and Rust and the ports with clang,
-# run them and compare with testdata/expected; build.yml's fast tier leaves them out. The
+# run them and compare with testdata/expected; milestone.yml runs them on a milestone tag too. The
 # instruction oracle runs the x86 forms against the processor at a seed of the night, with
 # more states per form than the suite's fixed-seed run. A failure prints the seed, which
 # `RA_ORACLE_SEED=<seed> cargo test -p ra-asm-lift --features oracle --test instruction_oracle`
@@ -11,6 +11,8 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+  # milestone.yml runs these jobs beside the whole suite
+  workflow_call:
 
 permissions:
   contents: read

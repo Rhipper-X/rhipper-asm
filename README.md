@@ -167,7 +167,7 @@ in the user's directory.
 
 ## Tests
 
-`cargo test` is the fast tier and the gate of every change: no tool but cargo, since the fixtures
+`cargo test` is the fast tier and the gate of every milestone: no tool but cargo, since the fixtures
 under `testdata/` are committed as binaries beside their sources. They are small programs built
 by clang for Windows, Linux and macOS, and by the open console SDKs in WSL (PSn00bSDK, ps2dev,
 pspdev, libdragon, KallistiOS); `testdata/README.md` says what each one holds and how it was
@@ -177,6 +177,9 @@ those are on the PATH.
 The slow tier is behind the `oracle` feature of `ra-asm-lift`, `ra-asm-emit` and `ras`: it builds
 every fixture's port with clang at every level and compares its output with the native program's.
 A nightly workflow runs it, and another fuzzes the loaders and the decoders.
+
+On GitHub a pull request gets a quick check: the format, the unit tests and the fixtures' manifest.
+A tag `milestone-<name>` runs both tiers whole on the commit it names.
 
 `docs/scoreboard.md` is the state of the fixtures in one table: 59 programs today, with the
 functions lifted at each level, the traps, the functions whose vectors replay, and the gotos and
