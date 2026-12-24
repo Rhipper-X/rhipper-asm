@@ -1,11 +1,11 @@
 # The quick check of a pull request, and of the main branch after it: the format, the unit tests of
 # every crate, and the manifest of the committed fixtures. The whole suites run on a milestone tag
-# (milestone.yml).
+# or a pull request labelled `milestone` (milestone.yml).
 name: build
 
 on:
   push:
-    branches: ["rhipper/main"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

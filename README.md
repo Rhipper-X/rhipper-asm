@@ -179,7 +179,8 @@ every fixture's port with clang at every level and compares its output with the 
 A nightly workflow runs it, and another fuzzes the loaders and the decoders.
 
 On GitHub a pull request gets a quick check: the format, the unit tests and the fixtures' manifest.
-A tag `milestone-<name>` runs both tiers whole on the commit it names.
+One labelled `milestone` runs both tiers whole, on every push to it while it has the label, and so
+does a tag `milestone-<name>` on the commit it names.
 
 `docs/scoreboard.md` is the state of the fixtures in one table: 59 programs today, with the
 functions lifted at each level, the traps, the functions whose vectors replay, and the gotos and
