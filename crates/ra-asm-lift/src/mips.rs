@@ -226,6 +226,60 @@ fn keeps_registers(w: Word) -> bool {
     }
 }
 
+/// The most instructions after an R3000 load that [`overlap`] looks at: more than the slowest
+/// region's load adds to its instruction.
+const OVERLAP_MOST: u32 = 16;
+
+/// How many of the instructions after the R3000 load `load` run while it takes its time, the
+/// word `k` instructions after it being `after(k)`: the processor stalls for what is left of the
+/// load at the first that reads or writes the loaded register or that accesses memory itself, so
+/// the ones before it hide as many of the load's cycles, but for the load's delay slot: the load
+/// lands at the slot's end, and only the instructions after it run beside what is left. A branch
+/// or a jump ends them too, as an instruction the processor does more than compute with (a system
+/// call, an exception's return) does: a loop that loads and branches back measures each load at
+/// its whole time (`cpu/access-time`). A load of a coprocessor's register has none. The lifted
+/// code and the processor's run count alike by this one count.
+pub(crate) fn overlap(load: u32, mut after: impl FnMut(u32) -> Option<u32>) -> u8 {
+    let loaded = Word(load);
+    if !matches!(loaded.op(), 32..=38) || loaded.rt() == 0 {
+        return 0;
+    }
+    let mut n: u8 = 0;
+    for k in 1..=OVERLAP_MOST {
+        match after(k) {
+            Some(w) if beside(Word(w), loaded.rt()) => n += 1,
+            _ => break,
+        }
+    }
+    n.saturating_sub(1)
+}
+
+/// Whether the R3000 runs `w` while a load of the general register `loaded` takes its time: an
+/// instruction that computes on registers or moves a coprocessor's register, and neither reads
+/// nor writes `loaded` (never `$0`, which pads the registers an instruction names).
+fn beside(w: Word, loaded: u8) -> bool {
+    let (rs, rt, rd) = (w.rs(), w.rt(), w.rd());
+    let registers = match w.op() {
+        0 => match w.funct() {
+            0 | 2 | 3 => [rt, rd, 0],
+            4 | 6 | 7 | 32..=39 | 42 | 43 => [rs, rt, rd],
+            17 | 19 => [rs, 0, 0],
+            16 | 18 => [rd, 0, 0],
+            24..=27 => [rs, rt, 0],
+            _ => return false,
+        },
+        8..=14 => [rs, rt, 0],
+        15 => [rt, 0, 0],
+        16 | 18 => match rs {
+            0 | 2 | 4 | 6 => [rt, 0, 0],
+            16..=31 if w.op() == 18 => [0; 3],
+            _ => return false,
+        },
+        _ => return false,
+    };
+    !registers.contains(&loaded)
+}
+
 /// The general registers `w` may write, `$0` for none: every one a word of the class can write,
 /// so a function-wide count misses none.
 fn may_write(w: Word) -> [u8; 2] {
@@ -1306,6 +1360,13 @@ impl Lifter<'_, '_> {
     }
 
     fn load(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
+        // What runs after a load in a delay slot is the branch's to say.
+        if self.r3000 && self.slot_of.is_none() {
+            let window = overlap(w.0, |k| self.word(ip.wrapping_add(4 * u64::from(k))).map(|w| w.0));
+            if window != 0 {
+                self.lifted.windows.insert(ip, window);
+            }
+        }
         let rt = w.rt();
         let addr = self.address(block, w);
         let (ty, signed) = match w.op() {

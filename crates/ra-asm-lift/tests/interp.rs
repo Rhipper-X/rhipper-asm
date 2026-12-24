@@ -1672,21 +1672,35 @@ fn psx_lwl_lwr_of_sio_ctrl_is_no_faulting_load() {
     assert!(wrong.is_empty(), "the serial port's reads differ from the console's on {wrong:?}");
 }
 
-/// The sampling loop of a program that times itself, as `timers` does, at `at`: a function that
-/// reads the halfword register at `a0` into `t1`, then at `at + 12` the sampler, which reads it
-/// once and then `SAMPLES` times more, a call each, and leaves in `$11` the last read less the
-/// first.
-fn sampler(at: u64) -> Vec<u32> {
+/// The function [`sampler`] calls: it reads the halfword register at `a0` into `t1`, copies `a0`
+/// three times, or (`used`) first `t1`, and returns.
+fn reader(used: bool) -> Vec<u32> {
     const A0: u32 = 4;
+    const T1: u32 = 9;
+    const T6: u32 = 14;
+    const T7: u32 = 15;
+    const T8: u32 = 24;
+    vec![
+        i_type(0x25, A0, T1, 0),
+        r_type(if used { T1 } else { A0 }, 0, T6, 0, 0x25),
+        r_type(A0, 0, T7, 0, 0x25),
+        r_type(A0, 0, T8, 0, 0x25),
+        r_type(31, 0, 0, 0, 8),
+        0,
+    ]
+}
+
+/// The sampling loop of a program that times itself, as `timers` does, at `at`: the [`reader`]
+/// function, then after it the sampler, which reads the register once and then `SAMPLES` times
+/// more, a call each, and leaves in `$11` the last read less the first.
+fn sampler(at: u64, used: bool) -> Vec<u32> {
     const T1: u32 = 9;
     const S2: u32 = 18;
     const S3: u32 = 19;
     const S4: u32 = 20;
     let jal = 0x0c00_0000 | ((at as u32 >> 2) & 0x03ff_ffff);
-    vec![
-        i_type(0x25, A0, T1, 0),
-        r_type(31, 0, 0, 0, 8),
-        i_type(0x0c, T1, T1, 0xffff),
+    let mut words = reader(used);
+    words.extend([
         r_type(31, 0, S4, 0, 0x25),
         i_type(0x0d, 0, S2, SAMPLES),
         jal,
@@ -1702,21 +1716,42 @@ fn sampler(at: u64) -> Vec<u32> {
         r_type(S4, 0, 31, 0, 0x25),
         r_type(31, 0, 0, 0, 8),
         0,
-    ]
+    ]);
+    words
 }
 
 /// The reads of [`sampler`]'s loop.
 const SAMPLES: u16 = 8;
 
+/// The cycles between [`sampler`]'s first read and its last in its instructions alone: six after
+/// the first read (the reader's five and the copy of it), then each of its reads the call, the
+/// slot and the load, and each read but the last the reader's five and the loop's three. A `jal`
+/// is one instruction though its delay slot runs before its call.
+fn sampled() -> u32 {
+    6 + 3 * u32::from(SAMPLES) + 8 * u32::from(SAMPLES - 1)
+}
+
 /// A loop that reads a timer costs the console its instructions, a cycle each from the cache, and
-/// each read of the timer the two cycles more its bus takes (`cpu/access-time`); a `jal` is one
-/// instruction though its delay slot runs before its call. Between the first read and the last,
-/// the sampler runs three instructions after the first read, then each of its reads the call, the
-/// slot and the load, and each read but the last the return, its slot and the loop's three: the
-/// timer counts `3 + 8 * 3 + 7 * 5 + 8 * 2` cycles. The lifted sampler and its copy in the RAM,
-/// which no lifted function is and the processor runs, count the same.
+/// each read of the timer the two cycles more its bus takes (`cpu/access-time`), but for what the
+/// instructions after the read's delay slot run beside: here the two after the slot, which
+/// neither use the register read nor access memory, hide its two cycles, and the timer counts the
+/// instructions alone. The lifted sampler and its copy in the RAM, which no lifted function is and
+/// the processor runs, count the same.
 #[test]
 fn psx_loop_cost_of_a_timer_read_loop_is_its_instructions_and_reads() {
+    loop_cost(false, sampled());
+}
+
+/// A timer read whose register the very next instruction reads hides none of its time: the
+/// processor waits there for the load, and each read but the last adds its two cycles.
+#[test]
+fn psx_loop_cost_of_a_read_used_at_once_is_its_whole_time() {
+    loop_cost(true, sampled() + 2 * u32::from(SAMPLES));
+}
+
+/// Runs [`sampler`] (its read `used` at once or not) lifted and by the processor from its copy in
+/// the RAM, each to count the `expected` cycles between its first read and its last.
+fn loop_cost(used: bool, expected: u32) {
     use ra_asm_lift::run::{Console, Options};
     const T0: u32 = 8;
     const T2: u32 = 10;
@@ -1727,8 +1762,9 @@ fn psx_loop_cost_of_a_timer_read_loop_is_its_instructions_and_reads() {
     assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
     let base = image.image_base();
     let copy = 0x8018_0000u64;
-    let lifted_sampler = sampler(base);
+    let lifted_sampler = sampler(base, used);
     let main = base + 4 * lifted_sampler.len() as u64;
+    let entry = 4 * reader(used).len() as u32;
 
     // `s1` the ports: no interrupt taken, the second timer counting the system's clock from
     // zero, and `a0` its counter; the sampler copied to the RAM at `t0`.
@@ -1739,15 +1775,14 @@ fn psx_loop_cost_of_a_timer_read_loop_is_its_instructions_and_reads() {
         i_type(0x0d, S1, A0, 0x1120),
         i_type(0x0f, 0, T0, (copy >> 16) as u16),
     ];
-    for (k, word) in (0u16..).zip(sampler(copy)) {
+    for (k, word) in (0u16..).zip(sampler(copy, used)) {
         setup.extend(want(word));
         setup.push(i_type(0x2b, T0, WANT, 4 * k));
     }
-    let expected = 3 + 3 * u32::from(SAMPLES) + 5 * u32::from(SAMPLES - 1) + 2 * u32::from(SAMPLES);
-    let call = 0x0c00_0000 | (((base as u32 + 12) >> 2) & 0x03ff_ffff);
+    let call = 0x0c00_0000 | (((base as u32 + entry) >> 2) & 0x03ff_ffff);
     let cases: Vec<Case> = vec![
         ("the lifted loop", vec![call, 0], expected),
-        ("the processor's loop", vec![i_type(0x0d, T0, T2, 12), r_type(T2, 0, 31, 0, 9), 0], expected),
+        ("the processor's loop", vec![i_type(0x0d, T0, T2, entry as u16), r_type(T2, 0, 31, 0, 9), 0], expected),
     ];
     let program = vfpu_program(&setup, &cases);
     let bytes: Vec<u8> = lifted_sampler.iter().chain(&program).flat_map(|w| w.to_le_bytes()).collect();

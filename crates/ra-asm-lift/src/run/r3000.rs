@@ -367,6 +367,17 @@ pub(super) fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
     vm.memory.fetch_u32(u64::from(pc))
 }
 
+/// Tells the memory how many of the instructions after the load `word` at `current` run while it
+/// takes its time, as the lift tells it of its own loads ([`crate::mips::overlap`]): none for a
+/// load in a delay slot, after which the branch's target runs.
+fn overlap(vm: &mut Vm<'_>, word: u32, current: u32, in_slot: bool) {
+    if in_slot {
+        return;
+    }
+    let window = crate::mips::overlap(word, |k| fetch(vm, current.wrapping_add(4 * k)).ok());
+    vm.memory.load_window = window;
+}
+
 impl Runtime<'_> {
     /// Whether the run has the processor for the code the lift has no function for.
     pub(super) fn r3000(&self) -> bool {
@@ -1402,15 +1413,18 @@ impl Runtime<'_> {
                 self.r3000_bad(vm, state, cpu, code, address, current, in_slot)?;
             }
             32 => {
+                overlap(vm, word, current, in_slot);
                 let value = i32::from(bus!(vm.memory.read_u8(at)).cast_signed()).cast_unsigned();
                 cpu.delay(rt, value);
             }
             33 => {
+                overlap(vm, word, current, in_slot);
                 let value = i32::from(bus!(vm.memory.read_u16(at)).cast_signed()).cast_unsigned();
                 cpu.delay(rt, value);
             }
             34 | 38 => {
                 let held = cpu.merged(rt);
+                overlap(vm, word, current, in_slot);
                 let memory = bus!(vm.memory.read_part_u32(at & !3));
                 let value = match (op, address & 3) {
                     (34, 0) => (held & 0x00ff_ffff) | (memory << 24),
@@ -1424,14 +1438,17 @@ impl Runtime<'_> {
                 cpu.delay(rt, value);
             }
             35 => {
+                overlap(vm, word, current, in_slot);
                 let value = bus!(vm.memory.read_u32(at));
                 cpu.delay(rt, value);
             }
             36 => {
+                overlap(vm, word, current, in_slot);
                 let value = u32::from(bus!(vm.memory.read_u8(at)));
                 cpu.delay(rt, value);
             }
             37 => {
+                overlap(vm, word, current, in_slot);
                 let value = u32::from(bus!(vm.memory.read_u16(at)));
                 cpu.delay(rt, value);
             }

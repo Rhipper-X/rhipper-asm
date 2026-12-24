@@ -501,6 +501,7 @@ fn run_here(
     // A console's program runs against its console's machine: headless unless the options say how.
     let headless = Console { capture: Some(Capture::new()), ..Console::default() };
     runtime.machine = console::Machine::attach(image, &mut vm, options.console.as_ref().unwrap_or(&headless), options.live, (start, len));
+    vm.memory.overlap_loads(lifted.windows.iter().map(|(&at, &window)| (at, window)));
     // A microcontroller's firmware runs against its core: the system timer and its exception.
     runtime.cortexm = cortexm::Core::attach(image, &mut vm);
     runtime.gba = image.gba;

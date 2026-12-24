@@ -104,6 +104,10 @@ pub struct Lifted {
     /// The code the program copies into RAM and runs there: the programs a console's ROM keeps
     /// for RAM ([`Image::psx_bios_parts`]).
     pub resident: Vec<Resident>,
+    /// The `PlayStation`'s loads the instructions after them run beside, by the load's address,
+    /// with how many do, up to the first that uses the register loaded or accesses memory: the
+    /// run's clock hides as many of each load's cycles.
+    pub windows: HashMap<u64, u8>,
     pub warnings: Vec<String>,
 }
 
@@ -570,6 +574,7 @@ impl Lifted {
             attach: Vec::new(),
             devices: self.devices,
             resident: Vec::new(),
+            windows: HashMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -834,6 +839,7 @@ fn lift_on(
         attach: Vec::new(),
         devices: data::Devices::of(image),
         resident: with.iter().filter(|c| c.image.is_resident()).map(|c| Resident::of(c.image, c.analysis)).collect(),
+        windows: HashMap::new(),
         warnings: Vec::new(),
     };
     for (image, analysis) in &images {
@@ -1108,6 +1114,7 @@ fn lift_functions(image: &Image, analysis: &Analysis<'_>, lifted: &mut Lifted, t
             attach: _,
             devices: _,
             resident: _,
+            windows,
             warnings,
         } = worker;
         let Module { name: _, triple: _, data_layout: _, types, globals, declarations, functions: built, frozen, variables } = module;
@@ -1124,6 +1131,7 @@ fn lift_functions(image: &Image, analysis: &Analysis<'_>, lifted: &mut Lifted, t
         // A worker's sections start as a copy of the lift's: only the ones it added are new.
         lifted.data.extend(data.into_iter().skip(data_before));
         lifted.vtables.extend(vtables);
+        lifted.windows.extend(windows);
         lifted.warnings.extend(warnings);
         // The tables a function's lift reads and never writes.
         debug_assert_eq!(functions.len(), lifted.functions.len());

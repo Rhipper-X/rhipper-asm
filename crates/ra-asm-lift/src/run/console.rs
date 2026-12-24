@@ -76,12 +76,14 @@ struct Loads {
 }
 
 /// The memory's counts of the program's loads as the clock last took them: from the RAM, from the
-/// ROM by width, and from the devices.
+/// ROM by width, and from the devices; and the cycles of the RAM's and the ROM's the instructions
+/// after them hid.
 #[derive(Clone, Copy, Default)]
 struct Taken {
     ram: u64,
     rom: [u64; 4],
     devices: Loads,
+    hidden: u64,
 }
 
 /// The program's time as the machine's clock has taken it: the instructions and the loads counted
@@ -101,7 +103,13 @@ type Clocks = Rc<RefCell<Clock>>;
 
 /// How far the program in `vm` is.
 fn now(vm: &Vm<'_>) -> Now {
-    Now { instructions: vm.instructions, loads: vm.memory.loads(), timed_loads: vm.memory.timed_loads() }
+    Now {
+        instructions: vm.instructions,
+        loads: vm.memory.loads(),
+        timed_loads: vm.memory.timed_loads(),
+        hidden: vm.memory.hidden(),
+        window: 0,
+    }
 }
 
 impl Clock {
@@ -109,11 +117,14 @@ impl Clock {
     /// each of its instructions the processor's cycles for one in its cache, and each load what
     /// its region adds, in the RAM, the ROM and the devices alike. The lifted code, a port's and
     /// the processor all count their instructions into the run and load through its memory, so
-    /// this is the one count of their time.
+    /// this is the one count of their time. What of a load the instructions after it ran beside
+    /// is no time of the program's: the memory counts it as it loads, and a device's load leaves
+    /// it out of its cycles.
     fn spent(&mut self, platform: &dyn Platform, now: Now) -> u64 {
         let devices = self.devices;
         let from_devices = devices.count - self.taken.devices.count;
         let from_ram = now.loads.saturating_sub(self.taken.ram).saturating_sub(from_devices);
+        let hidden = now.hidden.saturating_sub(self.taken.hidden);
         // The processor tells the memory its instructions as it runs them, and the run when it
         // stops: a lifted function it calls reads with them not yet counted.
         let instructions = now.instructions.saturating_sub(self.counted);
@@ -126,21 +137,29 @@ impl Clock {
             }
         }
         self.counted = self.counted.max(now.instructions);
-        self.taken = Taken { ram: now.loads.max(self.taken.ram), rom: now.timed_loads, devices };
-        cycles
+        self.taken = Taken { ram: now.loads.max(self.taken.ram), rom: now.timed_loads, devices, hidden: now.hidden.max(self.taken.hidden) };
+        cycles.saturating_sub(hidden)
     }
 
     /// Leaves out of the program's time the loads the machine itself made since it was last
     /// taken (a transfer that reads the RAM, a call of the kernel's that reads the program's).
     fn settle(&mut self, now: Now) {
-        (self.taken.ram, self.taken.rom) = (now.loads, now.timed_loads);
+        (self.taken.ram, self.taken.rom, self.taken.hidden) = (now.loads, now.timed_loads, now.hidden);
     }
 
     /// A device register read at `bits` wide from `address` of the run's `platform`; `counted`
-    /// when the memory counts it with its loads.
-    fn wait(&mut self, platform: &dyn Platform, address: u64, bits: u32, counted: bool) {
+    /// when the memory counts it with its loads. Of its cycles, the `window` instructions after
+    /// the load hide as many.
+    fn wait(&mut self, platform: &dyn Platform, address: u64, bits: u32, counted: bool, window: u64) {
         self.devices.count += u64::from(counted);
-        self.devices.cycles += platform.load_cycles(address, bits);
+        let cycles = platform.load_cycles(address, bits);
+        self.devices.cycles += cycles - window.min(cycles);
+    }
+
+    /// What a load of the RAM, and one of the ROM by width, adds to its instruction on
+    /// `platform` as it is now: the most of it the instructions after the load can hide.
+    fn costs(&self, platform: &dyn Platform) -> (u64, [u64; 4]) {
+        (platform.load_cycles(self.ram, 32), [8, 16, 32, 64].map(|bits| platform.load_cycles(self.rom, bits)))
     }
 }
 
@@ -187,7 +206,7 @@ impl ra_asm_ir::interp::memory::Device for Open {
         // The machine reads here only from inside itself (a transfer), and that read is no load
         // of the program's.
         if let Ok(platform) = self.platform.try_borrow() {
-            self.clock.borrow_mut().wait(&**platform, address, buf.len().min(8) as u32 * 8, true);
+            self.clock.borrow_mut().wait(&**platform, address, buf.len().min(8) as u32 * 8, true, 0);
         }
         buf.fill(0xff);
     }
@@ -206,6 +225,8 @@ struct Ports {
     /// instruction and its registers read it (the `PlayStation`'s timers), and its clock moves
     /// on with no memory of the program's.
     reaches: bool,
+    /// The instructions after the load being read that run while it does.
+    window: u64,
 }
 
 /// No memory: what a register read gets, which reads none.
@@ -225,7 +246,7 @@ impl Ports {
     /// A register read of `buf`'s width, which the bus takes the time of `fetched` bits for.
     fn load(&mut self, address: u64, buf: &mut [u8], fetched: u32) {
         let mut platform = self.platform.borrow_mut();
-        self.clock.borrow_mut().wait(&**platform, address, fetched, true);
+        self.clock.borrow_mut().wait(&**platform, address, fetched, true, std::mem::take(&mut self.window));
         let value = match platform.fold(address) {
             Some(register) => platform.read(&mut Nothing, register, buf.len().min(8) as u32 * 8),
             None => 0,
@@ -247,6 +268,7 @@ impl ra_asm_ir::interp::memory::Device for Ports {
     }
 
     fn reach(&mut self, now: Now) {
+        self.window = now.window;
         if !self.reaches {
             return;
         }
@@ -399,7 +421,8 @@ impl Machine {
         let reaches = name == "psx";
         // Each run of the registers' addresses, a mirror of them a run of its own.
         for ports in map.ports {
-            let device = Ports { platform: platform.clone(), writes: writes.clone(), order: map.order, clock: clock.clone(), reaches };
+            let device =
+                Ports { platform: platform.clone(), writes: writes.clone(), order: map.order, clock: clock.clone(), reaches, window: 0 };
             vm.memory.add_device(ports.start, ports.len, Box::new(device));
         }
         // The RAM again in each segment that reaches it, from the first byte the run mapped;
@@ -447,6 +470,8 @@ impl Machine {
         platform.borrow_mut().start(&mut Guest { memory: &mut vm.memory, image }, ram);
         vm.poll = POLL;
         vm.memory.count_stores(ram.0, ram.1);
+        let (counted, timed) = clock.borrow().costs(&**platform.borrow());
+        vm.memory.hide_loads(counted, timed);
         let r3000 = if name == "psx" { super::r3000::Processor::new(vm, image.psx_kernel()) } else { None };
         Some(Self {
             r3000,
@@ -479,6 +504,13 @@ impl Machine {
     /// Leaves out of the program's time the loads the machine made since it was last taken.
     fn settle(&mut self, vm: &Vm<'_>) {
         self.clock.borrow_mut().settle(now(vm));
+    }
+
+    /// Tells the memory what a load of the RAM and of the ROM adds now, the most of it the
+    /// instructions after the load hide: a register the program wrote may have changed it.
+    fn hide(&self, vm: &mut Vm<'_>) {
+        let (counted, timed) = self.clock.borrow().costs(&**self.platform.borrow());
+        vm.memory.hide_loads(counted, timed);
     }
 
     /// The level of the console's interrupt line.
@@ -558,6 +590,7 @@ impl Runtime<'_> {
         let driven = machine.driven.take();
         let narrow = machine.r3000.is_some() && writes.iter().any(|(_, bytes)| bytes.len() < 4);
         let driven = if narrow { driven.or_else(|| stored_register(vm, interrupted)) } else { None };
+        let wrote = !writes.is_empty();
         {
             let mut platform = platform.borrow_mut();
             let mut guest = Guest { memory: &mut vm.memory, image };
@@ -583,6 +616,9 @@ impl Runtime<'_> {
             }
         }
         machine.settle(vm);
+        if wrote {
+            machine.hide(vm);
+        }
         // A kernel takes its interrupts itself, as the processor raises them between two of the
         // program's instructions; an answered one has the machine call the program's handlers;
         // and a console without a kernel raises its processor's exception in the program.
@@ -782,7 +818,7 @@ impl Runtime<'_> {
                 0
             } else {
                 // The memory counted no load of it: the cycles alone are the clock's.
-                clock.borrow_mut().wait(&**platform, address, u32::from(bits), false);
+                clock.borrow_mut().wait(&**platform, address, u32::from(bits), false, 0);
                 platform.read(&mut guest, register, u32::from(bits))
             }
         };

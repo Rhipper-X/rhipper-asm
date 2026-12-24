@@ -64,12 +64,38 @@ pub trait Device {
 }
 
 /// How far a program is, as the memory has it at a read: its instructions run so far, the
-/// instruction reading with them, and its loads of the ranges the memory counts.
+/// instruction reading with them, its loads of the ranges the memory counts and the cycles of
+/// them the instructions after them hid ([`Memory::hidden`]); and the instructions after the
+/// load being made that run while it does, as many of its cycles as a device may hide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Now {
     pub instructions: u64,
     pub loads: u64,
     pub timed_loads: [u64; 4],
+    pub hidden: u64,
+    pub window: u64,
+}
+
+/// The hash of an instruction's address in [`Memory`]'s windows: one multiply, as the keys are
+/// the program's own code addresses and a load looks one up.
+#[derive(Default)]
+struct Spread(u64);
+
+impl std::hash::Hasher for Spread {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        let x = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 29);
+    }
 }
 
 /// A device and the addresses it answers.
@@ -149,6 +175,20 @@ pub struct Memory {
     /// four and eight bytes), its start and its length.
     timed_loads: [u64; 4],
     timed: (u64, u64),
+    /// A load's cycles the processor does not wait for: the instructions after a load run while
+    /// it takes its time, one cycle each, as many as [`Memory::overlap_loads`] has for the lifted
+    /// load at its address or the processor's run found itself. What a load of the counted range
+    /// and one of the timed range by width add to their instructions ([`Memory::hide_loads`]) is
+    /// the most they hide, and `hidden` the cycles hidden so far.
+    windows: std::collections::HashMap<u64, u8, std::hash::BuildHasherDefault<Spread>>,
+    /// The address of the lifted instruction the next read is the load of, as the interpreter
+    /// tells it; the next read takes it.
+    pub load_site: Option<u64>,
+    /// The instructions after the next read's load that run while it does, as a processor's run
+    /// that found them tells it; the next read takes it.
+    pub load_window: u8,
+    load_cycles: (u64, [u64; 4]),
+    hidden: u64,
     /// The program's instructions run so far, the one that loads with them, as the run that
     /// loads tells it: what a device's [`Device::reach`] is given.
     pub instructions: u64,
@@ -255,6 +295,35 @@ impl Memory {
         self.timed_loads
     }
 
+    /// The lifted loads the instructions after them run beside: each load's address, with how
+    /// many of the instructions after it do.
+    pub fn overlap_loads(&mut self, windows: impl IntoIterator<Item = (u64, u8)>) {
+        self.windows = windows.into_iter().filter(|&(_, window)| window != 0).collect();
+    }
+
+    /// What a load of the range [`Memory::count_stores`] named and one of the range
+    /// [`Memory::count_loads`] named, by width, add to their instructions: the most of each the
+    /// instructions after the load can hide.
+    pub fn hide_loads(&mut self, counted: u64, timed: [u64; 4]) {
+        self.load_cycles = (counted, timed);
+    }
+
+    /// The cycles of the counted and the timed loads so far that the instructions after them ran
+    /// during.
+    pub fn hidden(&self) -> u64 {
+        self.hidden
+    }
+
+    /// The instructions after the load being read that run while it does: the lift's for the
+    /// lifted instruction at `site`, else what the processor's run found.
+    fn overlap(&self, site: Option<u64>, found: u8) -> u64 {
+        let window = match site {
+            Some(site) if !self.windows.is_empty() => self.windows.get(&site).copied().unwrap_or(0),
+            _ => found,
+        };
+        u64::from(window)
+    }
+
     /// Counts `loads` and `stores` a compiled program made in the counted range itself, with no
     /// call of the memory.
     pub fn count(&mut self, loads: u64, stores: u64) {
@@ -348,12 +417,16 @@ impl Memory {
     }
 
     fn read_as(&mut self, address: u64, buf: &mut [u8], part: bool) -> Result<(), Stop> {
+        let (site, found) = (self.load_site.take(), std::mem::take(&mut self.load_window));
         if buf.is_empty() {
             return Ok(());
         }
         let address = self.place(address);
-        let now = Now { instructions: self.instructions, loads: self.loads, timed_loads: self.timed_loads };
-        if let Some(mapped) = self.device(address, buf.len() as u64) {
+        if let Some(at) = self.devices.iter().position(|d| d.holds(address, buf.len() as u64)) {
+            let window = self.overlap(site, found);
+            let now =
+                Now { instructions: self.instructions, loads: self.loads, timed_loads: self.timed_loads, hidden: self.hidden, window };
+            let mapped = &mut self.devices[at];
             mapped.device.reach(now);
             if part {
                 mapped.device.read_part(address, buf);
@@ -367,9 +440,11 @@ impl Memory {
         }
         if address.wrapping_sub(self.counted.0) < self.counted.1 {
             self.loads += 1;
+            self.hidden += self.overlap(site, found).min(self.load_cycles.0);
         } else if address.wrapping_sub(self.timed.0) < self.timed.1 {
-            let width = (buf.len().trailing_zeros() as usize).saturating_sub(usize::from(part));
-            self.timed_loads[width.min(3)] += 1;
+            let width = (buf.len().trailing_zeros() as usize).saturating_sub(usize::from(part)).min(3);
+            self.timed_loads[width] += 1;
+            self.hidden += self.overlap(site, found).min(self.load_cycles.1[width]);
         }
         let region = self.locate(address, buf.len() as u64)?;
         let region = &self.regions[region];
@@ -458,11 +533,11 @@ impl Memory {
     }
 
     /// The word at `address` as a processor fetches its instruction: no load of the program's,
-    /// so neither range that counts loads counts it.
+    /// so neither range that counts loads counts it, and the load the next read is keeps its window.
     pub fn fetch_u32(&mut self, address: u64) -> Result<u32, Stop> {
-        let counts = (self.loads, self.timed_loads);
+        let counts = (self.loads, self.timed_loads, self.hidden, self.load_site, self.load_window);
         let word = self.read_u32(address);
-        (self.loads, self.timed_loads) = counts;
+        (self.loads, self.timed_loads, self.hidden, self.load_site, self.load_window) = counts;
         word
     }
 

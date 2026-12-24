@@ -756,6 +756,7 @@ impl<'m> Vm<'m> {
                 let address = self.eval(f, values, ptr, &Type::Ptr)?.as_u64();
                 let size = self.layout().size(ty);
                 self.memory.instructions = self.instructions;
+                self.memory.load_site = i.address;
                 // A scalar, which most loads are, is read into the stack.
                 if is_scalar(ty) && size <= 16 {
                     let mut bytes = [0u8; 16];
