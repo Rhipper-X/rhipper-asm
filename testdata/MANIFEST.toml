@@ -1120,7 +1120,8 @@ tools = "PSn00bSDK 0.24, mipsel-none-elf-gcc 12.3.0, mipsel-none-elf-nm (WSL Ubu
 # draw_psx is the platform runtime's fixture: a frame of each kind of primitive, moved by the pad.
 # Its text is what the source prints under the input script of the test that runs it (three frames
 # of right and down from the square's start, then the cross button); its picture is the eighth
-# frame of that run as the runtime's own software renderer drew it, looked at once and kept.
+# frame of that run as the runtime's own software renderer drew it, looked at once and kept; drawn
+# again when triangles took the GPU's fixed-point walk, which moved only the triangle's pixels.
 
 [[file]]
 path = "testdata/bin/draw_psx.exe"
@@ -1396,7 +1397,7 @@ tools = "none: no emulator is on the machine"
 
 [[file]]
 path = "testdata/expected/draw_psx.png"
-sha256 = "8192d989cfe51b2fbb1bdb8302a6d8c61655829ee04428f44451ac4690abbe43"
+sha256 = "30ae035b561e2e16ba1b9d0820097068696990e55a80f0b7b817d5089a4c957c"
 evidence = "source"
 source = "testdata/src/psx/draw.c"
 command = "ras run --frames 8 --pad 2:right+down --pad 5:cross --pad 7:none --frame-dir out/psx-draw-ref testdata/bin/draw_psx.exe, its frame-00008.png"
