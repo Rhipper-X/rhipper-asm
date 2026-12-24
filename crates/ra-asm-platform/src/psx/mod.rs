@@ -148,7 +148,8 @@ impl Psx {
             spu: spu::Spu::new(),
             mdec: mdec::Mdec::default(),
             cdrom: cdrom::Cdrom::default(),
-            dma: [[0; 3]; 7],
+            // The ordering table's step is fixed backwards from power on.
+            dma: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 2]],
             dpcr: 0x0765_4321,
             dicr: 0,
             timers: [Timer::default(); 3],
@@ -436,7 +437,15 @@ impl Psx {
                 if channel >= 7 || register >= 3 {
                     return;
                 }
-                self.dma[channel][register] = value;
+                // Each register keeps only the bits the console has: an address of 24, a control
+                // whose unused bits read zero, and the ordering table's control only its start,
+                // trigger and bit 30, its step fixed backwards.
+                self.dma[channel][register] = match (channel, register) {
+                    (_, 0) => value & 0x00ff_ffff,
+                    (6, 2) => (value & 0x5100_0000) | 2,
+                    (_, 2) => value & 0x7177_0703,
+                    _ => value,
+                };
                 // A channel runs when it is started and enabled; the manual mode waits for its
                 // trigger too.
                 let control = self.dma[channel][2];
@@ -917,6 +926,23 @@ mod tests {
         psx.write(&mut ram, PORTS + 0x0a0, 32, 0x0000_100c);
         psx.write(&mut ram, PORTS + 0x0a8, 32, 0x0100_0401);
         assert_eq!(psx.gpu.vram[0], 0x7fff);
+    }
+
+    /// The ordering table's control keeps its start, trigger and bit 30 and reads its step as
+    /// backwards; another channel's keeps the bits it uses, and an address its low 24.
+    #[test]
+    fn dma_registers_keep_only_the_bits_the_console_has() {
+        let (mut psx, mut ram, _) = machine();
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0e8, 32), 2);
+        for (written, read) in [(0x7077_0703, 0x5000_0002), (0, 2), (0x8e88_f8fc, 2)] {
+            psx.write(&mut ram, PORTS + 0x0e8, 32, written);
+            assert_eq!(psx.read(&mut ram, PORTS + 0x0e8, 32), read, "{written:#x}");
+        }
+        psx.write(&mut ram, PORTS + 0x0f0, 32, 0);
+        psx.write(&mut ram, PORTS + 0x0a8, 32, 0xffff_ffff);
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a8, 32), 0x7177_0703);
+        psx.write(&mut ram, PORTS + 0x0a0, 32, 0x8012_3456);
+        assert_eq!(psx.read(&mut ram, PORTS + 0x0a0, 32), 0x0012_3456);
     }
 
     #[test]
