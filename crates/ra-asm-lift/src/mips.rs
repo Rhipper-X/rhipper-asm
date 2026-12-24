@@ -74,6 +74,8 @@ const T1: u8 = 9;
 const GP: u8 = 28;
 /// `sp`, the stack pointer.
 const SP: u8 = 29;
+/// `fp`, a frame's base where a function keeps one.
+const FP: u8 = 30;
 /// The VR4300's `Count`, coprocessor 0's register 9.
 const COUNT: u8 = 9;
 /// Coprocessor 0's status register.
@@ -732,7 +734,7 @@ impl Lifter<'_, '_> {
         self.cond = cond;
         self.jump_target = jump;
         match call {
-            Some(Call::Direct(t)) if self.lifted.functions.contains_key(&t) => self.call_lifted(block, t),
+            Some(Call::Direct(t)) if self.lifted.functions.contains_key(&t) && !self.leaves_its_caller(t) => self.call_lifted(block, t),
             Some(Call::Direct(t)) => self.runtime_call(block, t as i64),
             Some(Call::Register(target)) => self.runtime_call(block, target),
             None => {}
@@ -905,6 +907,30 @@ impl Lifter<'_, '_> {
             _ => return None,
         };
         Some((upper, self.reg32(block, other)))
+    }
+
+    /// Whether the function at `target` may return to another place than its call: one that takes
+    /// `ra` from elsewhere than its stack before it returns, as a routine that saves where it is
+    /// and goes back to its caller's caller does until it is called again, or a jump through a
+    /// buffer. Over a kernel the run makes such a call and goes on where the function returned to.
+    fn leaves_its_caller(&self, target: u64) -> bool {
+        const LONGEST: u64 = 0x1000;
+        if !self.kernel {
+            return false;
+        }
+        for at in (target..target + 4 * LONGEST).step_by(4) {
+            let Some(w) = self.word(at) else {
+                return false;
+            };
+            // `lw ra, offset(base)`; the first `jr ra` ends the look.
+            if w.op() == 0x23 && w.rt() == RA && !matches!(w.rs(), SP | FP) {
+                return true;
+            }
+            if w.op() == 0 && w.funct() == 8 && w.rs() == RA {
+                return false;
+            }
+        }
+        false
     }
 
     /// `call F_target(state)`.

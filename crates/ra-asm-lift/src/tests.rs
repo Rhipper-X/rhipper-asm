@@ -95,6 +95,39 @@ fn a_displaced_program_is_the_one_while_its_bytes_are_in_ram() {
     }
 }
 
+/// A routine that keeps its caller's place and returns to its caller's caller, through an `ra` it
+/// loads from the program's data: the call on it goes through the run, which goes on where it
+/// returned to, and one on a function that takes its `ra` back from its stack is a plain call.
+#[test]
+fn a_call_on_a_routine_that_returns_elsewhere_goes_through_the_run() {
+    let mut text = vec![0u8; 0x100];
+    let jal = |to: u32| 0x0c00_0000 | (((AT + to) & 0x0fff_ffff) >> 2);
+    // jal 0x40; nop; jal 0x80; nop; b .; nop.
+    put(&mut text, 0, &[jal(0x40), 0, jal(0x80), 0, 0x1000_ffff, 0]);
+    // lui at, 0x8003; sw ra, 0xf0(at); lui ra, 0x8003; lw ra, 0xf4(ra); nop; jr ra; nop.
+    put(&mut text, 0x40, &[0x3c01_8003, 0xac3f_00f0, 0x3c1f_8003, 0x8fff_00f4, 0, 0x03e0_0008, 0]);
+    // addiu sp, sp, -8; sw ra, 4(sp); lw ra, 4(sp); nop; jr ra; addiu sp, sp, 8.
+    put(&mut text, 0x80, &[0x27bd_fff8, 0xafbf_0004, 0x8fbf_0004, 0, 0x03e0_0008, 0x27bd_0008]);
+    let image = ra_asm_pe::Image::parse(rom(&program(0x10, 1))).expect("the ROM parses");
+    let loaded = Loaded::new(exe(&text), "program.exe", &[], &[]).expect("the program loads");
+    let whole = Whole::lift_with(&image, &[loaded], LiftOptions::default(), RaiseLevel::Machine).expect("the lift");
+    let lifted = &whole.lifted;
+    let name = |at: u32| lifted.functions.get(&u64::from(AT + at)).unwrap_or_else(|| panic!("no function at {at:#x}"));
+    let entry = lifted.module.functions.iter().find(|f| &f.name == name(0)).expect("the entry is lifted");
+    let callees: Vec<&str> = entry
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .filter_map(|i| match &i.inst {
+            ra_asm_ir::Inst::Call { callee: ra_asm_ir::Callee::Direct(callee), .. } => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(callees.contains(&"ra_call"), "the call on the routine is the run's: {callees:?}");
+    assert!(!callees.contains(&name(0x40).as_str()), "{callees:?}");
+    assert!(callees.contains(&name(0x80).as_str()), "the other is a plain call: {callees:?}");
+}
+
 /// Code a run wrote down as its program loaded it, lifted as one more program at the address the
 /// ROM's shell and a loaded program share: each of the three is under a tag of its own, every
 /// function of each is lifted, and the function at an address is the one of the program whose
