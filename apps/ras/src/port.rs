@@ -25,6 +25,9 @@ pub(crate) struct Options {
     pub with: Vec<PathBuf>,
     /// The entries a run found: the functions of those programs nothing in them names.
     pub entries: Option<PathBuf>,
+    /// The directory a port's run recorded the code its program loaded into (`--entries`'s
+    /// `<stem>-loaded`): each record is one more program of the port.
+    pub loaded: Option<PathBuf>,
 }
 
 /// Where the run's library is: beside this executable, where the same build of the workspace
@@ -72,6 +75,24 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
             std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?
         };
         loaded.push(ra_asm_lift::Loaded::new(bytes, &format!("loaded-{n}.exe"), &entries, &continuations)?);
+    }
+    // The code a run found its program load, a program a record, each valid while the RAM
+    // holds its bytes.
+    if let Some(dir) = &options.loaded {
+        if !dir.is_dir() {
+            bail!("{} is no directory of the code a run loaded", dir.display());
+        }
+        let records = ra_asm_lift::run::loaded_code::Recorder::read(Vec::new(), dir)
+            .with_context(|| format!("cannot read the code a run loaded in {}", dir.display()))?
+            .records;
+        for record in records {
+            let entries: Vec<u64> = record.entries.iter().map(|&at| u64::from(at)).collect();
+            let continuations: Vec<u64> = record.continuations.iter().map(|&at| u64::from(at)).collect();
+            let name = format!("loaded-{}.exe", loaded.len());
+            let program = ra_asm_lift::Loaded::recorded(record.start, &record.bytes, &name, &entries, &continuations)
+                .with_context(|| format!("the code a run loaded at {:#010x}", record.start))?;
+            loaded.push(program);
+        }
     }
     let mut whole = ra_asm_lift::Whole::lift_with(image, &loaded, lift, level)?;
     if !options.quiet {

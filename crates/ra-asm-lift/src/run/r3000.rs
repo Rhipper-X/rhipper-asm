@@ -1620,7 +1620,10 @@ impl Runtime<'_> {
         state: Option<u64>,
     ) -> Result<(), Stop> {
         let Some(state) = state else { return Ok(()) };
-        let entry = |vm: &Vm<'_>| vm.symbol_at(to).is_some() || vm.symbol_at(crate::DISPLACED | to).is_some();
+        let lifted = self.lifted;
+        let entry = |vm: &Vm<'_>| {
+            vm.symbol_at(to).is_some() || lifted.resident.iter().any(|part| part.tag != 0 && vm.symbol_at(part.tag | to).is_some())
+        };
         if !self.r3000() || !self.psx_interrupt_due(vm)? || (entry(vm) && !loops_to(vm, to as u32)) {
             return Ok(());
         }

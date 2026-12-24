@@ -299,6 +299,10 @@ enum Command {
         /// programs nothing in them names.
         #[arg(long, value_name = "FILE")]
         entries: Option<PathBuf>,
+        /// The directory of the code a port's run loaded (beside its `--entries` file, `<stem>-loaded`): each record is
+        /// one more program of the port, its functions compiled and run while the RAM holds their bytes.
+        #[arg(long, value_name = "DIR")]
+        loaded: Option<PathBuf>,
         #[arg(long)]
         quiet: bool,
     },
@@ -814,8 +818,8 @@ fn command() -> anyhow::Result<()> {
         Command::Riscv { program, ll, port, no_build, run, limit } => {
             machines::machine(&program, &machines::Options { ll, port, no_build, run, limit })
         }
-        Command::Port { pe, out, name, no_build, quiet, with, entries } => {
-            port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries })
+        Command::Port { pe, out, name, no_build, quiet, with, entries, loaded } => {
+            port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded })
         }
         Command::Run {
             pe,

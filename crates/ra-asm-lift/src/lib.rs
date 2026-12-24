@@ -115,8 +115,8 @@ pub struct Lifted {
 /// the code at its address only while the RAM there holds the bytes it was lifted from.
 #[derive(Debug, Clone)]
 pub struct Resident {
-    /// What the addresses of its functions carry in [`Lifted::functions`]: zero, or
-    /// [`DISPLACED`] of a program another one is loaded over.
+    /// What the addresses of its functions carry in [`Lifted::functions`]: zero, or a multiple of
+    /// [`DISPLACED`] of a program another one runs at the place of.
     pub tag: u64,
     /// Where the code runs, and the bytes it is there.
     pub start: u64,
@@ -160,9 +160,14 @@ impl Resident {
 }
 
 /// What the addresses of a program's functions carry in [`Lifted::functions`] where another
-/// program is loaded over it: two programs have functions at one address, each while it is the
-/// one in RAM. Above every address of a 32-bit console.
+/// program is loaded over it: programs have functions at one address, each while it is the one
+/// in RAM. The first program over another carries it, the second twice it, and so on; all lie
+/// above every address of a 32-bit console.
 pub const DISPLACED: u64 = 1 << 32;
+
+/// The region marker of the `PS-X EXE` [`Loaded::recorded()`] makes of code a run wrote down: what
+/// tells the program apart when the port reads its file back.
+const RECORDED: &str = "ras: code a run loaded";
 
 /// A program a console loads into RAM and runs over its kernel, lifted beside the console's ROM
 /// as the programs the ROM keeps for RAM are: its image, and the entries of its functions a run
@@ -173,6 +178,10 @@ pub struct Loaded {
     /// Those of the entries a run saw a jump through a register come to in the middle of a
     /// function: where a context the program switched away from goes on.
     pub continuations: Vec<u64>,
+    /// The program is code a run found in RAM ([`Loaded::recorded()`]): one of the many a program
+    /// loads at the same addresses, so its functions are always under a [`DISPLACED`] tag of
+    /// their own and run only when the RAM holds their bytes.
+    pub recorded: bool,
 }
 
 impl Loaded {
@@ -183,13 +192,32 @@ impl Loaded {
         anyhow::ensure!(image.psx.is_some(), "{name} is no program a PlayStation loads");
         image.path = Some(name.into());
         image.loaded = true;
+        let recorded = image.psx.as_ref().is_some_and(|exe| exe.marker == RECORDED);
         let inside = |addresses: &[u64]| -> Vec<u64> { addresses.iter().copied().filter(|a| a % 4 == 0 && image.is_code(*a)).collect() };
         let continuations = inside(continuations);
         let mut entries = inside(entries);
         entries.extend(&continuations);
         entries.sort_unstable();
         entries.dedup();
-        Ok(Self { image, entries, continuations })
+        Ok(Self { image, entries, continuations, recorded })
+    }
+
+    /// The code a run found in RAM at `start` (a `kseg0` address) and wrote down, as a program of
+    /// its own: `bytes` as a `PS-X EXE` entered at its first entry, whose file says it is one.
+    pub fn recorded(start: u32, bytes: &[u8], name: &str, entries: &[u64], continuations: &[u64]) -> anyhow::Result<Self> {
+        let len = u32::try_from(bytes.len())?;
+        let entry = entries.iter().chain(continuations).copied().filter(|&at| at.wrapping_sub(u64::from(start)) < u64::from(len)).min();
+        let entry = entry.and_then(|at| u32::try_from(at).ok()).unwrap_or(start);
+        let mut exe = vec![0u8; ra_asm_format::psx::HEADER_SIZE];
+        exe[..8].copy_from_slice(ra_asm_format::psx::MAGIC);
+        exe[0x10..0x14].copy_from_slice(&entry.to_le_bytes());
+        exe[0x18..0x1c].copy_from_slice(&start.to_le_bytes());
+        exe[0x1c..0x20].copy_from_slice(&len.to_le_bytes());
+        exe[0x4c..0x4c + RECORDED.len()].copy_from_slice(RECORDED.as_bytes());
+        exe.extend_from_slice(bytes);
+        let program = Self::new(exe, name, entries, continuations)?;
+        anyhow::ensure!(program.recorded, "{name}: the program does not read back as code a run loaded");
+        Ok(program)
     }
 
     fn facts(&self) -> ra_asm_analysis::Facts {
@@ -251,20 +279,41 @@ impl Whole {
 
     /// Lifts `image` whole with the programs `loaded` its console loads into RAM. The functions
     /// of a program the ROM keeps for RAM where one of them is loaded later (the shell, where a
-    /// game goes) are under [`DISPLACED`] addresses, beside the loaded program's at the same.
+    /// game goes), of a loaded program another loaded before it lies over, and of every program
+    /// a run recorded are each under a [`DISPLACED`] tag of their own, beside the others' at the
+    /// same addresses.
     pub fn lift_with(image: &Image, loaded: &[Loaded], options: LiftOptions, level: RaiseLevel) -> anyhow::Result<Self> {
         let analysis = ra_asm_analysis::analyze(image);
         let range = |i: &Image| i.image_base()..i.image_base() + u64::from(i.size_of_image());
+        let overlap = |a: &Image, b: &Image| range(a).start < range(b).end && range(b).start < range(a).end;
         let parts = image.psx_bios_parts()?;
-        let (displaced, kept): (Vec<Image>, Vec<Image>) = parts
-            .into_iter()
-            .partition(|part| loaded.iter().any(|l| range(&l.image).start < range(part).end && range(part).start < range(&l.image).end));
+        let (displaced, kept): (Vec<Image>, Vec<Image>) =
+            parts.into_iter().partition(|part| loaded.iter().any(|l| overlap(&l.image, part)));
         let parts = kept;
-        let displaced_analyses: Vec<Analysis<'_>> = displaced.iter().map(ra_asm_analysis::analyze).collect();
+        let (mut first, mut over): (Vec<&Loaded>, Vec<&Loaded>) = (Vec::new(), Vec::new());
+        for program in loaded {
+            if program.recorded || first.iter().any(|f| overlap(&f.image, &program.image)) {
+                over.push(program);
+            } else {
+                first.push(program);
+            }
+        }
+        let loaded = first;
+        // The ROM's displaced programs first, so the shell keeps `DISPLACED` itself.
+        let under: Vec<(&Image, Option<&Loaded>)> =
+            displaced.iter().map(|part| (part, None)).chain(over.iter().map(|program| (&program.image, Some(*program)))).collect();
+        let displaced_analyses: Vec<Analysis<'_>> = under
+            .iter()
+            .map(|&(image, program)| match program {
+                Some(program) => ra_asm_analysis::analyze_with(image, &program.facts()),
+                None => ra_asm_analysis::analyze(image),
+            })
+            .collect();
+        let tags: Vec<u64> = (1..=under.len() as u64).map(|n| DISPLACED * n).collect();
         let mut part_analyses = analyze_companions(&analysis, &parts);
         let mut taken: HashSet<String> =
             analysis.functions.values().chain(part_analyses.iter().flat_map(|a| a.functions.values())).map(|f| f.name.clone()).collect();
-        for program in loaded {
+        for program in &loaded {
             let mut analysis = ra_asm_analysis::analyze_with(&program.image, &program.facts());
             for f in analysis.functions.values_mut() {
                 if !taken.insert(f.name.clone()) {
@@ -277,11 +326,17 @@ impl Whole {
         let parts: Vec<&Image> = parts.iter().chain(loaded.iter().map(|l| &l.image)).collect();
         let companions: Vec<Companion<'_>> =
             parts.iter().zip(&part_analyses).map(|(image, analysis)| Companion { image, analysis }).collect();
-        let under: Vec<Companion<'_>> =
-            displaced.iter().zip(&displaced_analyses).map(|(image, analysis)| Companion { image, analysis }).collect();
-        let mut lifted = lift_on(image, &analysis, &companions, &under, options, None, true);
-        for program in loaded {
-            if let Some(resident) = lifted.resident.iter_mut().find(|r| r.tag == 0 && r.start == program.image.image_base()) {
+        let tagged: Vec<(u64, Companion<'_>)> = tags
+            .iter()
+            .zip(&under)
+            .zip(&displaced_analyses)
+            .map(|((&tag, &(image, _)), analysis)| (tag, Companion { image, analysis }))
+            .collect();
+        let mut lifted = lift_on(image, &analysis, &companions, &tagged, options, None, true);
+        let programs = loaded.iter().map(|program| (0, *program));
+        let programs = programs.chain(tags.iter().zip(&under).filter_map(|(&tag, &(_, program))| program.map(|program| (tag, program))));
+        for (tag, program) in programs {
+            if let Some(resident) = lifted.resident.iter_mut().find(|r| r.tag == tag && r.start == program.image.image_base()) {
                 resident.continuations = program.continuations.iter().copied().collect();
             }
         }
@@ -293,7 +348,7 @@ impl Whole {
         }
         let images = std::iter::once((image, &analysis))
             .chain(parts.iter().copied().zip(&part_analyses))
-            .chain(displaced.iter().zip(&displaced_analyses))
+            .chain(under.iter().map(|&(image, _)| image).zip(&displaced_analyses))
             .map(|(image, analysis)| (image.image_base(), image.size_of_image(), analysis.ported().count()))
             .collect();
         let warnings = analysis
@@ -803,13 +858,14 @@ pub fn lift_frozen_with(image: &Image, analysis: &Analysis<'_>, with: &[Companio
 }
 
 /// [`lift_with`] on `threads` threads, or on as many as the host and the program's size call for,
-/// each function frozen with `freeze`. The programs of `displaced` run where one of `with` is
-/// loaded later: their functions join under [`DISPLACED`] addresses.
+/// each function frozen with `freeze`. The programs of `displaced` run where another program
+/// runs at other times: their functions join under the addresses their tag ([`DISPLACED`] or a
+/// multiple) gives them.
 fn lift_on(
     image: &Image,
     analysis: &Analysis<'_>,
     with: &[Companion<'_>],
-    displaced: &[Companion<'_>],
+    displaced: &[(u64, Companion<'_>)],
     options: LiftOptions,
     threads: Option<usize>,
     freeze: bool,
@@ -924,7 +980,7 @@ fn lift_on(
             .iter()
             .filter(|c| c.image.is_resident())
             .map(|c| Resident::of(c.image, c.analysis))
-            .chain(displaced.iter().map(|c| Resident { tag: DISPLACED, ..Resident::of(c.image, c.analysis) }))
+            .chain(displaced.iter().map(|&(tag, c)| Resident { tag, ..Resident::of(c.image, c.analysis) }))
             .collect(),
         windows: HashMap::new(),
         warnings: Vec::new(),
@@ -989,8 +1045,8 @@ fn lift_on(
     for (image, analysis) in &images {
         lift_functions(image, analysis, &mut lifted, threads, freeze);
     }
-    for program in displaced {
-        lift_displaced(program, &images, &mut lifted, threads, freeze);
+    for &(tag, program) in displaced {
+        lift_displaced(tag, &program, &mut lifted, threads, freeze);
     }
     // A function whose address the code or the data holds is a root as well: a window procedure
     // or a thread's start the system calls back, whose callers the raise never sees, so it keeps
@@ -1014,7 +1070,7 @@ fn lift_on(
         started.contains(&va)
             || named.contains(name)
             || images.iter().any(|(_, a)| of(a, va))
-            || va & DISPLACED != 0 && displaced.iter().any(|c| of(c.analysis, va & !DISPLACED))
+            || displaced.iter().any(|(tag, c)| va & !u64::from(u32::MAX) == *tag && of(c.analysis, va & u64::from(u32::MAX)))
     };
     let entries: Vec<Const> = lifted
         .functions
@@ -1109,25 +1165,23 @@ fn is_root(f: &ra_asm_analysis::Function) -> bool {
     })
 }
 
-/// Lifts `program`, which runs where one of `images` is loaded later, into `lifted`: against the
-/// functions of the images that are there with it and its own, which then take the names and the
-/// addresses [`DISPLACED`] gives them.
-fn lift_displaced(program: &Companion<'_>, images: &[(&Image, &Analysis<'_>)], lifted: &mut Lifted, threads: Option<usize>, freeze: bool) {
+/// Lifts `program`, which runs where another program runs at other times, into `lifted`: against
+/// its own functions and those of the other programs that lie outside it, which are there with
+/// it; its own then take the names and the addresses `tag` gives them.
+fn lift_displaced(tag: u64, program: &Companion<'_>, lifted: &mut Lifted, threads: Option<usize>, freeze: bool) {
     let mut own = lifted.worker();
-    for (_, analysis) in images.iter().filter(|(image, _)| image.loaded) {
-        for f in analysis.ported() {
-            own.functions.remove(&f.entry);
-        }
-    }
+    let start = program.image.image_base();
+    let len = u64::from(program.image.size_of_image());
+    own.functions.retain(|&at, _| at.wrapping_sub(start) >= len);
     let mut renamed = HashMap::new();
     for f in program.analysis.ported() {
         let name = function_name(f.entry);
-        let apart = function_name(DISPLACED | f.entry);
+        let apart = function_name(tag | f.entry);
         if is_root(f) {
             own.roots.insert(name.clone());
         }
         own.functions.insert(f.entry, name.clone());
-        lifted.functions.insert(DISPLACED | f.entry, apart.clone());
+        lifted.functions.insert(tag | f.entry, apart.clone());
         renamed.insert(name, apart);
     }
     let data_before = own.data.len();
