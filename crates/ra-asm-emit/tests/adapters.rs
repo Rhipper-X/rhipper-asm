@@ -119,6 +119,15 @@ fn the_program_sees_an_x86_view() {
     // the same text as union_and_callback_adapters', which parses it (one scratch file for both)
 }
 
+/// A module whose only structure is the `SYSTEM_INFO` shown as an x86 process sees it: the fields
+/// written as values bring the value helpers with them.
+#[test]
+fn an_x86_view_alone_brings_its_helpers() {
+    let unit = imports_unit(&[("GetSystemInfo", 1)]);
+    assert_has(&unit.adapters, "__attribute__((unused)) static inline void ra_put(");
+    syntax_check("system-info-alone", &unit.adapters);
+}
+
 /// The wrappers parse as C and as C++ against the runtime's header, when clang is on the PATH.
 fn syntax_check(name: &str, text: &str) {
     let Some(clang) = std::env::var_os("PATH").and_then(|path| ra_asm_testing::tools::find_in("clang", &path)) else {

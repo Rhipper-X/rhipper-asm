@@ -124,6 +124,7 @@ pub fn adapters(module: &Module) -> Adapters {
                     }
                     conversions.entry((record.name, false)).or_insert_with(|| to_host(record, steps));
                     if back {
+                        values |= steps.iter().any(|step| x86_view(record, step).is_some());
                         conversions.entry((record.name, true)).or_insert_with(|| to_guest(record, steps));
                     }
                 }
@@ -576,6 +577,11 @@ const X86_VIEW: &[(&str, &str, u64)] = &[
     ("_SYSTEM_INFO", "lpMaximumApplicationAddress", 0x7FFE_FFFF),
 ];
 
+/// The value of [`X86_VIEW`] that `step` of `record` writes, when it is one of its fields.
+fn x86_view(record: &Record, step: &Step) -> Option<u64> {
+    X86_VIEW.iter().find(|&&(r, f, _)| r == record.name && f == step.field).map(|&(_, _, value)| value)
+}
+
 /// The conversion of the host's `record` back into the program's; the program's padding keeps
 /// what it held.
 fn to_guest(record: &Record, steps: &[Step]) -> String {
@@ -583,7 +589,7 @@ fn to_guest(record: &Record, steps: &[Step]) -> String {
     for s in steps {
         let what = format!("the host's {}.{} does not fit in {} bytes", record.name, s.field, s.narrow);
         let (host, guest) = (s.at64, s.at32);
-        if let Some(&(_, _, value)) = X86_VIEW.iter().find(|&&(r, f, _)| r == record.name && f == s.field) {
+        if let Some(value) = x86_view(record, s) {
             let _ = writeln!(out, "    ra_put(guest + {guest}, {}, {value:#x}); // {}: what an x86 process sees", s.narrow, s.field);
             continue;
         }
