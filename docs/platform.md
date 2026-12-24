@@ -301,8 +301,9 @@ without its link-time optimization, for an interpreter at speed that links in se
   parent) is a disc. The drive reports itself as version C0, so GetQ, VideoCD and the unlocks
   are invalid commands, and the speed of a Forward or Backward search is not documented (it
   takes four sectors more each time it is sent, up to twelve). A program loaded from a disc is
-  the processor's, not lifted, and the kernel's lifted functions are left once a program
-  patches the kernel in RAM: a game runs at about half the console's speed.
+  the processor's, not lifted (a program that patches the kernel in RAM leaves the processor
+  only the functions whose own bytes it changed, while they differ): a game runs at about half
+  the console's speed.
 - PlayStation's display hands the host the whole video memory's frame each vertical blank: an
   interlaced picture is its two fields woven, where the console shows one field a blank and
   keeps the other's lines from the blank before; the two differ only for a program that draws

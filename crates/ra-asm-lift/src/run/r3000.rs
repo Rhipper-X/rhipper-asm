@@ -82,10 +82,9 @@ pub(super) struct Processor {
     returned: u32,
     /// The program a ROM is beside was entered in the shell's stead.
     booted: bool,
-    /// For each run of code the program copies into RAM ([`crate::Resident`]): the watch of its
-    /// range, and the functions looked at since the last write there, each with whether the RAM
-    /// holds its bytes.
-    resident: Vec<(usize, Addresses<bool>)>,
+    /// For each run of code the program copies into RAM ([`crate::Resident`]): which of its
+    /// functions the RAM holds.
+    resident: Vec<Held>,
     /// Whether an address is inside a function of the resident program of a tag, past its entry.
     inside: std::collections::HashMap<(u64, u64), bool>,
     /// The calls and jumps of lifted code through the run that are open, innermost last: each
@@ -129,6 +128,32 @@ impl Processor {
             gte,
             vector,
         })
+    }
+}
+
+/// The functions of a run of code the program copied into RAM ([`crate::Resident`]) whose bytes
+/// the RAM was looked at for, each with whether it holds them and kept until a write lands in its
+/// own instructions (one another program was loaded over is asked about as often as one that is
+/// there): a program that patches one function of a kernel leaves the others lifted, and the patched one is lifted
+/// again once its bytes are back.
+struct Held {
+    /// The watch of the range the program's functions lie in.
+    watch: usize,
+    functions: Addresses<bool>,
+}
+
+impl Held {
+    fn new(memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident) -> Self {
+        let (start, len) = part.code();
+        Self { watch: memory.watch(start, len), functions: Addresses::default() }
+    }
+
+    /// Whether the RAM holds the bytes the function of `part` at `at` was lifted from.
+    fn holds(&mut self, memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident, at: u64) -> bool {
+        for (from, to) in memory.take_writes(self.watch) {
+            self.functions.retain(|&entry, _| !part.touches(entry, from, to));
+        }
+        *self.functions.entry(at).or_insert_with(|| part.holds(at, |start, len| memory.read_vec(start, len).ok()))
     }
 }
 
@@ -849,20 +874,10 @@ impl Runtime<'_> {
         let lifted = self.lifted;
         let Ok(processor) = self.processor() else { return Ok(true) };
         while processor.resident.len() < lifted.resident.len() {
-            let (start, len) = lifted.resident[processor.resident.len()].code();
-            processor.resident.push((vm.memory.watch(start, len), Addresses::default()));
+            let held = Held::new(&mut vm.memory, &lifted.resident[processor.resident.len()]);
+            processor.resident.push(held);
         }
-        let (watch, held) = &mut processor.resident[index];
-        if vm.memory.take_written(*watch) {
-            held.clear();
-        }
-        // A function another program's was loaded over is asked about as often as one that is there.
-        if let Some(&holds) = held.get(&at) {
-            return Ok(holds);
-        }
-        let holds = lifted.resident[index].holds(at, |start, len| vm.memory.read_vec(start, len).ok());
-        self.processor()?.resident[index].1.insert(at, holds);
-        Ok(holds)
+        Ok(processor.resident[index].holds(&mut vm.memory, &lifted.resident[index], at))
     }
 
     /// The resident programs `at` is in that count there: a program another is loaded over while

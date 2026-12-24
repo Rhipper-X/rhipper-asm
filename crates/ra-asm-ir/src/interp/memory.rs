@@ -207,8 +207,8 @@ pub struct Memory {
     /// The program's instructions run so far, the one that loads with them, as the run that
     /// loads tells it: what a device's [`Device::reach`] is given.
     pub instructions: u64,
-    /// The ranges [`Memory::watch`] named, each with whether it was written since it was asked.
-    watched: Vec<(u64, u64, bool)>,
+    /// The ranges [`Memory::watch`] named, each with what of it was written since it was asked.
+    watched: Vec<Watch>,
     /// The byte order of the program's words: the module's, which [`Memory::read_word`] and
     /// [`Memory::write_word`] follow; the fixed-width accessors stay in the host's order, the
     /// order of the machine state.
@@ -217,6 +217,39 @@ pub struct Memory {
 
 /// The page the writes are tracked by.
 const PAGE: u64 = 0x1000;
+
+/// The most spans a watch keeps apart: past them it keeps the one span that holds them all,
+/// which says less of where the writes were but never that a written byte was not.
+const WATCH_SPANS: usize = 32;
+
+/// A range [`Memory::watch`] named, and the spans of it written since it was asked, each its
+/// start and its end.
+struct Watch {
+    start: u64,
+    end: u64,
+    written: Vec<(u64, u64)>,
+}
+
+impl Watch {
+    /// The bytes from `from` to `to`, which lie in the range, were written.
+    fn wrote(&mut self, from: u64, to: u64) {
+        if self.written.iter().any(|&(start, end)| start <= from && to <= end) {
+            return;
+        }
+        if let Some(last) = self.written.last_mut()
+            && from <= last.1
+            && last.0 <= to
+        {
+            *last = (last.0.min(from), last.1.max(to));
+        } else if self.written.len() < WATCH_SPANS {
+            self.written.push((from, to));
+        } else {
+            let all = self.written.iter().fold((from, to), |all, &(start, end)| (all.0.min(start), all.1.max(end)));
+            self.written.clear();
+            self.written.push(all);
+        }
+    }
+}
 
 impl Memory {
     pub fn new() -> Self {
@@ -281,14 +314,16 @@ impl Memory {
     /// program copied there, which is the lifted function of its address while it stays as it
     /// was copied.
     pub fn watch(&mut self, start: u64, len: u64) -> usize {
-        self.watched.push((start, len, true));
+        let end = start.saturating_add(len);
+        self.watched.push(Watch { start, end, written: vec![(start, end)] });
         self.watched.len() - 1
     }
 
-    /// Whether the range of watch `number` was written since the last ask; a new watch says so
-    /// once.
-    pub fn take_written(&mut self, number: usize) -> bool {
-        self.watched.get_mut(number).is_some_and(|watch| std::mem::take(&mut watch.2))
+    /// The spans of the range of watch `number` written since the last ask, each its start and
+    /// its end, none when nothing was: so a reader of the range rereads only what changed. A new
+    /// watch gives its whole range once.
+    pub fn take_writes(&mut self, number: usize) -> Vec<(u64, u64)> {
+        self.watched.get_mut(number).map(|watch| std::mem::take(&mut watch.written)).unwrap_or_default()
     }
 
     /// Counts the writes to the `len` bytes at `start` from now on: a console's RAM, apart from
@@ -558,9 +593,11 @@ impl Memory {
                 self.enqueue();
             }
         }
-        for (start, len, written) in &mut self.watched {
-            if address < *start + *len && *start < address + bytes.len() as u64 {
-                *written = true;
+        let end = address.saturating_add(bytes.len() as u64);
+        for watch in &mut self.watched {
+            let (from, to) = (address.max(watch.start), end.min(watch.end));
+            if from < to {
+                watch.wrote(from, to);
             }
         }
         let region = self.locate(address, bytes.len() as u64)?;

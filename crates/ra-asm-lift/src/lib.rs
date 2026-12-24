@@ -157,6 +157,12 @@ impl Resident {
             expected.is_some_and(|bytes| read(start, end - start).is_none_or(|now| now == bytes))
         })
     }
+
+    /// Whether a write of the bytes from `from` to `to` lands in the instructions of the function
+    /// at `at`: a write elsewhere leaves the bytes [`Resident::holds`] compares as they were.
+    pub fn touches(&self, at: u64, from: u64, to: u64) -> bool {
+        self.functions.get(&at).is_some_and(|ranges| ranges.iter().any(|&(start, end)| from < end && start < to))
+    }
 }
 
 /// What the addresses of a program's functions carry in [`Lifted::functions`] where another

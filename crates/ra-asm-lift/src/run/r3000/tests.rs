@@ -1,6 +1,53 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use ra_asm_ir::interp::{Memory, Region};
+
+use super::Held;
 use super::stats::{Counts, There, Why, why};
+
+/// A kernel in RAM with three lifted functions, and a program that patches the second: the two
+/// others stay lifted without the RAM being read again, and the second is lifted again once its
+/// bytes are back.
+#[test]
+fn a_patched_function_leaves_the_others_lifted_and_comes_back_with_its_bytes() {
+    let bytes: Vec<u8> = (0..=u8::MAX).collect();
+    let kernel = crate::Resident {
+        tag: 0,
+        start: 0x8000_1000,
+        bytes: bytes.clone(),
+        functions: BTreeMap::from([
+            (0x8000_1000, vec![(0x8000_1000, 0x8000_1020)]),
+            (0x8000_1040, vec![(0x8000_1040, 0x8000_1050), (0x8000_1060, 0x8000_1070)]),
+            (0x8000_1080, vec![(0x8000_1080, 0x8000_10a0)]),
+        ]),
+        continuations: BTreeSet::new(),
+    };
+    let mut memory = Memory::new();
+    memory.add_region(Region::owned(0x8000_0000, 0x2000, "ram"));
+    memory.write(0x8000_1000, &bytes).unwrap();
+    let mut held = Held::new(&mut memory, &kernel);
+    let entries = [0x8000_1000, 0x8000_1040, 0x8000_1080];
+    let lifted = |held: &mut Held, memory: &mut Memory| entries.map(|at| held.holds(memory, &kernel, at));
+    assert_eq!(lifted(&mut held, &mut memory), [true; 3]);
+
+    // A write between the second's blocks, and one to the kernel's data between its functions,
+    // change no function's bytes.
+    memory.write_u32(0x8000_1050, 0xdead_beef).unwrap();
+    memory.write_u32(0x8000_1030, 0xdead_beef).unwrap();
+    assert_eq!(lifted(&mut held, &mut memory), [true; 3]);
+    assert_eq!(held.functions.len(), 3);
+
+    // The patch of the second's last block.
+    let patch = 0x8000_1064;
+    let was = memory.read_u32(patch).unwrap();
+    memory.write_u32(patch, 0x0800_0000).unwrap();
+    assert_eq!(lifted(&mut held, &mut memory), [true, false, true]);
+    assert_eq!(held.functions, [(0x8000_1000, true), (0x8000_1040, false), (0x8000_1080, true)].into_iter().collect());
+
+    // The program puts the kernel's bytes back.
+    memory.write_u32(patch, was).unwrap();
+    assert_eq!(lifted(&mut held, &mut memory), [true; 3]);
+}
 
 /// A made program at `0x8001_0000` with two lifted functions, `0x8001_0000..0x8001_0020` and
 /// `0x8001_0040..0x8001_0060`, and code after them the lift found no function in.
