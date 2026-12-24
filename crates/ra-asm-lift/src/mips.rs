@@ -786,7 +786,10 @@ impl Lifter<'_, '_> {
 
     /// `v0 = ra_bios_<name>(a0, ...)`, its result a word as the BIOS leaves it.
     fn bios_function(&mut self, block: BlockId, call: BiosCall) {
-        let mut args: Vec<(Type, Operand)> = (0..call.params).map(|i| (Type::I64, self.reg64(block, 4 + i).into())).collect();
+        let mut args: Vec<(Type, Operand)> = (0..call.registers()).map(|i| (Type::I64, self.reg64(block, 4 + i).into())).collect();
+        if call.params > call.registers() {
+            args.push((Type::I64, self.reg64(block, SP).into()));
+        }
         // `setjmp` saves the caller's registers, which are the state's: its second argument is
         // where the state is, not `a1`.
         if call.name == crate::raise::prototypes::PSX_SETJMP {
@@ -1180,11 +1183,13 @@ impl Lifter<'_, '_> {
         if let Some(sum) = sum {
             self.indexed.insert(w.rd(), sum);
         }
-        // `addiu` and `ori` completing an address: its data global's in standalone mode.
+        // `addiu` and `ori` completing an address: its data global's in standalone mode, a word
+        // sign-extended as the `lui` under it left it, so it compares with the words built on it.
         if matches!(w.op(), 9 | 13)
             && let Some(at) = self.upper_value(rt).and_then(|v| self.data_address(v))
         {
-            self.set64(block, rt, at);
+            let at = self.m.b.cast(block, Cast::Trunc, Type::I64, at, Type::I32, "at");
+            self.set32(block, rt, at);
             return block;
         }
         match w.op() {
@@ -1330,10 +1335,10 @@ impl Lifter<'_, '_> {
                 };
                 let p = self.cop0_ptr(block, rd);
                 self.m.b.store(block, Type::I64, v, p);
-                // What a write of the R3000's status changes is the machine's to see.
+                // What a write of the R3000's status changes is the machine's to see, in the
+                // coprocessor's global, which every level keeps.
                 if self.r3000 && rd == STATUS {
-                    let args = vec![(Type::Ptr, self.m.state.into())];
-                    self.m.b.call(block, crate::state::psx_status_type(), Callee::Direct(crate::state::PSX_STATUS.into()), args, "");
+                    self.m.b.call(block, crate::state::psx_status_type(), Callee::Direct(crate::state::PSX_STATUS.into()), Vec::new(), "");
                 }
             }
             // The R3000's `rfe`: the status register's mode stack pops, the two older pairs of its

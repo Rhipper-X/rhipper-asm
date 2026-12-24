@@ -448,7 +448,8 @@ impl Memory {
     }
 
     /// Starts a log of the accesses: the bytes read before they were written, and the bytes
-    /// written. There is one log: arming again starts it over.
+    /// written, a device register's among them as the device answered or took them. There is one
+    /// log: arming again starts it over.
     pub fn arm(&mut self) {
         self.log = Some(Log::default());
     }
@@ -509,6 +510,7 @@ impl Memory {
         if buf.is_empty() {
             return Ok(());
         }
+        let asked = address;
         let address = self.place(address);
         if let Some(at) = self.devices.iter().position(|d| d.holds(address, buf.len() as u64)) {
             // A device's register is read past the cache as the RAM is, after the queue.
@@ -534,6 +536,15 @@ impl Memory {
             // A device's register read counts with the reads of the counted range: both are
             // what a program that waits looks at.
             self.loads += 1;
+            // The log has the register where the program named it, which a replay with no
+            // mirrors reads it at.
+            if let Some(log) = &mut self.log {
+                for (at, &byte) in (asked..).zip(buf.iter()) {
+                    if !log.writes.contains_key(&at) {
+                        log.reads.entry(at).or_insert(byte);
+                    }
+                }
+            }
             return Ok(());
         }
         if address.wrapping_sub(self.counted.0) < self.counted.1 {
@@ -578,10 +589,14 @@ impl Memory {
         if bytes.is_empty() {
             return Ok(());
         }
+        let asked = address;
         let address = self.place(address);
         if let Some(mapped) = self.device(address, bytes.len() as u64) {
             mapped.device.write(address, bytes);
             self.device_written = true;
+            if let Some(log) = &mut self.log {
+                log.writes.extend((asked..).zip(bytes.iter().copied()));
+            }
             return Ok(());
         }
         if self.roms.iter().any(|&(start, len)| address.wrapping_sub(start) < len) {

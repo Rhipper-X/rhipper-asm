@@ -24,7 +24,7 @@ use ra_asm_lift::raise::abi::Signature;
 use ra_asm_lift::{LiftOptions, Lifted, RaiseLevel, X87Unit};
 use ra_asm_pe::Image;
 use ra_asm_testing::manifest::{self, Evidence};
-use ra_asm_verify::{Replayer, Vector};
+use ra_asm_verify::{Laid, Replayer, Vector};
 
 /// The programs of `testdata/bin` that run to their end through the interpreter on their own:
 /// no argument, no file of their own, no window and no second image to load.
@@ -104,7 +104,7 @@ fn every_committed_vector_of_the_fixtures_replays_at_each_level() {
                             if recorded {
                                 seeded.lock().unwrap().push(name);
                             }
-                            let replayed = replay(name, &vectors);
+                            let replayed = replay(name, &vectors, None);
                             results.lock().unwrap().push((name, replayed));
                         }
                     })
@@ -160,6 +160,79 @@ fn every_committed_vector_of_the_fixtures_replays_at_each_level() {
     if seeded.is_empty() {
         assert!(elapsed < REPLAY_WITHIN, "the replay took {:.1} s, past {} s", elapsed.as_secs_f64(), REPLAY_WITHIN.as_secs());
     }
+}
+
+/// The PlayStation fixtures of `testdata/bin`: PS-X EXEs for the R3000 that print through the
+/// BIOS and run to their end through the interpreter over the answered kernel.
+const PSX: &[&str] = &["hello_psx", "gte_psx"];
+
+/// The PlayStation fixtures' committed vectors hold every function their runs enter, and each
+/// replays at the machine, the promoted and the ABI level with no difference: the R3000's lift
+/// and raise are checked function by function as the PE fixtures' are, with nothing held known.
+#[test]
+fn psx_programs_replay_their_vectors_at_each_level() {
+    // The interpreter recurses with the program's calls, past a test thread's stack.
+    let worker = std::thread::Builder::new()
+        .name("fixtures-psx".to_owned())
+        .stack_size(256 << 20)
+        .spawn(|| {
+            for name in PSX {
+                psx_replays(name);
+            }
+        })
+        .expect("a worker starts");
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Runs the PlayStation program `name` at the machine level, recording its vectors, and checks
+/// the run, the committed vectors against what it entered and their replay at each level. With no
+/// file committed, or under [`rewrite`], the run's vectors are written where they are committed.
+fn psx_replays(name: &str) {
+    let image = image(name);
+    assert_eq!(image.platform(), Some("psx"), "{name}: a PS-X EXE");
+    let machine = lifted(&image, RaiseLevel::Machine);
+    let (recording, outcome) =
+        ra_asm_verify::record(&image, &machine, &ra_asm_lift::run::Options::default()).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    assert_eq!(outcome.stop, None, "{name}: the run stopped");
+    let expected = root().join("testdata/expected").join(format!("{name}.txt"));
+    let expected = std::fs::read_to_string(&expected).unwrap_or_else(|error| panic!("{}: {error}", expected.display()));
+    let output = String::from_utf8_lossy(&outcome.output).replace("\r\n", "\n");
+    assert_eq!(output.trim_end(), expected.replace("\r\n", "\n").trim_end(), "{name}: the run printed other than its source does");
+    assert!(!recording.activations.is_empty(), "{name}: the run entered no function of the image");
+
+    let file = root().join("testdata/vectors/fn").join(format!("{name}.fv"));
+    let vectors = match committed(&file).filter(|_| !rewrite()) {
+        Some(vectors) => vectors,
+        None => {
+            let text =
+                ra_asm_verify::record::file(&recording.vectors).unwrap_or_else(|error| panic!("{name}: writing its vectors: {error}"));
+            std::fs::write(&file, text).unwrap_or_else(|error| panic!("writing {}: {error}", file.display()));
+            println!("recorded and wrote the vectors of {name}: commit {}", file.display());
+            recording.vectors
+        }
+    };
+
+    let kept: HashSet<&str> = vectors.iter().map(|vector| vector.function.as_str()).collect();
+    let missing: Vec<&str> = recording.activations.keys().map(String::as_str).filter(|function| !kept.contains(function)).collect();
+    assert!(
+        missing.is_empty(),
+        "{name}: the run entered {} functions the committed vectors hold none of: {}",
+        missing.len(),
+        missing.join(", ")
+    );
+
+    // The R3000's `gp` is a global of the lift at every level, read where the run had it.
+    let laid = Laid::of(&image, &machine).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    let replayed = replay(name, &vectors, Some(&laid));
+    println!("{name}: replayed {} vectors of {} functions at three levels", replayed.vectors, kept.len());
+    assert!(
+        replayed.differences.is_empty(),
+        "{name}: {} functions and levels differ:\n{}",
+        replayed.differences.len(),
+        replayed.differences.join("\n")
+    );
 }
 
 /// The functions and levels `file` holds as differing, each line by its [`key`]; none when there
@@ -259,19 +332,29 @@ fn not_native(name: &str, outcome: &ra_asm_lift::run::Outcome) -> Option<String>
 }
 
 /// Replays the vectors of `name` at the machine, the promoted and the ABI level, the vectors of
-/// each function in the order the run kept them, up to each level's first difference.
-fn replay(name: &str, vectors: &[Vector]) -> Replayed {
+/// each function in the order the run kept them, up to each level's first difference. Told where
+/// the run laid out the lift's globals (`laid`), the promoted and the ABI level read them there.
+fn replay(name: &str, vectors: &[Vector], laid: Option<&Laid>) -> Replayed {
     let image = image(name);
     let mut differences = Vec::new();
     for level in [RaiseLevel::Machine, RaiseLevel::Promoted] {
         let lifted = lifted(&image, level);
         let replayer = Replayer::new(&image, &lifted, level).unwrap_or_else(|error| panic!("{name}: {error:#}"));
-        differences.extend(first_differences(name, level, &replayer, vectors));
+        differences.extend(first_differences(name, level, &recorded(replayer, laid), vectors));
     }
     let (abi, signatures) = signed(&image);
     let replayer = Replayer::with_signatures(&image, &abi, &signatures).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    let replayer = recorded(replayer, laid);
     differences.extend(first_differences(name, RaiseLevel::Abi, &replayer, vectors));
     Replayed { vectors: vectors.len(), differences }
+}
+
+/// `replayer`, told where the run laid out the lift's globals when `laid` says.
+fn recorded<'a>(replayer: Replayer<'a>, laid: Option<&Laid>) -> Replayer<'a> {
+    match laid {
+        Some(laid) => replayer.with_recorded(laid),
+        None => replayer,
+    }
 }
 
 /// The line of each function whose vectors differ at `level`: the first of them that does.

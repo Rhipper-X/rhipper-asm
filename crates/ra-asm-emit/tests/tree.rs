@@ -20,7 +20,7 @@ use ra_asm_ir::{BinOp, BlockId, FnType, Function, FunctionBuilder, ICond, Inst, 
 use ra_asm_lift::raise::abi::Signature;
 use ra_asm_lift::{LiftOptions, Lifted, RaiseLevel, X87Unit};
 use ra_asm_pe::Image;
-use ra_asm_verify::{Replayer, Runner};
+use ra_asm_verify::{Laid, Replayer, Runner};
 
 /// A host no function of these tests calls.
 struct NoHost;
@@ -472,7 +472,10 @@ fn trees_of(name: &str) -> Trees {
     let (abi, signatures) = signed(&image);
     let trees: HashMap<&str, Structured> =
         abi.module.functions.iter().filter(|f| !f.blocks.is_empty()).map(|f| (f.name.as_str(), structure(f, &Graph::of(f)))).collect();
-    let replayer = Replayer::with_signatures(&image, &abi, &signatures).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    let mut replayer = Replayer::with_signatures(&image, &abi, &signatures).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    if let Some(laid) = laid(&image) {
+        replayer = replayer.with_recorded(&laid);
+    }
     let runner: &Runner<'_> = &|vm, host, body, function, args| match trees.get(function) {
         Some(tree) => run_tree(vm, host, body, tree, args),
         None => Err(Stop::fault(format!("@{function} has no tree"))),
@@ -507,6 +510,20 @@ fn trees_of(name: &str) -> Trees {
 fn image(name: &str) -> Image {
     let path = root().join("testdata/bin").join(format!("{name}.exe"));
     ra_asm_pe::load(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()))
+}
+
+/// Where the run of a `PlayStation` program laid out the lift's globals, whose `gp` its functions
+/// read at every level; none for another program, whose trees replay over their own.
+fn laid(image: &Image) -> Option<Laid> {
+    if image.platform() != Some("psx") {
+        return None;
+    }
+    let analysis = ra_asm_analysis::analyze(image);
+    let mut machine = ra_asm_lift::lift_with(image, &analysis, LiftOptions { standalone: false, x87: X87Unit::Double });
+    let options = machine.raise_options(RaiseLevel::Machine);
+    ra_asm_lift::raise(&mut machine.module, &machine.roots, options);
+    machine.apply_names(&analysis, None);
+    Some(Laid::of(image, &machine).unwrap_or_else(|error| panic!("the globals of the machine level: {error:#}")))
 }
 
 /// `image` lifted standing alone and raised to the ABI level, with the signatures of its

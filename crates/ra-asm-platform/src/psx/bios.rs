@@ -344,9 +344,13 @@ impl Psx {
                 self.tty(&bytes);
                 value(0)
             }
+            // The arguments past `a3` are the caller's words from 16 bytes above the stack
+            // pointer, the fifth argument: as many as the format could take.
             "printf" => {
                 let spec = text(memory, a0);
-                let mut given = [a1, a2, a(3)].into_iter();
+                let wanted = spec.iter().filter(|&&c| c == b'%' || c == b'*').count().saturating_sub(3);
+                let stacked: Vec<u32> = (0..wanted as u32).map(|k| memory.u32(u64::from(a(4).wrapping_add(16 + 4 * k)))).collect();
+                let mut given = [a1, a2, a(3)].into_iter().chain(stacked);
                 let out = crate::printf::format(memory, &spec, || given.next().unwrap_or(0));
                 self.tty(&out);
                 value(out.len() as u32)

@@ -681,8 +681,11 @@ fn analyze_with(
     // it popped what its callee says) still pops what its own instruction says: the `N` of
     // `ret N`. Without it a method that calls a virtual function with an argument and ends in
     // `ret 8` popped nothing by its signature, its universal entry point recorded nothing
-    // popped, and the caller that asked what it popped read its own locals eight bytes off.
-    if !target.is_64() {
+    // popped, and the caller that asked what it popped read its own locals eight bytes off. A
+    // return that pops no return address (ARM's, MIPS's) pops none of its caller's arguments
+    // either: what moves the stack pointer with it (the `addiu sp` in the delay slot of `jr ra`)
+    // is the function's own frame.
+    if !target.is_64() && pushed != 0 {
         for (bi, block) in f.blocks.iter().enumerate() {
             let unwinding = block.name.starts_with("eh.") && !block.name.starts_with("eh.ok.");
             if matches!(block.terminator, Terminator::Ret(_))

@@ -1244,7 +1244,10 @@ impl Runtime<'_> {
             return Err(Stop::fault(format!("a BIOS call through {entry:#x} with {number:#x} in t1, which the table does not name")));
         };
         self.r3000_flush(vm, state, cpu)?;
-        let mut args: Vec<Value> = (0..usize::from(call.params)).map(|i| Value::Int(u128::from(sext(cpu.r[4 + i])))).collect();
+        let mut args: Vec<Value> = (0..usize::from(call.registers())).map(|i| Value::Int(u128::from(sext(cpu.r[4 + i])))).collect();
+        if call.params > call.registers() {
+            args.push(Value::Int(u128::from(sext(cpu.r[29]))));
+        }
         if call.name == PSX_SETJMP {
             args[1] = Value::Int(u128::from(state));
         }

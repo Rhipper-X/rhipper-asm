@@ -1050,7 +1050,9 @@ pub fn arity(name: &str) -> Option<usize> {
 
 /// A function of the `PlayStation` BIOS, which a program calls by jumping to the entry point of
 /// its table (`0xa0`, `0xb0` or `0xc0`) with its number in `t1`: its name, how many of `a0..a3`
-/// it reads, and whether it answers in `v0`. A variadic one (`printf`) reads all four registers.
+/// it reads, and whether it answers in `v0`. A variadic one (`printf`) reads all four registers
+/// and takes the stack pointer as a fifth argument: its arguments past `a3` are the caller's, from
+/// 16 bytes above it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BiosCall {
     pub table: u8,
@@ -1064,6 +1066,11 @@ impl BiosCall {
     /// The runtime function the lift calls for it: `ra_bios_<name>`.
     pub fn symbol(&self) -> String {
         format!("ra_bios_{}", self.name)
+    }
+
+    /// How many of `a0..a3` it reads; past them, its one more argument is the stack pointer.
+    pub fn registers(&self) -> u8 {
+        self.params.min(4)
     }
 
     /// `i64 (i64 ...)` of its register arguments, or `void` when it answers nothing.
@@ -1133,7 +1140,7 @@ const PSX_BIOS: &[(u8, u8, &str, u8, bool)] = &[
     (0xa0, 0x3c, "std_out_putchar", 1, false),
     (0xa0, 0x3d, "std_in_gets", 1, true),
     (0xa0, 0x3e, "std_out_puts", 1, false),
-    (0xa0, 0x3f, "printf", 4, true),
+    (0xa0, 0x3f, "printf", 5, true),
     (0xa0, 0x44, "FlushCache", 0, false),
     (0xa0, 0x49, "GPU_cw", 1, false),
     (0xa0, 0x54, "_96_init", 0, false),

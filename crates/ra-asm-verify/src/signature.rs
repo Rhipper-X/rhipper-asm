@@ -75,9 +75,10 @@ impl Convention {
         read(registers, name).ok_or_else(|| anyhow!("{function}: the vector does not hold {name}"))
     }
 
-    /// The stack pointer `vector` was entered with.
+    /// The stack pointer `vector` was entered with, at the address width: a MIPS register holds a
+    /// 32-bit address sign-extended.
     pub fn entry_stack_pointer(&self, vector: &Vector) -> Result<u64> {
-        Ok(self.register(&vector.function, &vector.entry, self.target.sp())? as u64)
+        Ok((self.register(&vector.function, &vector.entry, self.target.sp())? & mask(self.target.bits)) as u64)
     }
 
     /// The arguments `vector` entered a function of `signature` with, in the order the raise
@@ -136,7 +137,7 @@ impl Convention {
                 Ok(Some(Returned { register: register.to_owned(), value, bits: 64 }))
             }
             (_, Some(Kind::Int)) => {
-                let register = name(Slot::Gpr(0))?;
+                let register = name(self.target.int_return())?;
                 let bits = width.min(self.target.bits);
                 Ok(Some(Returned { register: register.to_owned(), value: Value::int(held(register)?, bits), bits }))
             }
