@@ -808,7 +808,8 @@ mod tests {
         for word in [0xa000_0000, 0x0000_0040, 0x0001_0001, 0x0000_4210] {
             gpu.gp0(word);
         }
-        gpu.gp0(0xe100_0201);
+        // Page (64, 0) at fifteen bits, dithered: a paletted depth would read palette entry 0.
+        gpu.gp0(0xe100_0301);
         for word in [0x6481_8181, 0x0000_0000, 0x0000_0000, 0x0001_0001] {
             gpu.gp0(word);
         }

@@ -79,6 +79,33 @@ const UNRECORDED: &[(&str, &[&str])] = &[
     ("dma_otc_test", &["pass - testOtcBigTransfer", "pass - testOtcControlBitsAfterTransferWithChopping"]),
     ("gte_test_all", &["Total tests: 1150"]),
 ];
+/// The programs that stay short of the console for a reason no change of the runtime can reach,
+/// with the reason: what the console's run held that no program sets, or what no public source
+/// has exact. The board writes them under its rows and a failing `exact::` names its program's.
+const KNOWN: &[(&str, &str)] = &[
+    (
+        "cpu_io_access_bitwidth",
+        "T0_TARGET's word store and EXPANSION3's reads keep values the console's bus was left with, and GPUSTAT's bit 31 is the \
+         interlace field of the moment it was read",
+    ),
+    (
+        "gpu_lines",
+        "64 pixels, the last segment of each of its two gouraudMultiLine calls: the source sets the second colour twice (setRGB2) \
+         and never the fourth vertex's, so the console drew with what its stack held there",
+    ),
+    ("mdec_8bit", "no public source has the decoder's transform exact"),
+    ("mdec_frame_15bit", "no public source has the decoder's transform exact; this build reads by hand, see close::"),
+    ("mdec_frame_15bit_dma", "no public source has the decoder's transform exact; held close by close::"),
+    ("mdec_frame_24bit", "no public source has the decoder's transform exact; this build reads by hand, see close::"),
+    ("mdec_frame_24bit_dma", "no public source has the decoder's transform exact; held close by close::"),
+    ("mdec_movie_15bit", "no public source has the decoder's transform exact, and the reference is one frame of the film"),
+    ("mdec_movie_24bit", "no public source has the decoder's transform exact, and the reference is one frame of the film"),
+    (
+        "mdec_step_by_step_log",
+        "the decoder's status a word at a time depends on how long the console takes to decode a block (it says block 4 and \
+         empty where ours has block 1 out), and its addresses are of another build",
+    ),
+];
 /// The differences a failure names.
 const SHOWN: usize = 10;
 
@@ -196,6 +223,16 @@ fn lines(text: &str) -> Vec<String> {
                 && !RULES.iter().any(|(start, _)| line.starts_with(start))
         })
         .collect()
+}
+
+/// Why the program `id` stays short of the console, from [`KNOWN`].
+fn known(id: &str) -> Option<&'static str> {
+    KNOWN.iter().find(|(program, _)| *program == id).map(|&(_, why)| why)
+}
+
+/// The board's lines under its rows: each of [`KNOWN`]'s programs and its reason.
+fn reasons() -> String {
+    KNOWN.iter().map(|(id, why)| format!("# {id}: {why}\n")).collect()
 }
 
 /// The lines of [`UNRECORDED`] for the program `id`.
@@ -766,7 +803,7 @@ fn board() {
         .collect();
     assert!(worse.is_empty(), "ps1: rows got worse than {}:\n{}", board_path().display(), worse.join("\n"));
     if std::env::var("RA_PS1").is_ok_and(|v| v == "write") {
-        std::fs::write(board_path(), format!("{HEAD}{table}")).expect("the board is written");
+        std::fs::write(board_path(), format!("{HEAD}{table}{}", reasons())).expect("the board is written");
         eprintln!("ps1: wrote {}", board_path().display());
     }
 }
@@ -777,9 +814,10 @@ fn exact(id: &str) {
     let program = suite.program(id);
     let measured = measure(&program, tolerance(id));
     let row = &measured.row;
+    let why = known(id).map_or_else(String::new, |why| format!("\nknown: {why}"));
     assert!(
         row.exact.unwrap_or(true) && !row.fault,
-        "ps1: {id} is not the console's ({}); the first differences:\n{}",
+        "ps1: {id} is not the console's ({}); the first differences:\n{}{why}",
         row.line().split_whitespace().skip(1).collect::<Vec<_>>().join(" "),
         measured.differences.join("\n")
     );
@@ -877,8 +915,8 @@ fn close(id: &str) {
 /// The board's own rules, which need no suite.
 mod rules {
     use super::{
-        CAP, CAP_UNREFERENCED, CLEARED, Captured, JOBS, Pair, PathBuf, Program, QUIET, STILL, VRAM, against, align, board_path, committed,
-        compare, differing, end, expected_frames, lines, processes, same, tolerance, unoptimized, unrecorded,
+        CAP, CAP_UNREFERENCED, CLEARED, Captured, JOBS, KNOWN, Pair, PathBuf, Program, QUIET, STILL, VRAM, against, align, board_path,
+        committed, compare, differing, end, expected_frames, known, lines, processes, reasons, same, tolerance, unoptimized, unrecorded,
     };
 
     /// Nothing of a picture is skipped: outside its displayed part the console's picture of a
@@ -1035,6 +1073,20 @@ mod rules {
         assert!((0..=STILL).all(|_| !run(&kept)), "a run ends on a line its log is too old to have");
         kept.console.extend_from_slice(b"Done\n");
         assert!((0..STILL).all(|_| !run(&kept)) && run(&kept));
+    }
+
+    /// Each known reason names a program of the board that is not exact, once, and the board's
+    /// lines of reasons read back as no row.
+    #[test]
+    fn a_known_reason_is_of_a_row_short_of_the_console() {
+        let board = committed();
+        for (n, (id, why)) in KNOWN.iter().enumerate() {
+            assert!(!why.is_empty() && known(id) == Some(*why), "{id} has one reason");
+            assert!(KNOWN[..n].iter().all(|(other, _)| other != id), "{id} is known once");
+            assert!(board.get(*id).is_some_and(|row| row.exact == Some(false)), "{id} is a row of the board short of the console");
+        }
+        assert_eq!(reasons().lines().filter(|line| line.starts_with("# ")).count(), KNOWN.len(), "committed() skips each");
+        assert_eq!(known("gpu_quad"), None);
     }
 
     /// The board leaves four threads to the machine, runs at least one process and at most `JOBS`.
