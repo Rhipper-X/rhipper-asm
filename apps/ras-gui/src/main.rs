@@ -102,6 +102,8 @@ struct App {
     ended: bool,
     /// Whether the open title has a recompiled program that is current.
     built: bool,
+    /// What the page says of the open title's runs of its port: how much of the last was compiled.
+    runs: Option<String>,
     /// What went wrong outside a job, shown until the next thing done.
     fault: Option<String>,
 }
@@ -209,6 +211,7 @@ impl App {
             job: None,
             ended: true,
             built: false,
+            runs: None,
             fault: None,
         };
         if let Some(path) = given {
@@ -253,6 +256,7 @@ impl App {
         self.code = None;
         self.job = None;
         self.built = false;
+        self.runs = None;
         self.fault = None;
         self.filter.clear();
         self.tab = Tab::Overview;
@@ -295,7 +299,9 @@ impl App {
                 Answer::Title(Ok(title)) => {
                     self.settings.opened(&title.path);
                     self.save();
-                    self.built = title.port(&self.ports).is_built(&title);
+                    let port = title.port(&self.ports);
+                    self.built = port.is_built(&title);
+                    self.runs = port.runs();
                     self.title = Late::Here(title);
                 }
                 Answer::Title(Err(e)) => self.title = Late::Failed(e),
@@ -324,6 +330,14 @@ impl App {
                     Err(e) => self.fault = Some(format!("{e:#}")),
                 }
             }
+            // what a run of the port found is kept for the next recompile
+            if *work == Work::RunPort {
+                let said = job.lines(|lines| lines.iter().rev().find_map(|(_, line)| title::compiled_line(line).map(str::to_owned)));
+                if let Err(e) = port.keep_run(said.as_deref()) {
+                    self.fault = Some(format!("{e:#}"));
+                }
+                self.runs = port.runs();
+            }
         }
     }
 
@@ -334,7 +348,8 @@ impl App {
         let (name, steps) = match work {
             Work::Run => ("Run from IR", vec![title.run(ras, bios.as_deref())]),
             Work::Recompile => {
-                if let Err(e) = port.prepare(title) {
+                // a run whose end the window did not see still counts
+                if let Err(e) = port.prepare(title).and_then(|()| port.keep_run(None)) {
                     self.fault = Some(format!("{e:#}"));
                     return;
                 }
@@ -586,6 +601,9 @@ impl App {
                 self.fault = Some(format!("cannot open {}: {e}", dir.display()));
             }
         });
+        if let Some(runs) = &self.runs {
+            ui.label(RichText::new(runs).color(theme::dim()));
+        }
         if let Some(work) = work {
             self.start(work);
         }

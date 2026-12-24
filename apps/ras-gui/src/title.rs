@@ -2,6 +2,7 @@
 //! and recompile it.
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -314,6 +315,13 @@ impl Title {
         }
         let mut args: Vec<OsString> = vec!["port".into(), "--quiet".into(), "--out".into(), port.dir.clone().into()];
         args.extend(["--name".into(), port.name.clone().into()]);
+        // what the title's runs found is compiled with it
+        if port.entries().is_file() {
+            args.extend(["--entries".into(), port.entries().into()]);
+        }
+        if port.loaded().is_dir() {
+            args.extend(["--loaded".into(), port.loaded().into()]);
+        }
         match bios.filter(|_| self.kind == Kind::Ps1Disc) {
             Some(bios) => args.extend(["--with".into(), self.path.clone().into(), bios.into()]),
             None => args.push(self.path.clone().into()),
@@ -321,13 +329,17 @@ impl Title {
         vec![step(args)]
     }
 
-    /// The command that runs the recompiled title.
+    /// The command that runs the recompiled title. A console's port writes down what it ran that
+    /// it had no compiled code of, and says how much of the run was compiled, as it ends.
     pub(crate) fn run_port(&self, ras: &Path, port: &Port) -> Step {
         if self.kind == Kind::Windows {
             let args = vec!["pipeline".into(), "--project".into(), port.dir.clone().into(), "--only".into(), "run".into()];
             return Step { program: ras.to_owned(), args, dir: None };
         }
-        let args = if self.kind == Kind::Ps1Disc { vec!["--disc".into(), self.path.clone().into()] } else { Vec::new() };
+        let mut args: Vec<OsString> = vec!["--entries".into(), port.run_entries().into(), "--stats".into()];
+        if self.kind == Kind::Ps1Disc {
+            args.extend(["--disc".into(), self.path.clone().into()]);
+        }
         let program = port.dir.join(format!("{}{}", port.name, std::env::consts::EXE_SUFFIX));
         Step { program, args, dir: Some(port.dir.clone()) }
     }
@@ -385,6 +397,86 @@ impl Port {
         let when = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
         when(&self.mark()).is_some_and(|built| when(&title.path).is_none_or(|changed| changed <= built))
     }
+
+    /// The file a run of the port writes its entries to: the functions it called that it had no
+    /// compiled code of. The port overwrites it each run, so each run's are kept in [`Self::entries`].
+    pub(crate) fn run_entries(&self) -> PathBuf {
+        self.dir.join("run.txt")
+    }
+
+    /// The entries of every run of the port since the title was first recompiled.
+    pub(crate) fn entries(&self) -> PathBuf {
+        self.dir.join("entries.txt")
+    }
+
+    /// The code the port's runs found their program load, a record a content: the port names it
+    /// after its entries file, and adds to it each run.
+    pub(crate) fn loaded(&self) -> PathBuf {
+        self.dir.join("run-loaded")
+    }
+
+    /// What the port said of its last run's instructions: how many ran compiled.
+    fn said(&self) -> PathBuf {
+        self.dir.join("last-run.txt")
+    }
+
+    /// Keeps what a run of the port left: its entries joined to those of the runs before, and
+    /// `said`, its line of how much of it was compiled. A run that was stopped leaves neither.
+    pub(crate) fn keep_run(&self, said: Option<&str>) -> Result<()> {
+        let run = self.run_entries();
+        if let Ok(text) = std::fs::read_to_string(&run) {
+            let kept = std::fs::read_to_string(self.entries()).unwrap_or_default();
+            let joined = join_entries(&kept, &text);
+            std::fs::write(self.entries(), joined).with_context(|| format!("cannot write {}", self.entries().display()))?;
+            std::fs::remove_file(&run).with_context(|| format!("cannot remove {}", run.display()))?;
+        }
+        if let Some(said) = said {
+            std::fs::write(self.said(), format!("{said}\n")).with_context(|| format!("cannot write {}", self.said().display()))?;
+        }
+        Ok(())
+    }
+
+    /// What the page says of the port's runs: how much of the last was compiled, and what the
+    /// runs found that the next recompile takes. `None` before the first run.
+    pub(crate) fn runs(&self) -> Option<String> {
+        let said = std::fs::read_to_string(self.said()).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let entries = std::fs::read_to_string(self.entries()).map_or(0, |text| text.lines().filter(|l| !l.trim().is_empty()).count());
+        let loaded = std::fs::read_dir(self.loaded())
+            .map_or(0, |dir| dir.filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "bin")).count());
+        let mut parts = Vec::new();
+        if let Some(said) = said {
+            parts.push(format!("Last run: {said}."));
+        }
+        if entries + loaded > 0 {
+            parts.push(format!("Kept from its runs for Recompile: entries {entries}, programs loaded as they ran {loaded}."));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+/// The entries of `kept` and of `run` as one list, an address a line in order: an address in both
+/// is called as often as the two say together, and is a `jump` where either says so.
+fn join_entries(kept: &str, run: &str) -> String {
+    let mut entries = std::collections::BTreeMap::<u32, (u64, bool)>::new();
+    for line in kept.lines().chain(run.lines()) {
+        let mut words = line.split_whitespace();
+        let Some(address) = words.next().and_then(|word| u32::from_str_radix(word, 16).ok()) else { continue };
+        let count = words.next().and_then(|word| word.parse::<u64>().ok()).unwrap_or(0);
+        let entry = entries.entry(address).or_default();
+        entry.0 = entry.0.saturating_add(count);
+        entry.1 |= words.next() == Some("jump");
+    }
+    entries.into_iter().fold(String::new(), |mut out, (address, (count, jump))| {
+        let _ = writeln!(out, "{address:08x} {count}{}", if jump { " jump" } else { "" });
+        out
+    })
+}
+
+/// The line a port's run says how much of it ran compiled with, without its `ra: ` and what
+/// follows of the crossings: `of 120 instructions, 100 compiled and 20 by the processor (16.7%)`.
+pub(crate) fn compiled_line(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("ra: ")?;
+    (line.starts_with("of ") && line.contains(" compiled and ")).then(|| line.split(';').next().unwrap_or(line).trim_end())
 }
 
 /// What a PS1 disc says of itself.

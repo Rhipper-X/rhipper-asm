@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Kind, Port, Title, boot_line, functions, region, serial, size};
+use super::{Kind, Port, Title, boot_line, compiled_line, functions, region, serial, size};
 
 fn title(info: &Value) -> Title {
     Title::of(Path::new("/titles/a program.exe"), info, &Value::Null, &Value::Null, None)
@@ -46,7 +46,50 @@ fn a_disc_with_a_bios_is_the_rom_with_the_disc_beside_it() {
     let port = Port { dir: "out".into(), name: "a".into() };
     let steps = disc.recompile(Path::new("ras"), Some(Path::new("rom.bin")), &port);
     assert_eq!(words(&steps[0].args), ["port", "--quiet", "--out", "out", "--name", "a", "--with", "/titles/a program.exe", "rom.bin"]);
-    assert_eq!(words(&disc.run_port(Path::new("ras"), &port).args), ["--disc", "/titles/a program.exe"]);
+    let entries = port.run_entries().to_string_lossy().into_owned();
+    assert_eq!(
+        words(&disc.run_port(Path::new("ras"), &port).args),
+        ["--entries", entries.as_str(), "--stats", "--disc", "/titles/a program.exe"]
+    );
+}
+
+#[test]
+fn a_recompile_takes_what_the_runs_found() {
+    let dir = std::env::temp_dir().join(format!("ras-gui-runs-{}", std::process::id()));
+    let program = title(&json!({ "format": "psx-exe", "platform": "psx", "psx": {} }));
+    let port = Port { dir: dir.clone(), name: "a".into() };
+    port.prepare(&program).unwrap();
+    let recompile = |port: &Port| words(&program.recompile(Path::new("ras"), None, port)[0].args);
+    let paths = [dir.clone(), port.run_entries(), port.entries(), port.loaded()].map(|p| p.to_string_lossy().into_owned());
+    let [out, run, entries, loaded] = paths.each_ref().map(String::as_str);
+    assert_eq!(recompile(&port), ["port", "--quiet", "--out", out, "--name", "a", "/titles/a program.exe"]);
+    assert_eq!(port.runs(), None);
+
+    // the port writes the run's entries where the window names, and its loaded code beside them
+    assert_eq!(words(&program.run_port(Path::new("ras"), &port).args), ["--entries", run, "--stats"]);
+    std::fs::write(port.run_entries(), "80010000 3\n80020000 1 jump\n").unwrap();
+    std::fs::create_dir_all(port.loaded()).unwrap();
+    std::fs::write(port.loaded().join("80100000-0000000000000001.bin"), [0; 4]).unwrap();
+    port.keep_run(Some("of 10 instructions, 8 compiled and 2 by the processor (20.0%)")).unwrap();
+    std::fs::write(port.run_entries(), "80010000 2\n80030000 1\n").unwrap();
+    port.keep_run(None).unwrap();
+
+    assert!(!port.run_entries().exists());
+    assert_eq!(std::fs::read_to_string(port.entries()).unwrap(), "80010000 5\n80020000 1 jump\n80030000 1\n");
+    assert_eq!(
+        recompile(&port),
+        ["port", "--quiet", "--out", out, "--name", "a", "--entries", entries, "--loaded", loaded, "/titles/a program.exe"]
+    );
+    let runs = port.runs().unwrap();
+    assert!(runs.contains("8 compiled and 2 by the processor") && runs.contains("entries 3, programs loaded as they ran 1"), "{runs}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_line_of_what_ran_compiled_is_found() {
+    let line = "ra: of 120 instructions, 100 compiled and 20 by the processor (16.7%); 4 crossings into the processor, 4 out";
+    assert_eq!(compiled_line(line), Some("of 120 instructions, 100 compiled and 20 by the processor (16.7%)"));
+    assert_eq!(compiled_line("ra: of 3 frames"), None);
 }
 
 #[test]
