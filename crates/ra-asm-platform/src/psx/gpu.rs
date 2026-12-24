@@ -840,7 +840,8 @@ impl Gpu {
     }
 
     /// The picture the television shows: the part of the video memory the display starts at, in
-    /// fifteen or twenty-four bits; black while the display is off.
+    /// fifteen or twenty-four bits; black while the display is off. At 480 interlaced lines the
+    /// video memory holds the two fields' lines by turns, so its rows in order are the fields woven.
     pub fn frame(&self) -> Frame {
         let (width, height) = self.resolution();
         let mut frame = Frame::new(width, height);
@@ -1170,5 +1171,48 @@ mod tests {
         assert_eq!((frame.pixels[0], frame.pixels[16], frame.pixels[320]), (0x00ff_ffff, 0, 0));
         gpu.gp1(0x0300_0001);
         assert_eq!(gpu.frame().pixels[0], 0);
+    }
+
+    #[test]
+    fn a_24_bit_frame_takes_three_bytes_a_pixel_from_the_display_start() {
+        let mut gpu = gpu();
+        // Two pixels at halfword 16 of row 0: (12, 34, 56) and (78, 9a, bc), red first, as the
+        // halfwords 3412, 7856 and bc9a hold them.
+        for word in [0xa000_0000, 0x0000_0010, 0x0001_0004, 0x7856_3412, 0x0000_bc9a] {
+            gpu.gp0(word);
+        }
+        gpu.gp1(0x0500_0010);
+        gpu.gp1(0x0800_0011);
+        let frame = gpu.frame();
+        assert_eq!((frame.width, frame.height), (320, 240));
+        assert_eq!((frame.pixels[0], frame.pixels[1], frame.pixels[2]), (0x0012_3456, 0x0078_9abc, 0));
+        // No channel is a five-bit one widened, whose low three bits repeat its high three.
+        let widened = |c: u32| (c & 7) == (c >> 5);
+        for pixel in [frame.pixels[0], frame.pixels[1]] {
+            assert!([16u32, 8, 0].into_iter().all(|shift| !widened((pixel >> shift) & 0xff)), "{pixel:06x}");
+        }
+        // The same memory at fifteen bits: the halfword 3412 is red 18, green 0 and blue 13.
+        gpu.gp1(0x0800_0001);
+        assert_eq!(gpu.frame().pixels[0], 0x0094_006b);
+    }
+
+    #[test]
+    fn an_interlaced_frame_weaves_its_two_fields() {
+        let mut gpu = gpu();
+        // The even field red, the odd one blue on its first line and green on its last.
+        for (rgb, y) in [(0xff, 0), (0xff_0000, 1), (0xff00, 479)] {
+            for word in [0x0200_0000 | rgb, y << 16, 0x0001_0010] {
+                gpu.gp0(word);
+            }
+        }
+        gpu.gp1(0x0800_0025);
+        let frame = gpu.frame();
+        assert_eq!((frame.width, frame.height), (320, 480));
+        assert_eq!((frame.pixels[0], frame.pixels[320], frame.pixels[479 * 320]), (0x00ff_0000, 0x0000_00ff, 0x0000_ff00));
+        assert_eq!(frame.pixels[640], 0, "row 2 is the even field's second line");
+        // The 480 lines without interlace show a field's 240 of them, the video memory's in order.
+        gpu.gp1(0x0800_0005);
+        let frame = gpu.frame();
+        assert_eq!((frame.height, frame.pixels[320]), (240, 0x0000_00ff));
     }
 }
