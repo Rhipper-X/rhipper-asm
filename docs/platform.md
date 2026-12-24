@@ -296,10 +296,17 @@ without its link-time optimization, for an interpreter at speed that links in se
   C of `ras emit` runs over the stub: the runtime behind `ra_platform`, and the lift naming the
   PlayStation's device accesses as it names the PlayStation 2's, are for the port of a
   program.
-- PlayStation's drive: the sound sectors of a data track (XA) and the sound tracks are read
-  and not heard; a CHD image is not read (its hunks are LZMA, deflate and FLAC). A program
-  loaded from a disc is the processor's, not lifted, and the kernel's lifted functions are left
-  once a program patches the kernel in RAM: a game runs at about half the console's speed.
+- PlayStation's drive: the sound sectors of a data track (XA) and the sound tracks are heard,
+  and a CHD image (version 5, its CD codecs LZMA, deflate and FLAC; not zstd, not one with a
+  parent) is a disc. The drive reports itself as version C0, so GetQ, VideoCD and the unlocks
+  are invalid commands, and the speed of a Forward or Backward search is not documented (it
+  takes four sectors more each time it is sent, up to twelve). A program loaded from a disc is
+  the processor's, not lifted, and the kernel's lifted functions are left once a program
+  patches the kernel in RAM: a game runs at about half the console's speed.
+- PlayStation's display hands the host the whole video memory's frame each vertical blank: an
+  interlaced picture is its two fields woven, where the console shows one field a blank and
+  keeps the other's lines from the blank before; the two differ only for a program that draws
+  each field apart.
 - PlayStation: over the answered kernel, a program that writes its own code at the vector
   `0x80000080` takes its interrupts and the processor's exceptions there, but a `break` or an
   overflow of lifted code still stops the run (the lift makes them exceptions over a kernel
