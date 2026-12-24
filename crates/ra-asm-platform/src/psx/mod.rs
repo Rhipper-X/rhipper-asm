@@ -117,6 +117,12 @@ struct Transfer {
     /// The cycle each slice may take the bus at the earliest: a block or a node to the GPU waits
     /// for its FIFO to empty of the commands before it.
     ready: Vec<u64>,
+    /// The transfer's words that are pixels of an image load, which the GPU writes as they come,
+    /// and the words its slices so far moved.
+    image: std::ops::Range<u64>,
+    moved: u64,
+    /// A block of the block mode to the GPU is asked for once the GPU wrote the one before.
+    drains: bool,
 }
 
 impl Transfer {
@@ -558,8 +564,8 @@ impl Psx {
             }
             _ => (block & 0xffff) * (block >> 16).max(1),
         };
-        let mut ready = Vec::new();
-        let nodes = self.dma_move(memory, channel, words, &mut ready);
+        let (mut ready, mut image) = (Vec::new(), 0..0);
+        let nodes = self.dma_move(memory, channel, words, &mut ready, &mut image);
         let word = match channel {
             // The CD-ROM controller's and the expansion's buses at the BIOS's delays, the sound
             // unit's at psx-spx's 420h cycles for 100h words.
@@ -579,6 +585,9 @@ impl Psx {
             gap_word: 0,
             fraction: 0,
             ready,
+            image,
+            moved: 0,
+            drains: false,
         };
         let from_gpu = channel == 2 && control & 1 == 0;
         if let Some((nodes, again)) = nodes {
@@ -614,6 +623,7 @@ impl Psx {
                 let size = u64::from(block & 0xffff);
                 transfer.gap = (size * gpu::READ_WORD / 16).saturating_sub(size * DMA_WORD / 16).max(DMA_REQUEST);
             }
+            transfer.drains = channel == 2 && !from_gpu;
         }
         self.transfers[channel] = Some(transfer);
     }
@@ -621,8 +631,16 @@ impl Psx {
     /// Moves the `words` of `channel`'s transfer between the RAM and its device; a list's nodes
     /// with their words, header and all, and the node a list that loops comes back to. To the
     /// GPU, `ready` takes the cycle each block or node may go at, when the commands of those
-    /// before it have left the FIFO.
-    fn dma_move(&mut self, memory: &mut dyn Memory, channel: usize, words: u32, ready: &mut Vec<u64>) -> Option<(Vec<u32>, Option<usize>)> {
+    /// before it have left the FIFO, and `image` the words of a block or a burst that are pixels
+    /// of an image load.
+    fn dma_move(
+        &mut self,
+        memory: &mut dyn Memory,
+        channel: usize,
+        words: u32,
+        ready: &mut Vec<u64>,
+        image: &mut std::ops::Range<u64>,
+    ) -> Option<(Vec<u32>, Option<usize>)> {
         let [base, block, control] = self.dma[channel];
         let now = self.clock.now();
         let from_ram = control & 1 != 0;
@@ -677,6 +695,12 @@ impl Psx {
                 for i in 0..words {
                     if from_ram {
                         let word = memory.u32(Self::ram(address));
+                        if self.gpu.loading() {
+                            if image.is_empty() {
+                                image.start = u64::from(i);
+                            }
+                            image.end = u64::from(i) + 1;
+                        }
                         self.gpu.gp0(word);
                         if blocks && (i + 1) % size == 0 {
                             ready.push(now + self.gpu.queued());
@@ -733,10 +757,20 @@ impl Psx {
             }
             left -= due - at;
             let Some(transfer) = self.transfers[channel].as_mut() else { break };
+            let words = transfer.slices.get(transfer.next).map_or(0, |&words| u64::from(words));
             let (hold, gap, last) = transfer.take();
             at = due + hold;
             held += hold;
             transfer.due = (at + gap).max(transfer.ready.get(transfer.next).copied().unwrap_or(0));
+            // The slice's pixels of an image load, which the GPU writes from the slice's start on.
+            let pixels = (transfer.moved + words).min(transfer.image.end).saturating_sub(transfer.moved.max(transfer.image.start));
+            transfer.moved += words;
+            if pixels > 0 {
+                self.gpu.write_load(due - start, pixels);
+                if transfer.drains {
+                    transfer.due = transfer.due.max(start + self.gpu.busy() + gap);
+                }
+            }
             if last {
                 self.transfers[channel] = None;
                 self.clock.after(at - start, Event::Dma(channel as u8));
@@ -944,7 +978,11 @@ impl Psx {
             0x080..=0x0f7 => self.dma_write(memory, (offset - 0x80) & !3, value),
             0x100..=0x12b => self.timer_write(offset - 0x100, value),
             0x810 => {
+                let pixels = self.gpu.loading();
                 self.gpu.gp0(value);
+                if pixels {
+                    self.gpu.write_load(0, 1);
+                }
                 if self.gpu.take_interrupt() {
                     self.raise(irq::GPU);
                 }

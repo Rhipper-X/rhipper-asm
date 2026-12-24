@@ -31,6 +31,11 @@ const COPY_PIXEL: u64 = 174;
 /// The processor's cycles, in sixteenths, the GPU takes to read a word of a copy to the processor
 /// out of the video memory: 85630 for a 320 by 240 screen.
 pub const READ_WORD: u64 = 36;
+/// The processor's cycles, in sixteenths, the GPU takes to write a word of an image load into the
+/// video memory: a sixteenth more than the bus takes to bring it, so the console asks for the next
+/// block of the block mode later the larger the block (`dma/chopping`: ten cycles past a block's
+/// words at one word a block, eleven at 16, twelve at 32, fifteen at 64 and eighteen at 128).
+pub const LOAD_WORD: u64 = 18;
 
 /// How many words each `GP0` command takes, its own word among them, by its first byte; the
 /// copies and the polylines go on past theirs.
@@ -181,6 +186,8 @@ pub struct Gpu {
     /// their time is the GPU's.
     busy: u64,
     queued: u64,
+    /// The sixteenths of a cycle the image load's words written so far left over.
+    written: u64,
     /// The pixels the command being drawn touched, which its time is counted by.
     drawn: u64,
 }
@@ -231,6 +238,7 @@ impl Gpu {
             palette_from: None,
             busy: 0,
             queued: 0,
+            written: 0,
             drawn: 0,
         }
     }
@@ -251,6 +259,25 @@ impl Gpu {
     /// rises, and the DMA's next block or node may go.
     pub fn queued(&self) -> u64 {
         self.queued
+    }
+
+    /// Whether the next word written to `GP0` is pixels of an image load.
+    pub fn loading(&self) -> bool {
+        self.load.is_some()
+    }
+
+    /// `words` words of an image load taken, the first `from` cycles from now: the GPU writes them
+    /// into the video memory one after the other from the first's arrival, or from the end of what
+    /// it is still doing, and bit 26 stays down until it has. Their pixels are in the video memory
+    /// as they arrive; only their time is the GPU's.
+    pub fn write_load(&mut self, from: u64, words: u64) {
+        if self.busy <= from {
+            self.busy = from;
+            self.written = 0;
+        }
+        self.written += words * LOAD_WORD;
+        self.busy += self.written / 16;
+        self.written %= 16;
     }
 
     /// A command taken: it waits in the FIFO behind what the GPU is still drawing, then keeps it
@@ -987,6 +1014,31 @@ mod tests {
         gpu.advance(204);
         gpu.gp0(0x2000_00ff);
         assert_eq!(bits(&gpu), (0, 0));
+    }
+
+    #[test]
+    fn an_image_load_keeps_the_gpu_busy_past_a_fast_transfer() {
+        let mut gpu = gpu();
+        let ready = |gpu: &Gpu| (gpu.status(0, 0) >> 26) & 1;
+        for word in [0xa000_0000, 0x0000_0000, 0x0010_0010] {
+            gpu.gp0(word);
+        }
+        assert!(gpu.loading());
+        for _ in 0..128 {
+            gpu.gp0(0x1234_5678);
+        }
+        assert!(!gpu.loading());
+        // 128 words come over the bus from now on in 136 cycles, the GPU writes them in 144.
+        gpu.write_load(0, 128);
+        gpu.advance(136);
+        assert_eq!(ready(&gpu), 0, "still writing as the last word arrives");
+        gpu.advance(8);
+        assert_eq!(ready(&gpu), 1);
+        // Words that come slower than the GPU writes them leave it a word's time behind.
+        gpu.write_load(10, 1);
+        assert_eq!(gpu.busy(), 11);
+        gpu.write_load(20, 1);
+        assert_eq!(gpu.busy(), 21);
     }
 
     #[test]
