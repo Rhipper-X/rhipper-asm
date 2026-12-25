@@ -14,6 +14,7 @@ mod f80;
 mod ftz;
 mod host;
 pub(crate) mod os;
+mod peek;
 mod printf;
 mod r3000;
 
@@ -504,6 +505,7 @@ fn run_here(
     let headless = Console { capture: Some(Capture::new()), ..Console::default() };
     runtime.machine = console::Machine::attach(image, &mut vm, options.console.as_ref().unwrap_or(&headless), options.live, (start, len));
     vm.memory.overlap_loads(lifted.windows.iter().map(|(&at, &window)| (at, window)));
+    r3000::resume(lifted);
     // A microcontroller's firmware runs against its core: the system timer and its exception.
     runtime.cortexm = cortexm::Core::attach(image, &mut vm);
     runtime.gba = image.gba;

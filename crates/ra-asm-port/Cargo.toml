@@ -18,3 +18,8 @@ anyhow.workspace = true
 ra-asm-ir.workspace = true
 ra-asm-lift.workspace = true
 ra-asm-pe.workspace = true
+
+# The card that says a program was found is laid out by egui, over a window of the system's.
+[target.'cfg(windows)'.dependencies]
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+ra-asm-platform.workspace = true

@@ -7,14 +7,17 @@
 //! it starts.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use ra_asm_lift::port::Build;
 use ra_asm_pe::Image;
 
 /// The run's library, as cargo builds it beside `ras`.
 const LIBRARY: &str = "ra_asm_port.dll";
 const IMPORT_LIBRARY: &str = "ra_asm_port.dll.lib";
+
+/// The most parts the module is compiled in.
+const PARTS: usize = 24;
 
 pub(crate) struct Options {
     /// The name of the executable, without its extension: the directory's name without one.
@@ -73,13 +76,28 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
     }
     let mut loaded = Vec::new();
     for (n, path) in options.with.iter().enumerate() {
-        // A disc image given to `--with` is its boot executable, read off the disc.
+        // A disc image given to `--with` is its boot executable, read off the disc, and the
+        // other programs its file system has.
+        let mut others = Vec::new();
         let bytes = if crate::disc_boot::is_disc(path) {
-            crate::disc_boot::boot_exe(path)?.1
+            others = crate::disc_boot::programs(path)?;
+            others.remove(0).1
         } else {
             std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?
         };
         loaded.push(ra_asm_lift::Loaded::new(bytes, &format!("loaded-{n}.exe"), &entries, &continuations)?);
+        // The programs its other files are, over the same RAM: a run's entries are the first's,
+        // and those in the others are in the code it recorded.
+        for (name, bytes) in others {
+            let file = format!("loaded-{}.exe", name.replace('/', "-"));
+            match ra_asm_lift::Loaded::new(bytes, &file, &[], &[]) {
+                Ok(program) => {
+                    eprintln!("ra: the disc has another program, {name}");
+                    loaded.push(program);
+                }
+                Err(error) => eprintln!("warning: {name} on the disc is left out: {error:#}"),
+            }
+        }
     }
     // The code a run found its program load, a program a record, each valid while the RAM
     // holds its bytes.
@@ -114,8 +132,23 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
     // ready for the compiler.
     write("tables.bin", &ra_asm_lift::port::tables(&whole.lifted))?;
     ra_asm_lift::port::nativize(&mut whole.lifted.module);
-    write("program.ll", whole.lifted.module.to_ll().as_bytes())?;
     write("port.c", ra_asm_lift::port::source(&whole.lifted).as_bytes())?;
+    // The parts of an earlier build of more of them go.
+    for entry in std::fs::read_dir(out)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("program-") && name.ends_with(".ll") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    let functions = whole.lifted.functions.len();
+    let parts = ra_asm_lift::port::split(std::mem::take(&mut whole.lifted.module), PARTS);
+    let mut sources = Vec::new();
+    for (n, part) in parts.into_iter().enumerate() {
+        let name = Build::part(n);
+        write(&name, part.to_ll().as_bytes())?;
+        sources.push(name);
+    }
+    sources.push("port.c".to_owned());
     write("image.bin", image.file())?;
     let library = library_dir()?;
     for name in [LIBRARY, IMPORT_LIBRARY] {
@@ -124,19 +157,21 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
     let name =
         options.name.clone().or_else(|| out.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "port".to_owned());
     let exe = format!("{name}.exe");
-    let arguments = ["-O2", "-std=c23", "-Wno-override-module", "program.ll", "port.c", IMPORT_LIBRARY, "-o", exe.as_str()];
-    write("build.cmd", format!("@echo off\r\nclang {}\r\n", arguments.join(" ")).as_bytes())?;
+    let command = format!("clang -O2 -std=c23 -Wno-override-module {} {IMPORT_LIBRARY} -o {exe}", sources.join(" "));
+    write("build.cmd", format!("@echo off\r\n{command}\r\n").as_bytes())?;
     if options.no_build {
         return Ok(());
     }
     if !options.quiet {
-        eprintln!("ra: {} functions; building {}", whole.lifted.functions.len(), out.join(&exe).display());
+        eprintln!("ra: {} functions; building {}", functions, out.join(&exe).display());
     }
-    let status =
-        Command::new("clang").args(arguments).current_dir(out).status().context("cannot run clang: `ras doctor` says what a port needs")?;
-    if !status.success() {
-        bail!("clang did not build the port: the command is in {}", out.join("build.cmd").display());
-    }
+    let build = Build { dir: out, sources, libraries: vec![IMPORT_LIBRARY.into()], output: exe.clone(), dll: false, behind: false };
+    build.run().with_context(|| {
+        format!(
+            "clang did not build the port: the command is in {}, and `ras doctor` says what a port needs",
+            out.join("build.cmd").display()
+        )
+    })?;
     if !options.quiet {
         eprintln!("ra: built {}", out.join(&exe).display());
     }

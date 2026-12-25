@@ -351,6 +351,15 @@ impl Memory {
         self.windows = windows.into_iter().filter(|&(_, window)| window != 0).collect();
     }
 
+    /// The windows of a program compiled while the run ran, beside those there.
+    pub fn overlap_more(&mut self, windows: impl IntoIterator<Item = (u64, u8)>) {
+        for (at, window) in windows {
+            if window != 0 {
+                self.windows.entry(at).or_insert(window);
+            }
+        }
+    }
+
     /// What a load of the range [`Memory::count_stores`] named and one of the range
     /// [`Memory::count_loads`] named, by width, add to their instructions: the most of each the
     /// instructions after the load can hide.

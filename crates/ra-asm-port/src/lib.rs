@@ -19,7 +19,12 @@ use ra_asm_lift::run::{Capture, Console, Native, Options};
 
 use crate::options::arguments;
 
+#[cfg(windows)]
+mod late;
 mod options;
+#[cfg(windows)]
+mod overlay;
+mod shared;
 
 /// A compiled function with the address the program has it at; the table ends at one of no
 /// code.
@@ -118,9 +123,6 @@ pub struct Port {
     pub tables_size: u64,
 }
 
-/// The runtime's functions the port calls, by number: each one's name and type, from the lift.
-/// A process is one port.
-static IMPORTS: std::sync::OnceLock<Vec<(String, FnType)>> = std::sync::OnceLock::new();
 /// The port's record of the run's entries.
 static HOST: std::sync::atomic::AtomicPtr<Host> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
@@ -161,53 +163,13 @@ unsafe extern "C-unwind" fn tick(state: *mut u8, address: u64, instructions: u64
     native::with(|vm, host| {
         arrive(vm);
         vm.tick(host, state as u64, address, instructions)?;
-        peek(vm);
         leave(vm);
         Ok(())
     });
 }
 
-/// With `RA_PEEK=<address>,<address>...` (hexadecimal), prints the words of the program's
-/// memory there every twenty million instructions: what a program that waits is waiting on.
-fn peek(vm: &mut ra_asm_ir::interp::Vm<'_>) {
-    // With `RA_DUMP=<path>@<instructions>`, the console's RAM is written there once that many
-    // instructions have run.
-    static DUMP: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
-    static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let dump = DUMP.get_or_init(|| {
-        let text = std::env::var("RA_DUMP").ok()?;
-        let (path, at) = text.rsplit_once('@')?;
-        Some((path.to_owned(), at.parse().ok()?))
-    });
-    if let Some((path, at)) = dump
-        && vm.instructions >= *at
-        && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
-        match vm.memory.read_vec(0x8000_0000, 0x20_0000) {
-            Ok(ram) => {
-                let _ = std::fs::write(path, ram);
-                eprintln!("ra: the RAM at {} instructions is in {path}", vm.instructions);
-            }
-            Err(stop) => eprintln!("ra: no RAM to write: {stop:?}"),
-        }
-    }
-    static ADDRESSES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let addresses = ADDRESSES.get_or_init(|| {
-        std::env::var("RA_PEEK")
-            .map(|list| list.split(',').filter_map(|a| u64::from_str_radix(a.trim(), 16).ok()).collect())
-            .unwrap_or_default()
-    });
-    if addresses.is_empty() || vm.instructions < NEXT.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    NEXT.store(vm.instructions + 20_000_000, std::sync::atomic::Ordering::Relaxed);
-    let words: Vec<String> = addresses.iter().map(|a| format!("{a:x}={:x}", vm.memory.read_u32(*a).unwrap_or(0xdead_dead))).collect();
-    eprintln!("peek @{}: {}", vm.instructions, words.join(" "));
-}
-
 unsafe extern "C-unwind" fn call(import: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
-    let Some((name, ty)) = IMPORTS.get().and_then(|imports| imports.get(import as usize)) else {
+    let Some((name, ty)) = shared::imports().get(import as usize) else {
         return native::with(|_, _| {
             Err::<u64, _>(Stop::fault(format!("the port calls the runtime's function {import}, which it does not name")))
         });
@@ -261,6 +223,19 @@ fn wav(samples: &[[i16; 2]], rate: u32) -> Vec<u8> {
     out
 }
 
+/// The runtime's functions `names` with their types, as `module` declares them.
+fn typed(names: Vec<String>, module: &ra_asm_ir::Module) -> Vec<(String, FnType)> {
+    let declared = |name: &str| module.declarations.iter().find(|d| d.name == name).map(|d| d.ty.clone());
+    names
+        .into_iter()
+        .map(|name| {
+            // A function the run's lift does not declare takes no argument the run reads.
+            let ty = declared(&name).unwrap_or_else(|| FnType::new(ra_asm_ir::Type::Void, Vec::new()));
+            (name, ty)
+        })
+        .collect()
+}
+
 /// Runs the port's program to its end and gives its exit code.
 fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     let arguments = arguments(args)?;
@@ -304,15 +279,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     let lifted = ra_asm_lift::port::start(tables)?;
     // Every function of the machine level takes the state alone: the run calls none by a signature.
     let signatures = std::collections::HashMap::new();
-    let declared = |name: &str| lifted.module.declarations.iter().find(|d| d.name == name).map(|d| d.ty.clone());
-    let imports: Vec<(String, FnType)> = imports
-        .into_iter()
-        .map(|name| {
-            // A function the run's lift does not declare takes no argument the run reads.
-            let ty = declared(&name).unwrap_or_else(|| FnType::new(ra_asm_ir::Type::Void, Vec::new()));
-            (name, ty)
-        })
-        .collect();
+    let imports = typed(imports, &lifted.module);
     let mut capture = Capture::new().limit(arguments.frames.unwrap_or(0));
     capture.lock().dump = arguments.frame_dir;
     for entry in &arguments.pads {
@@ -337,16 +304,10 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         // SAFETY: the port's record of the run's entries, which nothing reads before the run.
         let host = unsafe { &mut *port.host };
         host.ram = Ram { at: 0x8000_0000, segments: 0b0011_0001, fold: 0x1fff_ffff, limit: 0x80_0000, wrap: 0x1f_ffff };
-        for (watched, part) in host.watched.iter_mut().zip(&lifted.resident) {
-            let (start, len) = part.code();
-            *watched = [start & 0x1f_ffff, len];
-        }
-        if lifted.resident.len() > host.watched.len() {
-            host.ram.limit = 0;
-        }
+        shared::watch(host, lifted.resident.iter().map(|part| part.code()).map(|(start, len)| (start & 0x1f_ffff, len)));
     }
     HOST.store(port.host, std::sync::atomic::Ordering::Relaxed);
-    let _ = IMPORTS.set(imports);
+    shared::add_imports(imports);
     if arguments.entries.is_some() || arguments.stats {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var("RA_RUN_STATS", "1") };
@@ -354,6 +315,23 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     if let Some(path) = &arguments.entries {
         // SAFETY: as above.
         unsafe { std::env::set_var("RA_LOADED_CODE", loaded_dir(path)) };
+        // What the run finds there is compiled as it goes on, where someone plays it.
+        #[cfg(windows)]
+        if image.platform() == Some("psx") && (arguments.live || !headless) {
+            let (sender, news) = std::sync::mpsc::channel();
+            if !headless {
+                overlay::start(news)?;
+            }
+            let sender = std::sync::Mutex::new(sender);
+            let tell = move |news| {
+                if let Ok(sender) = sender.lock() {
+                    let _ = sender.send(news);
+                }
+            };
+            if let Err(error) = late::start(image.file().to_vec(), &loaded_dir(path), port.host, tell) {
+                eprintln!("ra: no program is compiled as the port runs: {error:#}");
+            }
+        }
     }
     ra_asm_lift::run::phase_sampler();
     let started = std::time::Instant::now();
@@ -369,7 +347,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
             eprintln!("ra: the run's thread: {}", parts.join(", "));
             for (phase, of, n) in ra_asm_lift::run::phase_details().into_iter().take(14) {
                 let what = match phase {
-                    7 => IMPORTS.get().and_then(|i| i.get(of as usize)).map_or_else(|| of.to_string(), |(name, _)| name.clone()),
+                    7 => shared::imports().get(of as usize).map_or_else(|| of.to_string(), |(name, _)| name.clone()),
                     5 => format!("loads at {:#x}", u64::from(of) << 12),
                     _ => format!("stores at {:#x}", u64::from(of) << 12),
                 };

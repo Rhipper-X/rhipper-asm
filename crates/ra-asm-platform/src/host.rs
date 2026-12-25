@@ -387,6 +387,9 @@ pub struct Directory {
     pub disc: Option<PathBuf>,
     /// Where the files of the other devices are.
     pub root: Option<PathBuf>,
+    /// Where the memory cards are when no `root` says: a folder a title, by its ID
+    /// ([`Directory::title`]). Without either no card is in a slot.
+    pub saves: Option<PathBuf>,
     /// The image and its file system, once asked for; a disc with no file system (a sound
     /// disc) has the image alone.
     image: Option<Image>,
@@ -408,7 +411,28 @@ impl Image {
 
 impl Directory {
     pub fn new(disc: Option<PathBuf>, root: Option<PathBuf>) -> Self {
-        Self { disc, root, image: None }
+        Self { disc, root, saves: None, image: None }
+    }
+
+    /// The folder of this user's saves, a folder a title in it: `.rhipper/saves` in the home.
+    pub fn user_saves() -> Option<PathBuf> {
+        std::env::home_dir().map(|home| home.join(".rhipper").join("saves"))
+    }
+
+    /// The ID of the title on the disc: the name of the program its `SYSTEM.CNF` boots, as
+    /// the disc has it (`SLUS_123.45`). `bios` with no disc in the drive, and `disc` for one
+    /// that names no program.
+    pub fn title(&mut self) -> String {
+        if self.disc.is_none() {
+            return "bios".to_owned();
+        }
+        let mut text = String::new();
+        if let Some(mut file) = self.open("cdrom:\\SYSTEM.CNF;1", false) {
+            let mut bytes = vec![0u8; file.len().min(0x1000) as usize];
+            let read = file.read(&mut bytes);
+            text = String::from_utf8_lossy(&bytes[..read]).into_owned();
+        }
+        title_of(&text).unwrap_or_else(|| "disc".to_owned())
     }
 
     /// The device and the path of a console file name: `cdrom:\\DIR\\FILE.DAT;1` gives `cdrom`
@@ -438,6 +462,15 @@ impl Directory {
         }
         self.image.as_mut()
     }
+}
+
+/// The name of the program the `BOOT` line of a `SYSTEM.CNF` names, in capitals and without its
+/// directories and its version, when it is one a folder can have.
+fn title_of(cnf: &str) -> Option<String> {
+    let (_, value) = cnf.lines().filter_map(|l| l.split_once('=')).find(|(key, _)| key.trim().eq_ignore_ascii_case("BOOT"))?;
+    let name = value.split_whitespace().next()?.rsplit(['\\', '/', ':']).next()?.split(';').next()?;
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    (plain && name.chars().any(|c| c.is_ascii_alphanumeric())).then(|| name.to_ascii_uppercase())
 }
 
 /// A file of this machine as a console's file.
@@ -531,7 +564,15 @@ impl Storage for Directory {
             let found = find(self.disc.as_ref().filter(|p| p.is_dir())?, &path)?;
             return std::fs::File::open(found).ok().map(|f| Box::new(HostFile(f)) as Box<dyn File>);
         }
-        let folder = self.root.as_ref()?.join(device.trim_end_matches(char::is_numeric));
+        let kind = device.trim_end_matches(char::is_numeric);
+        let folder = match (&self.root, &self.saves) {
+            (Some(root), _) => root.join(kind),
+            (None, Some(saves)) if kind == "mc" => {
+                let saves = saves.clone();
+                saves.join(self.title())
+            }
+            _ => return None,
+        };
         if write {
             let _ = std::fs::create_dir_all(&folder);
             let target = folder.join(path.replace("..", "_"));
@@ -570,6 +611,32 @@ mod tests {
         assert_eq!(Directory::split("cdrom:\\DATA\\FILE.DAT;1"), ("cdrom", "DATA/FILE.DAT".to_owned()));
         assert_eq!(Directory::split("host:file.txt"), ("host", "file.txt".to_owned()));
         assert_eq!(Directory::split("plain"), ("", "plain".to_owned()));
+    }
+
+    /// Two titles' cards are two files, each in the folder of the program its disc boots; without
+    /// a place for saves no card opens, and a place for all the files goes before the saves.
+    #[test]
+    fn a_title_keeps_its_memory_cards_in_a_folder_of_its_id() {
+        let at = std::env::temp_dir().join(format!("ra-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        let saves = at.join("saves");
+        for (disc, boot) in [("one", "BOOT = cdrom:\\SLUS_123.45;1\r\nTCB = 4\r\n"), ("two", "BOOT=cdrom:\\EXE\\slus_543.21;1 x\n")] {
+            std::fs::create_dir_all(at.join(disc)).unwrap();
+            std::fs::write(at.join(disc).join("SYSTEM.CNF"), boot).unwrap();
+            let mut directory = Directory::new(Some(at.join(disc)), None);
+            assert!(directory.open("mc0:card0.mcd", true).is_none(), "no place for saves");
+            directory.saves = Some(saves.clone());
+            assert_eq!(directory.open("mc0:card0.mcd", true).expect("the card").write(disc.as_bytes()), 3);
+        }
+        assert_eq!(std::fs::read(saves.join("SLUS_123.45/card0.mcd")).unwrap(), b"one");
+        assert_eq!(std::fs::read(saves.join("SLUS_543.21/card0.mcd")).unwrap(), b"two");
+        assert_eq!(Directory::new(None, None).title(), "bios");
+        assert_eq!(title_of("BOOT = cdrom:\\..;1"), None, "no name a folder can have");
+        let mut placed = Directory::new(Some(at.join("one")), Some(at.join("files")));
+        placed.saves = Some(saves);
+        placed.open("mc0:card0.mcd", true).expect("the card");
+        assert!(at.join("files/mc/card0.mcd").is_file());
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

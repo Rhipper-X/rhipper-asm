@@ -75,7 +75,8 @@ What every console has, and what is its own:
 lists, the ordering table's clear, the SPU's, the CD-ROM's and the MDEC's two), the three timers,
 the controller port (the pad's byte protocol, and the memory card's: a card is the file
 `mc/card0.mcd` or `mc/card1.mcd` of the `--files` directory, a raw image, formatted when new;
-without `--files` the slots are empty),
+without `--files` a run with a window keeps them in `.rhipper/saves/<title's ID>/` of the user's
+home directory, and the slots of a headless one are empty),
 the macroblock decoder (its tables, colour and monochrome macroblocks at every depth), the CD-ROM
 controller (commands, answers as interrupts, sector
 reads off the host's disc), the GPU (every `GP0` drawing command in software: fills, flat, shaded
@@ -183,6 +184,20 @@ rebio.exe                          a window; --disc, --files, --headless, --fram
   function its compiled code (`Vm::set_native`), and runs it as `ras run` does. A call back
   that stops the run (a fault, an exit, a handler that leaves its exception for another frame)
   unwinds through the compiled frames to the call that entered them.
+
+A large module is written in parts (`program.ll`, `program-1.ll`, ...), which clang compiles
+beside one another.
+
+**Programs found as the port runs** (`crates/ra-asm-port/src/late.rs`). A program loads others
+over the same RAM. `ras port --with <disc>` lifts the one the disc boots and every other `PS-X
+EXE` its file system has; what a disc keeps in archives of its own shows only once it is in RAM.
+The processor runs that code the first time, and with `--entries` the run records it. A run with a
+window (or `--live`) also compiles it as it goes: a thread behind the run lifts the record alone,
+has clang make a DLL of it at idle priority, linked to the port's own exports, and the run calls
+its functions from then on while the RAM holds the program's bytes. A card over the window says
+so (`overlay.rs`). The DLLs are kept in `<entries>-loaded/compiled` for the port's next run, and
+making the port again compiles the records into it. A loop the processor goes round often is
+an entry too, so that a function it came into past its start is not left to it.
 
 The run looks at its machine every 256 instructions the compiled code counts, at once after a
 store to a device's register (so the write is the device's before the next read of it), and an

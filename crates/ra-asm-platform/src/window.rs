@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::host::{Audio, Frame, Input, Video};
@@ -181,6 +181,13 @@ const QUEUED_AIM: usize = 4;
 
 /// The person closed the window. One program runs in a process, so one flag serves.
 static CLOSED: AtomicBool = AtomicBool::new(false);
+/// The window's handle while it is open, for a card another thread shows over it.
+static HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+/// The program's window, when it has one open.
+pub fn handle() -> Option<isize> {
+    Some(HANDLE.load(Ordering::Relaxed)).filter(|&window| window != 0)
+}
 
 unsafe extern "system" fn procedure(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
     if message == WM_CLOSE {
@@ -261,6 +268,7 @@ impl Window {
                 return None;
             }
             ShowWindow(window, 5);
+            HANDLE.store(window, Ordering::Relaxed);
             window
         };
         let xinput = ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"].iter().find_map(|name| {
@@ -385,6 +393,7 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         self.close_wave();
+        HANDLE.store(0, Ordering::Relaxed);
         // SAFETY: the window is this value's own.
         unsafe {
             DestroyWindow(self.window);

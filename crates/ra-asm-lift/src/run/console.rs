@@ -28,6 +28,8 @@ pub struct Console {
     /// The disc in the drive: an ISO 9660 image, or the directory of its files.
     pub disc: Option<PathBuf>,
     /// Where the files of the console's other devices (the host's, the memory cards') are.
+    /// Without it a `PlayStation`'s memory cards are in the user's saves, a folder a title,
+    /// unless the run is headless.
     pub files: Option<PathBuf>,
     /// The program's functions as this machine's own code, when a port runs them.
     pub native: Option<Native>,
@@ -415,7 +417,14 @@ impl Machine {
         // A capture with a disc made for the run is the drive itself.
         let storage: Box<dyn ra_asm_platform::host::Storage> = match &console.capture {
             Some(capture) if capture.lock().disc.is_some() => Box::new(capture.clone()),
-            _ => Box::new(Directory::new(console.disc.clone(), console.files.clone())),
+            _ => {
+                let mut directory = Directory::new(console.disc.clone(), console.files.clone());
+                // A run someone plays keeps its cards; a headless one leaves theirs alone.
+                if console.capture.is_none() && name == "psx" {
+                    directory.saves = Directory::user_saves();
+                }
+                Box::new(directory)
+            }
         };
         host.storage = storage;
         if console.capture.is_none() {
@@ -563,6 +572,7 @@ impl Runtime<'_> {
     }
 
     fn look(&mut self, vm: &mut Vm<'_>) -> Result<(), Stop> {
+        super::peek::peek(vm);
         let image = self.image;
         let Some(machine) = &mut self.machine else { return Ok(()) };
         let cycles = machine.spent(vm);

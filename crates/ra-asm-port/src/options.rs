@@ -10,6 +10,8 @@ pub(crate) struct Arguments {
     pub files: Option<PathBuf>,
     pub headless: bool,
     pub stats: bool,
+    /// Compile the programs the run finds loaded as it goes, which a run with a window does.
+    pub live: bool,
     /// The buttons a headless run holds from a frame on: `<frame>:<buttons>`.
     pub pads: Vec<String>,
     /// Where a headless run writes its sound.
@@ -30,6 +32,8 @@ The port of a console's program.
   --wav <FILE>        Write the run's sound there (headless)
   --entries <FILE>    Write the entries of the functions the run called and had no lift of, and
                       the code it loaded at run time to the directory <FILE stem>-loaded beside it
+  --live              Compile the code the program loads as it runs, as a run with a window does
+                      when it has --entries (headless)
   --stats             Say how many instructions ran, how fast and where, as the run ends";
 
 /// The run's options from the port's arguments, the program's name first.
@@ -41,6 +45,7 @@ pub(crate) fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
         files: None,
         headless: false,
         stats: false,
+        live: false,
         pads: Vec::new(),
         wav: None,
         entries: None,
@@ -58,6 +63,7 @@ pub(crate) fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
             "--entries" => out.entries = Some(value()?.into()),
             "--headless" => out.headless = true,
             "--stats" => out.stats = true,
+            "--live" => out.live = true,
             _ => anyhow::bail!("{arg}: no such option\n\n{USAGE}"),
         }
     }

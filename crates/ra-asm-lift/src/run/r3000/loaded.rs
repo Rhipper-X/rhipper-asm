@@ -8,7 +8,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use ra_asm_ir::interp::native::Code;
 
 /// The address of the RAM's first byte, which the records name their addresses from.
 const RAM: u32 = 0x8000_0000;
@@ -163,35 +167,31 @@ impl Recorder {
     /// A call came to `at` (a `kseg0` address), or the processor went on there when
     /// `continuation`, and `ram` is the RAM now: the address goes to the record of the program
     /// there, a new one when no record holds the program. Nothing is recorded
-    /// where the RAM holds what it held as the run began.
-    pub fn meet(&mut self, ram: &[u8], at: u32, continuation: bool) {
-        let Some(offset) = at.checked_sub(RAM).map(|offset| offset as usize).filter(|&offset| offset + 4 <= ram.len()) else {
-            return;
-        };
+    /// where the RAM holds what it held as the run began. Gives the record's number when the
+    /// address is new to it.
+    pub fn meet(&mut self, ram: &[u8], at: u32, continuation: bool) -> Option<usize> {
+        let offset = at.checked_sub(RAM).map(|offset| offset as usize).filter(|&offset| offset + 4 <= ram.len())?;
         if let Some(&index) = self.met.get(&(at, continuation))
             && self.records[index].holds(ram, at)
         {
-            return;
+            return None;
         }
         let word = offset & !3;
         if self.first.get(word..word + 4) == ram.get(word..word + 4) {
-            return;
+            return None;
         }
         let index = if let Some(index) = self.records.iter().position(|record| record.holds(ram, at)) {
             index
         } else {
-            let Some(range) = written(&self.first, ram, offset) else { return };
+            let range = written(&self.first, ram, offset)?;
             let start = RAM + range.start as u32;
             self.records.push(Record { start, bytes: ram[range].to_vec(), entries: BTreeSet::new(), continuations: BTreeSet::new() });
             self.records.len() - 1
         };
         let record = &mut self.records[index];
-        if continuation {
-            record.continuations.insert(at);
-        } else {
-            record.entries.insert(at);
-        }
+        let added = if continuation { record.continuations.insert(at) } else { record.entries.insert(at) };
         self.met.insert((at, continuation), index);
+        added.then_some(index)
     }
 
     /// Writes the records to `dir`, each as its bytes (`.bin`) and its entries (`.txt`), and
@@ -213,6 +213,118 @@ impl Recorder {
 }
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+
+/// A program compiled while the run ran, from a record of it.
+pub struct Program {
+    /// The program as the lift has it, its tag the run's to give.
+    pub resident: crate::Resident,
+    /// Its functions, by their addresses.
+    pub functions: Vec<(u64, Code)>,
+    /// Its loads' windows ([`crate::Lifted::windows`]).
+    pub windows: Vec<(u64, u8)>,
+    /// What there is to do on the run's thread as the run takes the program.
+    pub taken: Box<dyn FnOnce() + Send>,
+}
+
+/// What compiles a record while the run goes on, and gives the program to [`deliver`].
+type Compiler = Box<dyn Fn(Record) + Send + Sync>;
+
+static COMPILER: OnceLock<Compiler> = OnceLock::new();
+static COMPILED: Mutex<Vec<Program>> = Mutex::new(Vec::new());
+/// A program waits in `COMPILED`: what the run looks at each time it looks a function up.
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Has `compiler` compile the programs the run finds loaded and has no function of.
+pub fn compile_with(compiler: Compiler) {
+    let _ = COMPILER.set(compiler);
+}
+
+/// Gives the run a program it goes on with in place of the processor.
+pub fn deliver(program: Program) {
+    if let Ok(mut compiled) = COMPILED.lock() {
+        compiled.push(program);
+        WAITING.store(true, Ordering::Release);
+    }
+}
+
+/// The next program delivered, once the run is where it can take one.
+pub(super) fn compiled() -> Option<Program> {
+    if !WAITING.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut compiled = COMPILED.lock().ok()?;
+    let program = compiled.pop();
+    WAITING.store(!compiled.is_empty(), Ordering::Release);
+    drop(compiled);
+    let mut program = program?;
+    std::mem::replace(&mut program.taken, Box::new(|| {}))();
+    Some(program)
+}
+
+/// How long a record is left to grow before it is compiled: a program's functions are met one
+/// after the other as it starts. Doubled for each time the same record was.
+const SETTLE: Duration = Duration::from_millis(250);
+/// The most times that is doubled.
+const DOUBLED: u32 = 6;
+
+/// The records that have an address no compiled function is for yet.
+#[derive(Default)]
+struct Pending {
+    /// By the record's number, when it grew first and how often it was compiled before.
+    records: Vec<(usize, Instant)>,
+    times: HashMap<usize, u32>,
+}
+
+impl Pending {
+    fn grew(&mut self, record: usize) {
+        if !self.records.iter().any(|&(number, _)| number == record) {
+            self.records.push((record, Instant::now()));
+        }
+    }
+
+    /// The records left to grow long enough, which are compiled now.
+    fn due(&mut self) -> Vec<usize> {
+        if self.records.is_empty() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let times = &mut self.times;
+        let mut due = Vec::new();
+        self.records.retain(|&(record, since)| {
+            let times = times.entry(record).or_insert(0);
+            let ready = now.duration_since(since) >= SETTLE * (1 << (*times).min(DOUBLED));
+            if ready {
+                *times += 1;
+                due.push(record);
+            }
+            !ready
+        });
+        due
+    }
+}
+
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+/// Whether `lifted` has a function for every address of `record`: the port was made with it.
+fn covered(record: &Record, lifted: &crate::Lifted) -> bool {
+    lifted.resident.iter().any(|part| {
+        part.start == u64::from(record.start)
+            && part.bytes.starts_with(&record.bytes)
+            && record.entries.iter().chain(&record.continuations).all(|&at| part.functions.contains_key(&u64::from(at)))
+    })
+}
+
+/// The records of earlier runs that `lifted` does not cover are compiled as the run starts.
+pub(super) fn resume(lifted: &crate::Lifted) {
+    let Some(compiler) = COMPILER.get() else { return };
+    if let Ok(recorder) = RECORDER.lock()
+        && let Some(recorder) = recorder.as_ref()
+    {
+        for record in recorder.records.iter().filter(|record| !covered(record, lifted)) {
+            compiler(record.clone());
+        }
+    }
+}
 
 /// The directory the run records into, from `RA_LOADED_CODE`.
 fn dir() -> Option<&'static PathBuf> {
@@ -248,7 +360,17 @@ pub(super) fn meet(target: u32, continuation: bool) {
     if let Ok(mut recorder) = RECORDER.lock()
         && let Some(recorder) = recorder.as_mut()
     {
-        recorder.meet(ram(), RAM | (physical & 0x1f_ffff), continuation);
+        let grew = recorder.meet(ram(), RAM | (physical & 0x1f_ffff), continuation);
+        let Some(compiler) = COMPILER.get() else { return };
+        if let Ok(mut pending) = PENDING.lock() {
+            let pending = pending.get_or_insert_with(Pending::default);
+            if let Some(record) = grew {
+                pending.grew(record);
+            }
+            for record in pending.due() {
+                compiler(recorder.records[record].clone());
+            }
+        }
     }
 }
 

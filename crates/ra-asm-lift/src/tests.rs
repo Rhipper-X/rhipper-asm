@@ -128,6 +128,67 @@ fn a_call_on_a_routine_that_returns_elsewhere_goes_through_the_run() {
     assert!(callees.contains(&name(0x80).as_str()), "the other is a plain call: {callees:?}");
 }
 
+/// A thread switched away from goes on at the address of the block it was in. The block a taken
+/// branch leaves its function through has its target's, the branch's slot having run, and the
+/// blocks of a load in a slot have the branch's, the load having not: none has the slot's, from
+/// where the processor would go on past the branch as if it was not taken.
+#[test]
+fn no_block_goes_on_at_a_delay_slot() {
+    let mut text = vec![0u8; 0x100];
+    // bgtz a2, 0x40; nop; bgtz a2, 0x20; lw v0, 0(a0); jr ra; nop, and at 0x20: jr ra; nop.
+    put(&mut text, 0, &[0x1cc0_000f, 0, 0x1cc0_0005, 0x8c82_0000, 0x03e0_0008, 0]);
+    put(&mut text, 0x20, &[0x03e0_0008, 0]);
+    put(&mut text, 0x40, &[0x24c6_ffff, 0x03e0_0008, 0]);
+    let image = ra_asm_pe::Image::parse(rom(&program(0x10, 1))).expect("the ROM parses");
+    let elsewhere = u64::from(AT + 0x40);
+    let loaded = Loaded::new(exe(&text), "program.exe", &[elsewhere], &[elsewhere]).expect("the program loads");
+    let whole = Whole::lift_with(&image, &[loaded], LiftOptions::default(), RaiseLevel::Machine).expect("the lift");
+    let lifted = &whole.lifted;
+    let name = &lifted.functions[&u64::from(AT)];
+    let entry = lifted.module.functions.iter().find(|f| &f.name == name).expect("the entry is lifted");
+    let at = |hint: &str| {
+        let block = entry.blocks.iter().find(|b| b.name.starts_with(hint));
+        block.unwrap_or_else(|| panic!("no block {hint}: {:?}", entry.blocks.iter().map(|b| &b.name).collect::<Vec<_>>())).address
+    };
+    assert_eq!(at("tail_").map(|a| a as u32), Some(AT + 0x40), "the branch's target");
+    assert_eq!(at("aligned_").map(|a| a as u32), Some(AT + 8), "the slot's branch");
+    for slot in [AT + 4, AT + 12] {
+        assert!(entry.blocks.iter().all(|b| b.address.map(|a| a as u32) != Some(slot)), "a block goes on at the slot {slot:#x}");
+    }
+}
+
+/// A program that leaves room in its file for code it reads from its disc: the call on the room,
+/// and the one on the filler past it, go through the run, which looks at what is there by then;
+/// lifted as plain calls they would run the blank the file has, on into the filler. A call with
+/// no such room before its function stays a plain one.
+#[test]
+fn a_call_past_a_blank_of_the_file_goes_through_the_run() {
+    let mut text = vec![0u8; 0x3000];
+    let jal = |to: u32| 0x0c00_0000 | (((AT + to) & 0x0fff_ffff) >> 2);
+    // jal 0x80; nop; jal 0x1000; nop; jal 0x2800; nop; b .; nop.
+    put(&mut text, 0, &[jal(0x80), 0, jal(0x1000), 0, jal(0x2800), 0, 0x1000_ffff, 0]);
+    // jr ra; nop, near and past the blank.
+    put(&mut text, 0x80, &[0x03e0_0008, 0]);
+    put(&mut text, 0x2800, &[0x03e0_0008, 0]);
+    let image = ra_asm_pe::Image::parse(rom(&program(0x10, 1))).expect("the ROM parses");
+    let loaded = Loaded::new(exe(&text), "program.exe", &[], &[]).expect("the program loads");
+    let whole = Whole::lift_with(&image, &[loaded], LiftOptions::default(), RaiseLevel::Machine).expect("the lift");
+    let lifted = &whole.lifted;
+    let entry = &lifted.functions[&u64::from(AT)];
+    let entry = lifted.module.functions.iter().find(|f| &f.name == entry).expect("the entry is lifted");
+    let callees: Vec<&str> = entry
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .filter_map(|i| match &i.inst {
+            ra_asm_ir::Inst::Call { callee: ra_asm_ir::Callee::Direct(callee), .. } => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callees.iter().filter(|c| **c == "ra_call").count(), 2, "the calls past the blank are the run's: {callees:?}");
+    assert!(callees.contains(&lifted.functions[&u64::from(AT + 0x80)].as_str()), "the near one is a plain call: {callees:?}");
+}
+
 /// Code a run wrote down as its program loaded it, lifted as one more program at the address the
 /// ROM's shell and a loaded program share: each of the three is under a tag of its own, every
 /// function of each is lifted, and the function at an address is the one of the program whose

@@ -283,6 +283,25 @@ impl Whole {
         Self::lift_with(image, &[], options, level)
     }
 
+    /// Lifts `program` alone, for the console of the ROM `image`, which is not lifted: what the
+    /// program calls outside itself it calls through the run.
+    pub fn lift_program(image: &Image, program: &Loaded, options: LiftOptions, level: RaiseLevel) -> Self {
+        let mut rom = ra_asm_analysis::analyze_with(image, &ra_asm_analysis::Facts::default());
+        rom.functions.clear();
+        rom.program_entry = None;
+        let analysis = ra_asm_analysis::analyze_with(&program.image, &program.facts());
+        let own = Companion { image: &program.image, analysis: &analysis };
+        let mut lifted = lift_on(image, &rom, &[], &[(DISPLACED, own)], options, None, true);
+        for resident in &mut lifted.resident {
+            resident.continuations = program.continuations.iter().copied().collect();
+        }
+        let raise_options = lifted.raise_options(level);
+        let signatures = raise(&mut lifted.module, &lifted.roots, raise_options);
+        let images = vec![(program.image.image_base(), program.image.size_of_image(), analysis.ported().count())];
+        let warnings = analysis.warnings.iter().chain(&lifted.warnings).cloned().collect();
+        Self { lifted, signatures, images, warnings }
+    }
+
     /// Lifts `image` whole with the programs `loaded` its console loads into RAM. The functions
     /// of a program the ROM keeps for RAM where one of them is loaded later (the shell, where a
     /// game goes), of a loaded program another loaded before it lies over, and of every program

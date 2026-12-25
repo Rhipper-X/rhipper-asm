@@ -576,7 +576,11 @@ impl Lifter<'_, '_> {
                 self.m.b.terminate(block, Terminator::Ret(None));
             }
             T::TailCall(t) => {
-                self.call_lifted(block, *t);
+                if self.past_a_blank(last, *t) {
+                    self.runtime_call(block, *t as i64);
+                } else {
+                    self.call_lifted(block, *t);
+                }
                 self.m.b.terminate(block, Terminator::Ret(None));
             }
             T::ImportTailCall(import) => {
@@ -616,6 +620,11 @@ impl Lifter<'_, '_> {
             return b;
         }
         let b = self.m.b.block(&format!("tail_{target:x}"));
+        // The slot of the branch here has run: a thread switched away from in the block goes on
+        // at the target, not at the slot, from where the processor would go past the branch.
+        if self.r3000 {
+            self.m.b.set_block_address(b, target);
+        }
         if self.lifted.functions.contains_key(&target) {
             self.call_lifted(b, target);
             self.m.b.terminate(b, Terminator::Ret(None));
@@ -704,8 +713,16 @@ impl Lifter<'_, '_> {
                     }
                     return self.after_slot(next, ip, cond, jump, call);
                 }
+                let made = self.m.b.block_count();
                 let end = self.lift_instr(block, sw, s.address);
                 self.slot_of = None;
+                // The slot's own blocks (the check of its address) start before it runs: the
+                // code goes on from there at the branch, as the processor's `EPC` has it.
+                if self.r3000 {
+                    for n in made..self.m.b.block_count() {
+                        self.m.b.set_block_address(BlockId(n), ip);
+                    }
+                }
                 if self.vfpu_pending(end) {
                     return end;
                 }
@@ -734,7 +751,9 @@ impl Lifter<'_, '_> {
         self.cond = cond;
         self.jump_target = jump;
         match call {
-            Some(Call::Direct(t)) if self.lifted.functions.contains_key(&t) && !self.leaves_its_caller(t) => self.call_lifted(block, t),
+            Some(Call::Direct(t)) if self.lifted.functions.contains_key(&t) && !self.leaves_its_caller(t) && !self.past_a_blank(ip, t) => {
+                self.call_lifted(block, t);
+            }
             Some(Call::Direct(t)) => self.runtime_call(block, t as i64),
             Some(Call::Register(target)) => self.runtime_call(block, target),
             None => {}
@@ -931,6 +950,24 @@ impl Lifter<'_, '_> {
             }
         }
         false
+    }
+
+    /// Whether a sector or more of a `PlayStation` program's file is blank between `from` and
+    /// `target`: room the program leaves for code it reads from its disc while it runs, so what
+    /// is at `target` by then may not be what the file has there (blank, or a filler). The run
+    /// makes such a call, which compares the RAM with the bytes the function was lifted from.
+    fn past_a_blank(&self, from: u64, target: u64) -> bool {
+        const SECTOR: usize = 0x800;
+        let base = self.image.image_base();
+        let (low, high) = (from.min(target), from.max(target));
+        if !self.r3000 || low < base {
+            return false;
+        }
+        // The blank a target is in counts too: a module's place starts at its first word.
+        let bytes = self.image.mapped();
+        let (low, high) = ((low - base) as usize, bytes.len().min((high - base) as usize + SECTOR));
+        let between = bytes.get(low.next_multiple_of(SECTOR / 2)..high).unwrap_or(&[]);
+        between.as_chunks::<{ SECTOR / 2 }>().0.windows(2).any(|half| half.as_flattened().iter().all(|&byte| byte == 0))
     }
 
     /// `call F_target(state)`.

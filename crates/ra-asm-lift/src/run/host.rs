@@ -873,7 +873,7 @@ impl<'a> Runtime<'a> {
                 self.machine_call(vm, arg(args, 0), arg(args, 1))
             }
             crate::state::PSX_RETURN => {
-                self.psx_returns(arg(args, 1) as u32)?;
+                self.psx_returns(vm, arg(args, 0), arg(args, 1) as u32)?;
                 int(0)
             }
             crate::state::PSX_STATUS => {
@@ -1254,7 +1254,7 @@ impl<'a> Runtime<'a> {
     fn machine_call(&mut self, vm: &mut Vm<'_>, state: u64, target: u64) -> Result<Value, Stop> {
         // A jump of a kernel's handler back to where its exception was taken ends the handler,
         // whatever is at the address.
-        if self.r3000() && self.r3000_leaves(target as u32)? {
+        if self.r3000() && self.r3000_leaves(vm, state, target as u32)? {
             return Err(Stop::fault(super::r3000::RETURNED));
         }
         vm.record_call(target);
@@ -1278,6 +1278,7 @@ impl<'a> Runtime<'a> {
             return int(0);
         }
         match vm.symbol_at(target).cloned() {
+            Some(Symbol::Compiled(_)) => vm.call_lifted(self, target, state).and_then(|()| int(0)),
             Some(Symbol::Function(_)) => {
                 let name = vm.name_at(target).unwrap_or_default().to_owned();
                 vm.call_named(self, &name, vec![Value::Int(u128::from(state))])?;

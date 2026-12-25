@@ -29,6 +29,25 @@ pub(crate) fn is_disc(path: &Path) -> bool {
 
 /// The name and the bytes of the executable the disc at `path` boots.
 pub(crate) fn boot_exe(path: &Path) -> anyhow::Result<(String, Vec<u8>)> {
+    boot(path).map(|(exe, _)| exe)
+}
+
+/// The executable the disc at `path` boots, and the others its file system has, which the
+/// first loads as it runs: each once, whatever number of files hold it.
+pub(crate) fn programs(path: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    /// The RAM a program is loaded into, and its header.
+    const MOST: u32 = 0x20_0800;
+    let (exe, mut iso) = boot(path)?;
+    let mut programs = vec![exe];
+    for (name, bytes) in iso.files_opening_with(ra_asm_format::psx::MAGIC, MOST) {
+        if programs.iter().all(|(_, known)| *known != bytes) {
+            programs.push((name, bytes));
+        }
+    }
+    Ok(programs)
+}
+
+fn boot(path: &Path) -> anyhow::Result<((String, Vec<u8>), Iso<Cooked>)> {
     let disc = Disc::open(path).map_err(anyhow::Error::msg)?;
     let Ok(mut iso) = Iso::open(Cooked::new(disc)) else {
         anyhow::bail!("{} holds no ISO 9660 file system on its first data track", path.display());
@@ -38,7 +57,7 @@ pub(crate) fn boot_exe(path: &Path) -> anyhow::Result<(String, Vec<u8>)> {
         None => "PSX.EXE".to_owned(),
     };
     let bytes = iso.file(&name).with_context(|| format!("{name} is not on the disc {}", path.display()))?;
-    Ok((name, bytes))
+    Ok(((name, bytes), iso))
 }
 
 /// The file the `BOOT` line of a `SYSTEM.CNF` names: `BOOT = cdrom:\SCUS_944.67;1` is `SCUS_944.67`.

@@ -60,12 +60,15 @@ impl Stop {
 }
 
 /// What an address names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Symbol {
     /// A function of the module, by index.
     Function(usize),
     /// A function the host answers for, by the name the host bound it under.
     External(String),
+    /// A lifted function that is this machine's own code and no function of the module: one
+    /// compiled while the run ran ([`Vm::add_compiled`]).
+    Compiled(native::Code),
 }
 
 /// What the interpreter asks of its host: a call it cannot answer itself. The host gets the
@@ -454,6 +457,25 @@ impl<'m> Vm<'m> {
         match self.by_address.get(&address)? {
             Symbol::Function(i) => Some(&self.module.functions[*i].name),
             Symbol::External(name) => Some(name),
+            Symbol::Compiled(_) => None,
+        }
+    }
+
+    /// Names `address` a lifted function, `code`, which the module does not have.
+    pub fn add_compiled(&mut self, address: u64, code: native::Code) {
+        self.by_address.insert(address, Symbol::Compiled(code));
+    }
+
+    /// Whether `address` names a function that takes the machine's state alone, which
+    /// [`Vm::call_lifted`] calls.
+    pub fn is_lifted(&self, address: u64) -> bool {
+        match self.by_address.get(&address) {
+            Some(Symbol::Function(i)) => {
+                let ty = &self.module.functions[*i].ty;
+                ty.params == [Type::Ptr] && ty.ret == Type::Void
+            }
+            Some(Symbol::Compiled(_)) => true,
+            Some(Symbol::External(_)) | None => false,
         }
     }
 
@@ -534,8 +556,10 @@ impl<'m> Vm<'m> {
     /// address names no function of the module's. A program over a run calls so thousands of times
     /// a frame, and compiled code is entered without a list of arguments made.
     pub fn call_lifted(&mut self, host: &mut dyn Host, address: u64, state: u64) -> Result<(), Stop> {
-        let Some(&Symbol::Function(index)) = self.by_address.get(&address) else {
-            return Err(Stop::fault(format!("a call to {address:#x}, which is no function")));
+        let index = match self.by_address.get(&address) {
+            Some(&Symbol::Function(index)) => index,
+            Some(&Symbol::Compiled(code)) => return native::call(self, host, code, state),
+            _ => return Err(Stop::fault(format!("a call to {address:#x}, which is no function"))),
         };
         if !self.trace
             && let Some(code) = self.natives.get(index).copied().flatten()
@@ -554,6 +578,10 @@ impl<'m> Vm<'m> {
             Some(Symbol::External(name)) => {
                 let v = self.call_host(host, &name, ty, &args)?;
                 Ok(v.coerce(&ty.ret, &self.layout()))
+            }
+            Some(Symbol::Compiled(code)) => {
+                let state = args.first().map_or(0, Value::as_u64);
+                native::call(self, host, code, state).map(|()| Value::Int(0))
             }
             None => Err(Stop::fault(format!("a call to {address:#x}, which is no function"))),
         }

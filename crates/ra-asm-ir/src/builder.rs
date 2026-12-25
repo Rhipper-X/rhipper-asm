@@ -102,6 +102,11 @@ impl FunctionBuilder {
         id
     }
 
+    /// How many blocks were made so far: the next one made is the `BlockId` of the number.
+    pub fn block_count(&self) -> u32 {
+        self.function.blocks.len() as u32
+    }
+
     pub fn set_block_address(&mut self, block: BlockId, address: u64) {
         self.function.blocks[block.0 as usize].address = Some(address);
     }

@@ -114,6 +114,17 @@ fn the_stats_count_the_processors_instructions_by_why_each_was_not_compiled() {
     assert_eq!(Why::Middle.name(), "entered in the middle");
 }
 
+/// Two threads that wait in one call of the kernel's are at the same address: a handler that
+/// goes there with the stack of the thread it was taken in returns to it, and with the other's
+/// it switches to that one.
+#[test]
+fn a_switch_between_threads_at_one_address_is_no_return() {
+    let taken = super::Taken { returns: [Some(0x8000_0654), None], sp: 0x801f_ff00 };
+    assert!(taken.goes_on(0x8000_0654, 0x801f_ff00));
+    assert!(!taken.goes_on(0x8000_0654, 0x801e_ff00), "the other thread's stack");
+    assert!(!taken.goes_on(0x8000_0658, 0x801f_ff00), "another address");
+}
+
 /// A kernel's stub is an address made in a register, a jump through it and an empty slot, and
 /// nothing else is.
 #[test]

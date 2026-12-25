@@ -25,7 +25,8 @@ int main(void) {
     let dir = std::env::temp_dir().join(format!("ra-port-address-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a directory");
     let (source, exe) = (dir.join("address.c"), dir.join("address.exe"));
-    std::fs::write(&source, format!("{}{main}", super::PRELUDE)).expect("the source is written");
+    std::fs::write(&source, format!("{}static ra_host_t ra_host;{}{main}", super::PRELUDE, super::ACCESSORS))
+        .expect("the source is written");
     let built = std::process::Command::new("clang").args(["-O2", "-std=c23", "-w"]).arg(&source).arg("-o").arg(&exe).output();
     let built = built.expect("clang runs");
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
