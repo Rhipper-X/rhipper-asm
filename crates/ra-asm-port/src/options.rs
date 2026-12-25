@@ -9,6 +9,7 @@ pub(crate) struct Arguments {
     pub disc: Option<PathBuf>,
     pub files: Option<PathBuf>,
     pub headless: bool,
+    pub windowed: bool,
     pub stats: bool,
     /// Compile the programs the run finds loaded as it goes, which a run with a window does.
     pub live: bool,
@@ -21,10 +22,12 @@ pub(crate) struct Arguments {
 }
 
 const USAGE: &str = "\
-The port of a console's program.
+The port of a console's program. It opens over the whole screen: F11 or Alt+Enter make it a window,
+F9 changes what is shown over the picture. An exported one takes the disc's data from its own folder.
 
   --disc <PATH>       The disc in the drive: an ISO image, or the directory of its files
   --files <DIR>       The directory of the console's other devices' files (the memory cards')
+  --windowed          Open as a window, not over the whole screen
   --headless          Show no window
   --frames <N>        Stop after this many frames (headless)
   --frame-dir <DIR>   Write each frame there as a PNG (headless)
@@ -44,6 +47,7 @@ pub(crate) fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
         disc: None,
         files: None,
         headless: false,
+        windowed: false,
         stats: false,
         live: false,
         pads: Vec::new(),
@@ -62,6 +66,7 @@ pub(crate) fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
             "--wav" => out.wav = Some(value()?.into()),
             "--entries" => out.entries = Some(value()?.into()),
             "--headless" => out.headless = true,
+            "--windowed" => out.windowed = true,
             "--stats" => out.stats = true,
             "--live" => out.live = true,
             _ => anyhow::bail!("{arg}: no such option\n\n{USAGE}"),
@@ -69,4 +74,18 @@ pub(crate) fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
     }
     out.headless |= out.frames.is_some() || out.frame_dir.is_some();
     Ok(out)
+}
+
+impl Arguments {
+    /// Takes what an exported port has in its folder where the arguments name nothing else.
+    pub(crate) fn beside(&mut self, folder: &std::path::Path) {
+        let map = folder.join(ra_asm_lift::port::DATA).join(ra_asm_platform::extract::MAP);
+        if self.disc.is_none() && map.is_file() {
+            self.disc = Some(map);
+        }
+        let code = folder.join(ra_asm_lift::port::CODE);
+        if self.entries.is_none() && code.is_dir() {
+            self.entries = Some(code.join("run.txt"));
+        }
+    }
 }

@@ -6,8 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use ra_asm_platform::disc::{Cooked, DATA, Disc, RAW, msf};
+use ra_asm_platform::disc::{Cooked, DATA, Disc, msf};
 use ra_asm_platform::iso::Iso;
+use ra_asm_platform::sector::seal;
 
 /// Writes the disc at `from` with `program` in the place of its executable to `out` (`.bin`) and
 /// its cue sheet beside it, whose path it gives.
@@ -46,91 +47,4 @@ pub(crate) fn write(from: &Path, program: &Path, out: &Path) -> Result<PathBuf> 
     let sheet = out.with_extension("cue");
     std::fs::write(&sheet, cue)?;
     Ok(sheet)
-}
-
-/// Makes the checksum (EDC) and the error correction (ECC) of a mode 2, form 1 sector.
-fn seal(raw: &mut [u8]) {
-    debug_assert_eq!(raw.len(), RAW);
-    let mut edc = 0u32;
-    for &byte in &raw[16..2072] {
-        edc ^= u32::from(byte);
-        for _ in 0..8 {
-            edc = if edc & 1 != 0 { (edc >> 1) ^ 0xd801_8001 } else { edc >> 1 };
-        }
-    }
-    raw[2072..2076].copy_from_slice(&edc.to_le_bytes());
-    // The address does not count in this mode.
-    let header: [u8; 4] = [raw[12], raw[13], raw[14], raw[15]];
-    raw[12..16].fill(0);
-    parity(raw, 86, 24, 2, 86, 2076);
-    parity(raw, 52, 43, 86, 88, 2248);
-    raw[12..16].copy_from_slice(&header);
-}
-
-/// One of the two parities over the sector from its header on: `major` codes of `minor` bytes.
-fn parity(raw: &mut [u8], major: usize, minor: usize, mult: usize, step: usize, to: usize) {
-    let twice = |v: u8| (v << 1) ^ if v & 0x80 != 0 { 0x1d } else { 0 };
-    let mut undo = [0u8; 256];
-    for v in 0..=255u8 {
-        undo[usize::from(v ^ twice(v))] = v;
-    }
-    let size = major * minor;
-    for code in 0..major {
-        let mut at = (code >> 1) * mult + (code & 1);
-        let (mut a, mut b) = (0u8, 0u8);
-        for _ in 0..minor {
-            let byte = raw[12 + at];
-            at += step;
-            if at >= size {
-                at -= size;
-            }
-            a = twice(a ^ byte);
-            b ^= byte;
-        }
-        a = undo[usize::from(twice(a) ^ b)];
-        raw[to + code] = a;
-        raw[to + code + major] = a ^ b;
-    }
-}
-
-/// Whether a sector has the checksum and the correction this makes for it.
-#[cfg(test)]
-fn sealed(raw: &[u8]) -> bool {
-    let mut again = raw.to_vec();
-    seal(&mut again);
-    again == raw
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_sector_of_zeros_has_no_correction() {
-        assert!(sealed(&vec![0; RAW]));
-    }
-
-    #[test]
-    fn a_changed_byte_shows() {
-        let mut raw = ra_asm_platform::disc::made(20);
-        seal(&mut raw);
-        assert!(sealed(&raw));
-        raw[100] ^= 1;
-        assert!(!sealed(&raw));
-    }
-
-    #[test]
-    fn both_parities_are_codes_of_the_sector() {
-        let mut raw = ra_asm_platform::disc::made(20);
-        for (n, byte) in raw[24..2072].iter_mut().enumerate() {
-            *byte = (n * 7 + n / 256) as u8;
-        }
-        seal(&mut raw);
-        // Each P code with its two parity bytes sums to nothing.
-        raw[12..16].fill(0);
-        for code in 0..86 {
-            let sum = (0..26).fold(0, |sum, n| sum ^ raw[12 + code + 86 * n]);
-            assert_eq!(sum, 0, "the code {code}");
-        }
-    }
 }

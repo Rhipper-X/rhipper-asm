@@ -13,7 +13,7 @@ use ra_asm_lift::port::Build;
 use ra_asm_pe::Image;
 
 /// The run's library, as cargo builds it beside `ras`.
-const LIBRARY: &str = "ra_asm_port.dll";
+pub(crate) const LIBRARY: &str = "ra_asm_port.dll";
 const IMPORT_LIBRARY: &str = "ra_asm_port.dll.lib";
 
 /// The most parts the module is compiled in.

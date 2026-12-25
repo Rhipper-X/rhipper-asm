@@ -12,6 +12,7 @@ mod disc_boot;
 mod disc_with;
 mod doctor;
 mod emit;
+mod export;
 mod functions;
 mod java;
 mod kernel_c;
@@ -405,6 +406,21 @@ enum Command {
         #[arg(long)]
         program: PathBuf,
         /// The image to write, a `.bin`.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Writes a port as a folder that runs by itself: the program, its library, the code its runs
+    /// found, and the disc's data as files, so that it needs no disc.
+    Export {
+        /// The port's program, as `ras port` built it.
+        port: PathBuf,
+        /// The disc whose data goes with it.
+        #[arg(long)]
+        disc: Option<PathBuf>,
+        /// The code the port's runs found, the `-loaded` directory beside its `--entries`.
+        #[arg(long)]
+        loaded: Option<PathBuf>,
+        /// The folder to write.
         #[arg(long)]
         out: PathBuf,
     },
@@ -952,6 +968,11 @@ fn command() -> anyhow::Result<()> {
             real_c::decompile(&load(&pe, sigs)?, &out, &entries)
         }
         Command::Refine { from, out, known, levels, image } => refine::refine(&refine::Options { from, out, known, levels, image }),
+        Command::Export { port, disc, loaded, out } => {
+            let options = export::Options { port: &port, disc: disc.as_deref(), out: &out, loaded: loaded.as_deref() };
+            println!("{}", export::export(&options)?.display());
+            Ok(())
+        }
         Command::Disc { disc, program, out } => {
             println!("{}", disc_with::write(&disc, &program, &out)?.display());
             Ok(())

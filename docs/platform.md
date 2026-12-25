@@ -376,6 +376,10 @@ without its link-time optimization, for an interpreter at speed that links in se
   its result and its stores. `--bios` and `--disc` run a disc's program over a BIOS. `--ram-each FUNCTION` holds all the RAM against
   the other's each round of the main loop and names what stored a word last; with it
   `--watch ADDRESS` tells every store to a word, and `--call ROUND:FUNCTION:ARGUMENT` calls a function in both.
+- `ras export PORT.exe --disc DISC --out DIR` writes a port as a folder that runs by itself: the
+  program, `ra_asm_port.dll`, the code its runs found (`code`), and the disc in `data`: its files as
+  files, its sound tracks as WAV files, and `disc.map`, by which every sector is the disc's again
+  (`ra-asm-platform`'s `extract`). Every sector is held against the disc's before it is done.
 - `ras disc DISC --program EXE --out IMAGE.bin` writes a copy of a disc with another executable of
   the same size in the place of the one it boots, with its checksums and error correction.
 - A port (`ras port`) is a PlayStation ROM's: the other consoles run in the interpreter alone.

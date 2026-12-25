@@ -108,6 +108,21 @@ impl<R: Read + Seek> Iso<R> {
     /// path with its bytes, in the disc's order. What cannot be read is passed over.
     pub fn files_opening_with(&mut self, magic: &[u8], most: u32) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
+        for (path, extent) in self.files() {
+            if (magic.len() as u32..=most).contains(&extent.1)
+                && self.sector(extent.0).is_some_and(|sector| sector.starts_with(magic))
+                && let Some(bytes) = self.extent(extent)
+            {
+                out.push((path, bytes));
+            }
+        }
+        out
+    }
+
+    /// The files of every directory in the disc's order, each path with its first sector and its
+    /// length.
+    pub fn files(&mut self) -> Vec<(String, (u32, u32))> {
+        let mut out = Vec::new();
         let mut directories = vec![(String::new(), self.root)];
         let mut n = 0;
         while let Some((path, extent)) = directories.get(n).cloned() {
@@ -119,11 +134,8 @@ impl<R: Read + Seek> Iso<R> {
                     if directories.iter().all(|(_, seen)| seen.0 != extent.0) {
                         directories.push((path, extent));
                     }
-                } else if (magic.len() as u32..=most).contains(&extent.1)
-                    && self.sector(extent.0).is_some_and(|sector| sector.starts_with(magic))
-                    && let Some(bytes) = self.extent(extent)
-                {
-                    out.push((path, bytes));
+                } else {
+                    out.push((path, extent));
                 }
             }
         }

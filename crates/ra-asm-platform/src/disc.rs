@@ -7,6 +7,7 @@
 //! - A bare image (`.bin`, `.img`, `.iso`) is one data track: whole sectors when it starts with
 //!   a sector's sync pattern, the user data of each otherwise.
 //! - A CHD (`.chd`, version 5) keeps the tracks and their sectors compressed (`crate::chd`).
+//! - A map (`.map`) is of a disc taken apart into its files (`crate::extract`).
 //!
 //! A sector kept as its user data is given back whole, as a mode 2 form 1 sector with its
 //! address: what a program that asks the drive for whole sectors reads.
@@ -36,19 +37,43 @@ pub struct Track {
     pub start: u32,
 }
 
+/// How a file keeps the sectors of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// The bytes of a sector its length says: all, or a part the rest is put around.
+    Whole,
+    /// All of them, the samples big-endian, as a CHD keeps a sound track's.
+    Swapped,
+    /// The user data of a mode 2 form 1 sector with this subheader and its checksums, the last
+    /// one's as far as the file goes and zeros past it.
+    Data([u8; 4]),
+    /// Nothing: a sector as `Data`'s, its user data zeros.
+    Blank([u8; 4]),
+}
+
+impl Form {
+    /// The bytes a sector of a disc taken apart has in its file.
+    pub(crate) fn stride(self) -> u64 {
+        match self {
+            Self::Whole | Self::Swapped => RAW as u64,
+            Self::Data(_) => DATA as u64,
+            Self::Blank(_) => 0,
+        }
+    }
+}
+
 /// A run of sectors a file holds.
 #[derive(Debug, Clone, Copy)]
-struct Span {
+pub(crate) struct Span {
     /// The first sector on the disc and how many follow.
-    start: u32,
-    sectors: u32,
-    file: usize,
+    pub start: u32,
+    pub sectors: u32,
+    pub file: usize,
     /// Where the run starts in the file (in a CHD, its first frame), and the bytes the file
     /// keeps of each sector.
-    offset: u64,
-    stride: u64,
-    /// The samples are big-endian, as a CHD keeps a sound track's.
-    swap: bool,
+    pub offset: u64,
+    pub stride: u64,
+    pub form: Form,
 }
 
 pub struct Disc {
@@ -214,6 +239,17 @@ pub fn made(lba: u32) -> Vec<u8> {
     raw
 }
 
+/// The mode 2 form 1 sector `lba` around its user data, zeros past what there is of it: its address,
+/// the subheader `around`, its checksum and its error correction.
+pub(crate) fn enclose(lba: u32, around: [u8; 4], user: &[u8]) -> Vec<u8> {
+    let mut raw = made(lba);
+    raw[16..20].copy_from_slice(&around);
+    raw[20..24].copy_from_slice(&around);
+    raw[24..24 + user.len()].copy_from_slice(user);
+    crate::sector::seal(&mut raw);
+    raw
+}
+
 impl Disc {
     /// The disc the file at `path` is, or is the cue sheet of.
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -222,6 +258,8 @@ impl Disc {
             Self::cue(path)
         } else if is("chd") {
             Self::chd(path)
+        } else if is("map") {
+            crate::extract::open(path)
         } else {
             Self::image(path)
         }?;
@@ -229,12 +267,24 @@ impl Disc {
         Ok(disc)
     }
 
+    /// The disc whose sectors are `spans` of `files`, in their order.
+    pub(crate) fn of(files: Vec<File>, spans: Vec<Span>, tracks: Vec<Track>, sectors: u32, subchannel: Subchannel) -> Self {
+        Self { files, chd: None, spans, tracks, sectors, subchannel }
+    }
+
     /// A CHD: the tracks its metadata lists, each a run of its frames.
     fn chd(path: &Path) -> Result<Self, String> {
         let (chd, pieces) = Chd::open(path)?;
         let spans: Vec<Span> = pieces
             .iter()
-            .map(|p| Span { start: p.start, sectors: p.sectors, file: 0, offset: p.frame, stride: p.kept, swap: p.track.audio })
+            .map(|p| Span {
+                start: p.start,
+                sectors: p.sectors,
+                file: 0,
+                offset: p.frame,
+                stride: p.kept,
+                form: if p.track.audio { Form::Swapped } else { Form::Whole },
+            })
             .collect();
         let sectors = spans.iter().map(|s| s.start + s.sectors).max().unwrap_or(0);
         let tracks = pieces.iter().map(|p| p.track).collect();
@@ -252,7 +302,7 @@ impl Disc {
         if sectors == 0 {
             return Err(format!("{} holds no sector", path.display()));
         }
-        let span = Span { start: 0, sectors, file: 0, offset: 0, stride, swap: false };
+        let span = Span { start: 0, sectors, file: 0, offset: 0, stride, form: Form::Whole };
         let track = Track { number: 1, audio: false, start: 0 };
         Ok(Self { files: vec![file], chd: None, spans: vec![span], tracks: vec![track], sectors, subchannel: Subchannel::default() })
     }
@@ -284,7 +334,7 @@ impl Disc {
                         file,
                         offset: u64::from(first) * stride,
                         stride,
-                        swap: false,
+                        form: Form::Whole,
                     });
                 }
             };
@@ -378,8 +428,22 @@ impl Disc {
         if lba >= self.sectors {
             return None;
         }
-        let Some(span) = self.spans.iter().find(|s| lba.wrapping_sub(s.start) < s.sectors).copied() else { return Some(vec![0u8; RAW]) };
+        // The runs are in the disc's order.
+        let after = self.spans.partition_point(|s| s.start <= lba);
+        let span = after.checked_sub(1).map(|n| self.spans[n]).filter(|s| lba - s.start < s.sectors);
+        let Some(span) = span else { return Some(vec![0u8; RAW]) };
         let at = u64::from(lba - span.start);
+        match span.form {
+            Form::Blank(around) => return Some(enclose(lba, around, &[])),
+            Form::Data(around) => {
+                let file = &mut self.files[span.file];
+                file.seek(SeekFrom::Start(span.offset + at * DATA as u64)).ok()?;
+                let mut user = Vec::with_capacity(DATA);
+                file.take(DATA as u64).read_to_end(&mut user).ok()?;
+                return Some(enclose(lba, around, &user));
+            }
+            Form::Whole | Form::Swapped => {}
+        }
         let mut kept = vec![0u8; span.stride as usize];
         if let Some(chd) = &mut self.chd {
             // A frame keeps the bytes of its sector the track keeps from its start.
@@ -390,7 +454,7 @@ impl Disc {
             file.seek(SeekFrom::Start(span.offset + at * span.stride)).ok()?;
             file.read_exact(&mut kept).ok()?;
         }
-        if span.swap {
+        if span.form == Form::Swapped {
             for sample in kept.as_chunks_mut::<2>().0 {
                 sample.swap(0, 1);
             }

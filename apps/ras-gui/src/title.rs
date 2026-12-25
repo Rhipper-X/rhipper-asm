@@ -343,6 +343,24 @@ impl Title {
         let program = port.dir.join(format!("{}{}", port.name, std::env::consts::EXE_SUFFIX));
         Step { program, args, dir: Some(port.dir.clone()) }
     }
+
+    /// Whether the recompiled title can be written as a folder that runs by itself.
+    pub(crate) fn exports(&self) -> bool {
+        matches!(self.kind, Kind::Ps1Disc | Kind::Ps1Program | Kind::Ps1Bios)
+    }
+
+    /// The command that writes the recompiled title into the folder `out`, with the disc's data.
+    pub(crate) fn export(&self, ras: &Path, port: &Port, out: &Path) -> Step {
+        let program = port.dir.join(format!("{}{}", port.name, std::env::consts::EXE_SUFFIX));
+        let mut args: Vec<OsString> = vec!["export".into(), program.into(), "--out".into(), out.into()];
+        if self.kind == Kind::Ps1Disc {
+            args.extend(["--disc".into(), self.path.clone().into()]);
+        }
+        if port.loaded().is_dir() {
+            args.extend(["--loaded".into(), port.loaded().into()]);
+        }
+        Step { program: ras.to_owned(), args, dir: None }
+    }
 }
 
 fn functions(json: &Value) -> Vec<Function> {
@@ -369,6 +387,11 @@ impl Port {
     /// The file a finished recompile leaves.
     fn mark(&self) -> PathBuf {
         self.dir.join("recompiled")
+    }
+
+    /// The folder an export of it goes to.
+    pub(crate) fn exported(&self, ports: &Path) -> PathBuf {
+        ports.join("Exported").join(&self.name)
     }
 
     /// Makes the directory ready for a recompile of `title`: the last one no longer counts, and a

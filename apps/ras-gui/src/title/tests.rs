@@ -54,6 +54,23 @@ fn a_disc_with_a_bios_is_the_rom_with_the_disc_beside_it() {
 }
 
 #[test]
+fn an_export_takes_the_disc_with_it() {
+    let mut disc = title(&json!({ "format": "psx-exe", "platform": "psx", "psx": {} }));
+    let port = Port { dir: "ports/a-1".into(), name: "a".into() };
+    let program = port.dir.join(format!("a{}", std::env::consts::EXE_SUFFIX)).to_string_lossy().into_owned();
+    let out = port.exported(Path::new("ports"));
+    assert_eq!(out, Path::new("ports/Exported/a"));
+    let out_word = out.to_string_lossy().into_owned();
+    let export = |title: &Title| words(&title.export(Path::new("ras"), &port, &out).args);
+    assert_eq!(export(&disc), ["export", program.as_str(), "--out", out_word.as_str()]);
+    disc.kind = Kind::Ps1Disc;
+    assert_eq!(export(&disc), ["export", program.as_str(), "--out", out_word.as_str(), "--disc", "/titles/a program.exe"]);
+    assert!(disc.exports());
+    disc.kind = Kind::Windows;
+    assert!(!disc.exports());
+}
+
+#[test]
 fn a_recompile_takes_what_the_runs_found() {
     let dir = std::env::temp_dir().join(format!("ras-gui-runs-{}", std::process::id()));
     let program = title(&json!({ "format": "psx-exe", "platform": "psx", "psx": {} }));

@@ -238,7 +238,14 @@ fn typed(names: Vec<String>, module: &ra_asm_ir::Module) -> Vec<(String, FnType)
 
 /// Runs the port's program to its end and gives its exit code.
 fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
-    let arguments = arguments(args)?;
+    let mut arguments = arguments(args)?;
+    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent) {
+        arguments.beside(folder);
+    }
+    #[cfg(windows)]
+    if arguments.windowed {
+        ra_asm_platform::window::windowed();
+    }
     // SAFETY: the port's tables, as its `main` wrote them: the image's bytes, the functions to
     // an entry of no code, the globals and the imports to a null name.
     let (image, functions, globals, imports) = unsafe {

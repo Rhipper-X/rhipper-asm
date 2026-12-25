@@ -364,6 +364,7 @@ pub mod profile {
 mod chd;
 pub mod disc;
 pub mod dreamcast;
+pub mod extract;
 pub mod host;
 pub mod iso;
 pub mod meter;
@@ -376,6 +377,7 @@ pub mod psp;
 pub mod psx;
 pub mod raster;
 pub mod scanout;
+pub mod sector;
 #[cfg(windows)]
 pub mod window;
 

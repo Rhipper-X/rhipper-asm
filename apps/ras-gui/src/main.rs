@@ -70,6 +70,7 @@ enum Work {
     Run,
     Recompile,
     RunPort,
+    Export,
 }
 
 /// A list that is asked for once and comes later.
@@ -330,6 +331,12 @@ impl App {
                     Err(e) => self.fault = Some(format!("{e:#}")),
                 }
             }
+            if *work == Work::Export
+                && job.state() == State::Done
+                && let Err(e) = browse(&port.exported(&self.ports))
+            {
+                self.fault = Some(format!("cannot open the export: {e}"));
+            }
             // what a run of the port found is kept for the next recompile
             if *work == Work::RunPort {
                 let said = job.lines(|lines| lines.iter().rev().find_map(|(_, line)| title::compiled_line(line).map(str::to_owned)));
@@ -357,6 +364,7 @@ impl App {
                 ("Recompile", title.recompile(ras, bios.as_deref(), &port))
             }
             Work::RunPort => ("Run recompiled", vec![title.run_port(ras, &port)]),
+            Work::Export => ("Export", vec![title.export(ras, &port, &port.exported(&self.ports))]),
         };
         self.fault = None;
         self.ended = false;
@@ -587,6 +595,13 @@ impl App {
             }
             if widgets::action(ui, "▶  Run recompiled", theme::online(), !busy && self.built).clicked() {
                 work = Some(Work::RunPort);
+            }
+            if title.exports() {
+                let out = title.port(&self.ports).exported(&self.ports);
+                let hover = format!("A folder that runs by itself, with the game's data in it: no disc needed. In\n{}", out.display());
+                if widgets::action(ui, "Export", theme::accent(), !busy && self.built).on_hover_text(hover).clicked() {
+                    work = Some(Work::Export);
+                }
             }
             if busy
                 && widgets::action(ui, "■  Stop", theme::warn(), true).clicked()
