@@ -119,3 +119,35 @@ fn ras_emit_writes_the_code_a_run_loaded() {
         );
     }
 }
+
+/// `ras lift --calls` keeps the calls that return nothing, which a `--match` on the results drops,
+/// beside the lines the match keeps, and `--limit` counts them with the rest.
+#[test]
+fn ras_lift_calls_keeps_void_calls() {
+    let gte = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/bin/gte_psx.exe");
+    let lift = |args: &[&str]| {
+        let output =
+            Command::new(env!("CARGO_BIN_EXE_ras")).args(["lift", "--level", "abi", "--quiet"]).args(args).arg(&gte).output().unwrap();
+        assert!(output.status.success(), "ras lift {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let matched = lift(&["--match", "  %"]);
+    assert!(!matched.contains("call void @ra_gte_"), "--match \"  %\" alone keeps a void call:\n{matched}");
+
+    let kept = lift(&["--calls", "--match", "  %"]);
+    assert!(kept.lines().any(|l| l.trim_start().starts_with("call void @ra_gte_rtpt(")), "--calls drops the void GTE call:\n{kept}");
+    assert!(kept.lines().any(|l| l.contains("= call i64 @printf_(")), "--calls drops a call with a result:\n{kept}");
+    let kept_lines: std::collections::HashSet<&str> = kept.lines().collect();
+    for line in matched.lines() {
+        assert!(kept_lines.contains(line), "--calls drops `{line}`, which --match keeps");
+    }
+
+    let calls = lift(&["--calls"]);
+    assert!(!calls.is_empty() && calls.lines().all(|l| l.contains("call ")), "--calls alone keeps a line with no call:\n{calls}");
+    assert!(!calls.lines().any(|l| l.starts_with("declare ")), "--calls keeps a declaration:\n{calls}");
+
+    let limited = lift(&["--calls", "--limit", "2"]);
+    let lines: Vec<&str> = limited.lines().collect();
+    assert_eq!(lines.len(), 3, "two calls and the count of the rest:\n{limited}");
+    assert!(lines[2].starts_with("... ") && lines[2].ends_with(" more lines left out by --limit"), "no count of the rest:\n{limited}");
+}

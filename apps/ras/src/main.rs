@@ -82,6 +82,20 @@ struct Cut {
     /// Stop after this many lines and print how many were left out.
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
+    /// Keep the lines that hold an IR call, with or without a result: one more alternative beside
+    /// the `--match` texts. Only `ras lift` sets it, from its `--calls`.
+    #[arg(skip)]
+    calls: bool,
+}
+
+/// Whether an IR line is a call instruction, `call` or `tail call`, after its result's name if any.
+fn is_call(line: &str) -> bool {
+    let inst = line.trim_start();
+    let inst = match inst.split_once(" = ") {
+        Some((name, rest)) if name.starts_with('%') && !name.contains(' ') => rest,
+        _ => inst,
+    };
+    inst.starts_with("call ") || inst.starts_with("tail call ")
 }
 
 impl Cut {
@@ -89,15 +103,15 @@ impl Cut {
     fn print(&self, text: &str) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut out = std::io::stdout().lock();
-        if self.matches.is_empty() && self.limit.is_none() {
+        if self.matches.is_empty() && self.limit.is_none() && !self.calls {
             return out.write_all(text.as_bytes());
         }
         let needles: Vec<String> = self.matches.iter().map(|m| m.to_lowercase()).collect();
         let (mut kept, mut left) = (0usize, 0usize);
         for line in text.lines() {
-            if !needles.is_empty() {
+            if !needles.is_empty() || self.calls {
                 let lower = line.to_lowercase();
-                if !needles.iter().any(|n| lower.contains(n.as_str())) {
+                if !(self.calls && is_call(line) || needles.iter().any(|n| lower.contains(n.as_str()))) {
                     continue;
                 }
             }
@@ -278,6 +292,9 @@ enum Command {
         /// at a time.
         #[arg(long)]
         timings: bool,
+        /// Keep each line that holds a call, void or not, beside the lines `--match` keeps; `--limit` counts them too.
+        #[arg(long)]
+        calls: bool,
         #[command(flatten)]
         cut: Cut,
     },
@@ -771,7 +788,8 @@ fn command() -> anyhow::Result<()> {
         Command::Functions { pe, pdata: true } => report::functions(&load(&pe, sigs)?, true, json),
         Command::Functions { pe, pdata: false } => functions::functions(&load(&pe, sigs)?, json),
         Command::Cfg { pe, address } => functions::cfg(&load(&pe, sigs)?, disasm::parse_address(&address)?, json),
-        Command::Lift { pe, out, quiet, level, standalone, report, x87, only, deadline: _, timings: _, cut } => {
+        Command::Lift { pe, out, quiet, level, standalone, report, x87, only, deadline: _, timings: _, calls, mut cut } => {
+            cut.calls = calls;
             let standalone = standalone || level == ra_asm_lift::RaiseLevel::Abi;
             lift::lift(&load(&pe, sigs)?, out.as_deref(), &lift::Options { level, standalone, quiet, report, json, x87, only, cut })
         }
