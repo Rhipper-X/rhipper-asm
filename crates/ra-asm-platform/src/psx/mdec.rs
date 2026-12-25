@@ -108,17 +108,19 @@ fn signed10(word: u16) -> i32 {
     (i32::from(word) << 22) >> 22
 }
 
-/// A coefficient `ci` by its quantization `q`, kept with four bits of fraction and half a unit
-/// less toward zero; the first of a block is not divided by eight. A quantization of zero
-/// takes the coefficient twice as it is.
+/// A coefficient `ci` by its quantization `q`, in halves; the first of a block is not divided by
+/// eight. Any other that comes out even is made odd toward zero, as MPEG-1 has it, which the
+/// console does in halves. A quantization of zero takes the coefficient twice as it is.
 fn dequantize(ci: i32, q: i32, first: bool) -> i32 {
     let value = if q == 0 {
-        ci * 32
+        ci * 4
+    } else if first {
+        ci * q * 2
     } else {
-        let product = if first { ci * q } else { (ci * q) >> 3 };
-        (product << 4) - 8 * ci.signum()
+        let halves = (ci * q * 2) >> 3;
+        if halves & 1 == 0 { halves - halves.signum() } else { halves }
     };
-    value.clamp(-0x4000, 0x3fff)
+    value.clamp(-0x800, 0x7ff)
 }
 
 /// A pixel's red, green and blue as signed bytes, from its brightness `y` and colour differences
@@ -285,24 +287,26 @@ impl Mdec {
         None
     }
 
-    /// The inverse transform: the table, an eighth of what was sent, over the rows and then
-    /// over the columns, each sum rounded off its fifteen bits of fraction; the last cut to the
-    /// nine bits a sample has and held to a signed byte.
+    /// The inverse transform: the table, an eighth of what was sent, over the columns and then
+    /// over the rows. The first keeps three bits of fraction, the second rounds them off; what
+    /// each cuts from its products and sums on the way is what comes nearest the console's
+    /// pictures, not known to be its circuit. A sample is cut to nine bits and held to a signed
+    /// byte.
     fn transform(&self, block: &[i32; 64]) -> [i16; 64] {
-        let table = self.scale.map(|entry| i64::from(entry >> 3));
-        let mut rows = [0i64; 64];
+        let table = self.scale.map(|entry| (i32::from(entry) + 4) >> 3);
+        let mut columns = [0i32; 64];
         for y in 0..8 {
             for x in 0..8 {
-                let sum: i64 = (0..8).map(|u| i64::from(block[y * 8 + u]) * table[u * 8 + x]).sum();
-                rows[x + y * 8] = (sum + 0x4000) >> 15;
+                let sum: i32 = (0..8).map(|v| (block[v * 8 + x] * table[v * 8 + y]) >> 7).sum();
+                columns[y * 8 + x] = sum >> 4;
             }
         }
         let mut out = [0i16; 64];
         for y in 0..8 {
             for x in 0..8 {
-                let sum: i64 = (0..8).map(|v| rows[x + v * 8] * table[v * 8 + y]).sum();
-                let sample = ((sum + 0x4000) >> 15) as i32;
-                out[x + y * 8] = ((sample << 23) >> 23).clamp(-128, 127) as i16;
+                let sum: i32 = (0..8).map(|u| (columns[y * 8 + u] * table[u * 8 + x]) >> 9).sum();
+                let sample = (sum / 8 + 8) >> 4;
+                out[y * 8 + x] = ((sample << 23) >> 23).clamp(-128, 127) as i16;
             }
         }
         out
@@ -499,8 +503,8 @@ mod tests {
         let pixels: Vec<u8> = (0..16).flat_map(|_| mdec.read().to_le_bytes()).collect();
         let same = pixels.iter().zip(HEART_CONSOLE).filter(|(ours, console)| **ours == *console).count();
         let worst = pixels.iter().zip(HEART_CONSOLE).map(|(ours, console)| ours.abs_diff(console)).max();
-        assert!(same >= 55, "{same} of 64 bytes are the console's: {pixels:02x?}");
-        assert!(worst <= Some(2), "a byte is {worst:?} away from the console's: {pixels:02x?}");
+        assert!(same >= 62, "{same} of 64 bytes are the console's: {pixels:02x?}");
+        assert!(worst <= Some(1), "a byte is {worst:?} away from the console's: {pixels:02x?}");
     }
 
     #[test]

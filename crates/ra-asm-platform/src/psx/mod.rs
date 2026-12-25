@@ -38,8 +38,10 @@ pub const CLOCK: u64 = 33_868_800;
 const NTSC_LINE: u64 = 3413;
 const PAL_LINE: u64 = 3406;
 const SHOWN: u64 = 2560;
-/// The processor's cycles in a frame of each television system, and its scanlines.
-const NTSC: (u64, u64) = (263 * NTSC_LINE * 7 / 11, 263);
+/// The processor's cycles in a frame of each television system, and its scanlines. A line of the
+/// American one is 3413.6 of the video clock's cycles on average, which makes the frame the
+/// 571312 cycles a console counts between two vertical blanks.
+const NTSC: (u64, u64) = (263 * 34_136 * 7 / 110, 263);
 const PAL: (u64, u64) = (314 * PAL_LINE * 7 / 11, 314);
 /// The cycles from the last bit of a byte sent to a controller to the controller's acknowledge.
 const JOY_ACK: u64 = 170;

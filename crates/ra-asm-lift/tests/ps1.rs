@@ -146,10 +146,9 @@ const KNOWN: &[(&str, &str)] = &[
     ),
     (
         "timers",
-        "its sampling loop runs 127 cycles where the console's runs 123, each of its two timer reads two cycles too long: a load's \
-         time is hidden only up to the next branch, and these reads return right after theirs (jr), while cpu/access-time's \
-         loads, followed by a branch too, show their whole time on the console, and no rule found gives both; its other lines \
-         depend on where the program starts against the scanline and the frame",
+        "its log is of another build (ResetGraph names 8001207c where the released program names 8001376c), so the cycles its \
+         sampling loop counts are of other code; its other lines depend on where the program starts against the scanline and the \
+         frame",
     ),
 ];
 /// The programs whose numbered lines match the console's only by chance, with the reason: their
