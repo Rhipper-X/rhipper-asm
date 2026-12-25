@@ -48,6 +48,10 @@ jobs:
       - name: emit oracle
         run: cargo test -q -p ra-asm-emit --locked --features oracle --test oracle
 
+      # a build of ras alone leaves out the static library two of the pipeline's tests link
+      - name: residual engine
+        run: cargo build -p ra-asm-residual --locked
+
       - name: ras pipeline and smoke
         run: cargo test -q -p ras --locked --features oracle --test pipeline --test smoke
 
