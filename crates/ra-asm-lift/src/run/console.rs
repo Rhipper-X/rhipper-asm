@@ -627,6 +627,9 @@ impl Runtime<'_> {
                 // Not all the way at once: what the program waits for may be a register that
                 // changes between two of the machine's events, as the beam's line does.
                 let skipped = platform.idle().min(WAIT_QUANTUM * 4);
+                if machine.r3000.is_some() {
+                    ra_asm_platform::meter::add(ra_asm_platform::psx::meters::WAITED, skipped + cycles);
+                }
                 platform.advance(&mut guest, skipped).map_err(stop)?;
             }
             // A device's write ends the window the look takes, so the time before it is the

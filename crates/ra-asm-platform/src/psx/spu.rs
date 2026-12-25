@@ -297,6 +297,11 @@ impl Spu {
         }
     }
 
+    /// The voices that sound now.
+    pub fn sounding(&self) -> u64 {
+        self.voices.iter().filter(|voice| voice.phase != Phase::Off).count() as u64
+    }
+
     /// Whether the unit asks the DMA for its data: its control's transfer mode is one of the
     /// DMA's, a write or a read.
     pub fn requests(&self) -> bool {

@@ -5,7 +5,9 @@
 //! as they arrive; the time each takes the console's GPU, by the pixels it touches, holds the
 //! status register's ready bits down.
 
+use super::meters;
 use crate::host::Frame;
+use crate::meter;
 use crate::raster::{self, Rect};
 
 pub const VRAM_WIDTH: usize = 1024;
@@ -241,6 +243,8 @@ pub struct Gpu {
     /// The display's side: off, where in the video memory it starts, its ranges and its mode.
     display_off: bool,
     display_start: (u32, u32),
+    /// Where it started when [`Self::flipped`] was last asked.
+    display_started: (u32, u32),
     horizontal: (u32, u32),
     vertical: (u32, u32),
     display_mode: u32,
@@ -303,6 +307,7 @@ impl Gpu {
             check_mask: false,
             display_off: true,
             display_start: (0, 0),
+            display_started: (0, 0),
             horizontal: (0x200, 0xc00),
             vertical: (0x10, 0x100),
             display_mode: 0,
@@ -324,8 +329,15 @@ impl Gpu {
 
     /// Moves the GPU's work on by `cycles` of the processor's.
     pub fn advance(&mut self, cycles: u64) {
+        meter::add(meters::DRAWING, self.busy.min(cycles));
         self.busy = self.busy.saturating_sub(cycles);
         self.queued = self.queued.saturating_sub(cycles);
+    }
+
+    /// Whether the display starts elsewhere than when this was last asked: the program shows
+    /// another of its pictures.
+    pub fn flipped(&mut self) -> bool {
+        std::mem::replace(&mut self.display_started, self.display_start) != self.display_start
     }
 
     /// The cycles until the GPU has drawn all it took, when bit 26 rises unless a command still
@@ -597,6 +609,10 @@ impl Gpu {
         let before = crate::profile::phase(4);
         self.drawn = 0;
         self.draw(command, w);
+        if matches!(command, 0x20..=0x7f) {
+            meter::add(meters::PRIMITIVES, 1);
+            meter::add(meters::PIXELS, self.drawn);
+        }
         self.take_on(self.cost(command, w));
         crate::profile::phase(before);
         crate::profile::end(crate::profile::Part::Draw, started);

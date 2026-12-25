@@ -12,11 +12,12 @@ mod cdrom;
 pub mod gpu;
 pub mod gte;
 pub mod mdec;
+pub mod meters;
 pub mod spu;
 
 use crate::clock::Scheduler;
 use crate::host::Host;
-use crate::{Answer, Block, Delivery, Memory, MemoryExt, Platform, Stop, pad};
+use crate::{Answer, Block, Delivery, Memory, MemoryExt, Platform, Stop, meter, pad};
 
 /// Main RAM at its `kseg0` address, where a DMA address lands.
 pub const RAM: u64 = 0x8000_0000;
@@ -302,6 +303,7 @@ pub struct Psx {
 
 impl Psx {
     pub fn new(host: Host) -> Self {
+        meter::console(meters::CONSOLE);
         let mut clock = Scheduler::default();
         clock.after(NTSC.0, Event::VBlank);
         Self {
@@ -672,6 +674,7 @@ impl Psx {
         if self.gpu.take_interrupt() {
             self.raise(irq::GPU);
         }
+        meter::add(meters::MOVED, 4 + 4 * u64::from(header >> 24));
         self.dma[2][0] = header & 0xff_ffff;
         Some((1 + (header >> 24), self.gpu.queued(), header & 0x80_0000 != 0))
     }
@@ -681,6 +684,7 @@ impl Psx {
     /// left the FIFO, and `image` the words of a block or a burst that are pixels of an image
     /// load.
     fn dma_move(&mut self, memory: &mut dyn Memory, channel: usize, words: u32, ready: &mut Vec<u64>, image: &mut std::ops::Range<u64>) {
+        meter::add(meters::MOVED, 4 * u64::from(words));
         let [base, block, control] = self.dma[channel];
         let now = self.clock.now();
         let from_ram = control & 1 != 0;
@@ -1219,7 +1223,9 @@ impl Platform for Psx {
             return Err(Stop::Exit(0));
         }
         // The processor's cycles and those a transfer held it off the bus in.
-        let cycles = cycles + self.dma_hold(memory, cycles);
+        let held = self.dma_hold(memory, cycles);
+        meter::add(meters::HELD, held);
+        let cycles = cycles + held;
         self.gpu.advance(cycles);
         self.timers(cycles);
         let started = crate::profile::start();
@@ -1234,6 +1240,7 @@ impl Platform for Psx {
         // A sector as the drive reads it; of a disc the host has only the user data of, the
         // sector around the data.
         let whole = |lba: u32| {
+            meter::add(meters::SECTORS, 1);
             storage.raw_sector(lba).or_else(|| {
                 let data = storage.sector(lba)?;
                 let mut raw = vec![0u8; crate::disc::RAW];
@@ -1261,6 +1268,13 @@ impl Platform for Psx {
                     self.frames += 1;
                     gpu::Gpu::trace_frame(self.frames);
                     crate::profile::frame(self.frames, self.system().0 as f64 / CLOCK as f64);
+                    if meter::on() {
+                        meter::add(meters::CYCLES, self.system().0);
+                        meter::add(meters::VOICES, self.spu.sounding());
+                        if self.gpu.flipped() {
+                            meter::flip();
+                        }
+                    }
                     self.blank_at = self.clock.now();
                     self.raise(irq::VBLANK);
                     // A person turns the lid between two frames.

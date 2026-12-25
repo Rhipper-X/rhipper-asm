@@ -196,9 +196,18 @@ window (or `--live`) also compiles it as it goes: a thread behind the run lifts 
 has clang make a DLL of it at a lower priority, linked to the port's own exports, and the run calls
 its functions from then on while the RAM holds the program's bytes. A record grows as more of the
 program is met, and each time only the functions the run has not are compiled. A bar over the
-window shows how many of them are (`overlay.rs`). The DLLs are kept in `<entries>-loaded/compiled` for the port's next run, and
+window shows how many functions of the program are, out of all known (`overlay.rs`). The DLLs are kept in `<entries>-loaded/compiled` for the port's next run, and
 making the port again compiles the records into it. A loop the processor goes round often is
 an entry too, so that a function it came into past its start is not left to it.
+
+**What a frame costs** (`crates/ra-asm-platform/src/meter.rs`). The window of a run has graphs over
+its corner, and `F9` goes through the details, nothing and the graphs alone. The window says when a
+frame is over, the devices count as they work (`meter::add`, a store and no lock, and nothing while
+no graph is shown), and a console says what its counts mean: `psx/meters.rs` gives its processor's
+and its GPU's cycles used out of a frame's, and what the other parts did. The GPU's are those its
+`GPUSTAT` reads busy for. The processor's are the frame's less those the run found the program only
+waiting in, so they are a little high: a loop is known for a wait after a few rounds, and one that
+only counts is work. A console with no counts of its own has the frames' graph.
 
 The run looks at its machine every 256 instructions the compiled code counts, at once after a
 store to a device's register (so the write is the device's before the next read of it), and an

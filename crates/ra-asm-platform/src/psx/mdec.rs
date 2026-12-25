@@ -165,6 +165,7 @@ impl Mdec {
 
     /// A word to the decoder: a command, or the next word of the data of the one at work.
     pub fn write(&mut self, word: u32) {
+        crate::meter::add(super::meters::DECODED, 1);
         self.fresh = false;
         if self.command == Command::None {
             self.format = (word >> 25) & 0xf;
@@ -309,6 +310,12 @@ impl Mdec {
 
     /// Decodes the blocks the command's data holds whole so far into what is read back.
     fn decode(&mut self) {
+        let started = crate::profile::start();
+        self.decode_blocks();
+        crate::profile::end(crate::profile::Part::Decode, started);
+    }
+
+    fn decode_blocks(&mut self) {
         let (depth, signed, mask) = ((self.format >> 2) & 3, self.format & 2 != 0, self.format & 1 != 0);
         let flip = if signed { 0 } else { 0x80 };
         loop {

@@ -353,6 +353,7 @@ pub mod stats {
     pub(super) fn add(entry: u32, instructions: u64) {
         count(|counts| counts.add(entry, instructions));
         ra_asm_platform::profile::processed(entry, instructions);
+        ra_asm_platform::meter::add(ra_asm_platform::psx::meters::INTERPRETED, instructions);
     }
 
     /// Whether a run of the processor started at `entry` before.

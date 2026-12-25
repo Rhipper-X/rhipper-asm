@@ -377,6 +377,7 @@ impl Gte<'_> {
 
 /// Runs the GTE command `command`, a `cop2` instruction's word, on the registers.
 pub fn command(registers: &mut [i32; 64], command: u32) {
+    crate::meter::add(super::meters::GEOMETRY, 1);
     let mut gte = Gte { r: registers, flag: 0, shift: if command & (1 << 19) != 0 { 12 } else { 0 }, floor: command & (1 << 10) != 0 };
     gte.run(command);
     // The top bit is the OR of the flags that are errors.

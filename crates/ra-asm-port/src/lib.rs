@@ -307,6 +307,12 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         shared::watch(host, lifted.resident.iter().map(|part| part.code()).map(|(start, len)| (start & 0x1f_ffff, len)));
     }
     HOST.store(port.host, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    let (sender, news) = std::sync::mpsc::channel();
+    #[cfg(windows)]
+    if !headless {
+        overlay::start(news)?;
+    }
     shared::add_imports(imports);
     if arguments.entries.is_some() || arguments.stats {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
@@ -318,10 +324,6 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         // What the run finds there is compiled as it goes on, where someone plays it.
         #[cfg(windows)]
         if image.platform() == Some("psx") && (arguments.live || !headless) {
-            let (sender, news) = std::sync::mpsc::channel();
-            if !headless {
-                overlay::start(news)?;
-            }
             let sender = std::sync::Mutex::new(sender);
             let tell = move |news| {
                 if let Ok(sender) = sender.lock() {

@@ -4,7 +4,8 @@
 //!
 //! The keyboard's layout: the arrows are the direction pad; `Z` cross, `X` circle, `A` square,
 //! `S` triangle; `Q` and `W` the upper shoulder buttons, `1` and `2` the lower; `Enter` start and
-//! `Backspace` select. A gamepad's buttons are the pad's by their places.
+//! `Backspace` select. A gamepad's buttons are the pad's by their places. `F9` goes on to the next
+//! of what is shown over the picture ([`crate::meter`]).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -169,6 +170,7 @@ unsafe extern "system" {
 }
 
 const WM_CLOSE: u32 = 0x0010;
+const WM_KEYDOWN: u32 = 0x0100;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
 const WAVE_DONE: u32 = 1;
 /// The most sound queued at the device before more is dropped: a run slower than the console
@@ -192,6 +194,11 @@ pub fn handle() -> Option<isize> {
 unsafe extern "system" fn procedure(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
     if message == WM_CLOSE {
         CLOSED.store(true, Ordering::Relaxed);
+        return 0;
+    }
+    // F9 as it goes down, not as it repeats while it is held.
+    if message == WM_KEYDOWN && wparam == 0x78 && lparam & (1 << 30) == 0 {
+        crate::meter::cycle();
         return 0;
     }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
@@ -452,15 +459,18 @@ impl Video for Shared {
         // A run faster than the console waits for the frame's time.
         let due = window.shown + window.frame_time;
         let now = Instant::now();
+        let mut waited = Duration::ZERO;
         if due > now {
             std::thread::sleep(due - now);
-            crate::profile::waited(now.elapsed());
+            waited = now.elapsed();
+            crate::profile::waited(waited);
             window.shown = due;
         } else {
             // A late frame's time is made up by the next ones, unless the run is further behind
             // than a person would not see it hurry.
             window.shown = due.max(now.checked_sub(window.frame_time * 3).unwrap_or(now));
         }
+        crate::meter::frame(window.frame_time, waited);
         true
     }
 

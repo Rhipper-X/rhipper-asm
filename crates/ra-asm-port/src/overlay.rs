@@ -1,8 +1,9 @@
-//! The bar over the top of a port's window that says code was found and is being compiled, and
-//! how far along that is. It is a window of its own, layered over the game's and moved with it,
-//! which takes no click and no key: egui lays it out and tessellates it on a thread behind the
-//! run, and the triangles are drawn here into the picture Windows composes, so nothing of the
-//! game's own drawing waits.
+//! What is shown over a port's window: the bar at its top that says code was found and is being
+//! compiled, and how much of the program is; and at its corner the graphs of the frames and of the
+//! console's parts ([`meters`]), which F9 goes through. Each is a window of its own, layered over
+//! the game's and moved with it, which takes no click and no key: egui lays it out and tessellates
+//! it on a thread behind the run, and the triangles are drawn here into the picture Windows
+//! composes, so nothing of the game's own drawing waits.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -11,7 +12,11 @@ use std::time::{Duration, Instant};
 use egui::epaint::{Mesh, Primitive};
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 
+use ra_asm_platform::meter::{self, Mode};
+
 use crate::late::News;
+
+mod meters;
 
 /// The Blood Moon theme's colors, the window's of the engine (`ras-gui`).
 const PANEL: Color32 = Color32::from_rgb(38, 14, 18);
@@ -31,27 +36,29 @@ const MARGIN: f32 = 9.0;
 const STAYS: Duration = Duration::from_millis(1100);
 const FADES: f32 = 0.28;
 const FRAME: Duration = Duration::from_millis(33);
+/// How often the graphs are drawn, and their place from the picture's corner, in points.
+const GRAPHS: Duration = Duration::from_millis(66);
+const CORNER: f32 = 8.0;
 
 /// What the bar says.
 #[derive(Default)]
 struct Card {
     /// The finds with the compiler or waiting for it.
     waiting: usize,
-    /// The functions to compile since the bar came, and those that are.
+    /// The functions known of the program being compiled, and those that are compiled.
     functions: usize,
     compiled: usize,
     /// The last find did not compile.
     failed: bool,
-    /// How much of the bar is filled, which follows the count smoothly.
-    filled: f32,
+    /// How much of the bar is filled, which follows the count smoothly from the first.
+    filled: Option<f32>,
 }
 
 impl Card {
     fn hear(&mut self, news: News) {
         match news {
             News::Found => self.waiting += 1,
-            News::Functions(functions) => self.functions += functions,
-            News::Compiled(functions) => self.compiled += functions,
+            News::Program { compiled, all } => (self.compiled, self.functions) = (compiled, all),
             News::Over | News::Failed => {
                 self.waiting = self.waiting.saturating_sub(1);
                 self.failed = news == News::Failed;
@@ -65,8 +72,11 @@ impl Card {
     }
 
     fn step(&mut self) {
-        let to = if self.functions == 0 { 0.0 } else { self.compiled as f32 / self.functions as f32 };
-        self.filled += (to - self.filled) * 0.22;
+        if self.functions > 0 {
+            let to = self.compiled as f32 / self.functions as f32;
+            let from = self.filled.unwrap_or(to);
+            self.filled = Some(from + (to - from) * 0.22);
+        }
     }
 
     /// What is going on, how far along it is, and the color of both.
@@ -103,7 +113,7 @@ impl Card {
         }
         let track = Rect::from_min_max(pos2(card.left() + 12.0, card.bottom() - 8.0), pos2(card.right() - 12.0, card.bottom() - 5.0));
         painter.rect_filled(track, CornerRadius::same(2), fade(DEEP));
-        let to = track.left() + track.width() * self.filled.clamp(0.0, 1.0);
+        let to = track.left() + track.width() * self.filled.unwrap_or(0.0).clamp(0.0, 1.0);
         if to > track.left() + 1.0 {
             painter.rect_filled(track.with_max_x(to), CornerRadius::same(2), fade(mark));
         }
@@ -134,7 +144,7 @@ fn grouped(n: usize) -> String {
     out
 }
 
-/// The bar's picture: premultiplied `0xAARRGGBB`, a row after the other from the top.
+/// A picture over the game's: premultiplied `0xAARRGGBB`, a row after the other from the top.
 struct Picture {
     width: usize,
     height: usize,
@@ -159,9 +169,26 @@ impl Picture {
             }
             let bounds = Rect::from_points(&p).intersect(clip * scale);
             let across = |v: f32, most: usize| (v.max(0.0) as usize).min(most);
+            // One color all over is worked out once.
+            let same = (v[0].color == v[1].color && v[1].color == v[2].color && v[0].uv == v[1].uv && v[1].uv == v[2].uv).then(|| {
+                let texel = sample(font, v[0].uv.x, v[0].uv.y);
+                std::array::from_fn::<f32, 4, _>(|n| f32::from(v[0].color[n]) * texel[n] / 255.0)
+            });
             for y in across(bounds.top().floor(), self.height)..across(bounds.bottom().ceil(), self.height) {
-                for x in across(bounds.left().floor(), self.width)..across(bounds.right().ceil(), self.width) {
-                    let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let cy = y as f32 + 0.5;
+                // The part of the row between the edges, a pixel more at each end.
+                let (mut from, mut to) = (bounds.left(), bounds.right());
+                for n in 0..3 {
+                    let (a, b) = (p[(n + 1) % 3], p[(n + 2) % 3]);
+                    let (at, by) = (edge(a, b, 0.0, cy) / area, (a.y - b.y) / area);
+                    if by > 0.0 {
+                        from = from.max(-at / by - 1.5);
+                    } else if by < 0.0 {
+                        to = to.min(-at / by + 1.5);
+                    }
+                }
+                for x in across(from.floor(), self.width)..across(to.ceil(), self.width) {
+                    let cx = x as f32 + 0.5;
                     let w = [edge(p[1], p[2], cx, cy) / area, edge(p[2], p[0], cx, cy) / area, edge(p[0], p[1], cx, cy) / area];
                     // An edge two triangles share is the one's it is the top or the left of.
                     let inside = (0..3).all(|n| {
@@ -172,9 +199,11 @@ impl Picture {
                     if !inside {
                         continue;
                     }
-                    let mix = |of: [f32; 3]| w[0] * of[0] + w[1] * of[1] + w[2] * of[2];
-                    let texel = sample(font, mix(v.map(|v| v.uv.x)), mix(v.map(|v| v.uv.y)));
-                    let color: [f32; 4] = std::array::from_fn(|n| mix(v.map(|v| f32::from(v.color[n]))) * texel[n] / 255.0);
+                    let color = same.unwrap_or_else(|| {
+                        let mix = |of: [f32; 3]| w[0] * of[0] + w[1] * of[1] + w[2] * of[2];
+                        let texel = sample(font, mix(v.map(|v| v.uv.x)), mix(v.map(|v| v.uv.y)));
+                        std::array::from_fn(|n| mix(v.map(|v| f32::from(v.color[n]))) * texel[n] / 255.0)
+                    });
                     let under = &mut self.pixels[y * self.width + x];
                     *under = std::array::from_fn(|n| color[n] + under[n] * (1.0 - color[3]));
                 }
@@ -219,12 +248,13 @@ impl Painter {
         Self { context, font: egui::ColorImage::new([1, 1], vec![Color32::WHITE]) }
     }
 
-    fn picture(&mut self, card: &Card, opacity: f32, time: f32, scale: f32) -> Picture {
+    /// What `paint` draws on `size` points, `scale` pixels each.
+    fn picture(&mut self, size: Vec2, scale: f32, mut paint: impl FnMut(&egui::Painter)) -> Picture {
         self.context.set_pixels_per_point(scale);
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)), ..egui::RawInput::default() };
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..egui::RawInput::default() };
         let mut output = self.context.run_ui(input, |ui| {
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("card"));
-            card.paint(&ui.ctx().layer_painter(layer), opacity, time);
+            paint(&ui.ctx().layer_painter(layer));
         });
         for delta in output.textures_delta.set.values().flatten() {
             let egui::ImageData::Color(image) = &delta.image;
@@ -239,7 +269,7 @@ impl Painter {
             }
         }
         output.textures_delta.clear();
-        let mut picture = Picture::new((SIZE.x * scale).round() as usize, (SIZE.y * scale).round() as usize);
+        let mut picture = Picture::new((size.x * scale).round() as usize, (size.y * scale).round() as usize);
         for shape in self.context.tessellate(output.shapes, output.pixels_per_point) {
             if let Primitive::Mesh(mesh) = &shape.primitive {
                 picture.mesh(mesh, shape.clip_rect, scale, &self.font);
@@ -251,47 +281,136 @@ impl Painter {
 
 /// Shows what `news` brings over the port's window, on a thread of its own, until the run ends.
 pub(crate) fn start(news: Receiver<News>) -> std::io::Result<()> {
+    meter::watch();
     std::thread::Builder::new().name("overlay".into()).spawn(move || run(&news)).map(|_| ())
 }
 
 fn run(news: &Receiver<News>) {
-    let started = Instant::now();
-    let mut painter = Painter::new();
-    // Nothing is on screen between two bars, and the thread sleeps.
-    while let Ok(first) = news.recv() {
-        let mut card = Card::default();
-        card.hear(first);
-        let Some(window) = system::Layer::open() else { continue };
-        let (mut shown, mut idle) = (0.0f32, Instant::now());
-        loop {
+    let (mut bar, mut graphs) = (Bar::new(), Graphs::new());
+    let mut compiles = true;
+    loop {
+        // A run that compiles nothing has only the graphs.
+        if compiles {
             match news.recv_timeout(FRAME) {
-                Ok(more) => {
-                    card.hear(more);
-                    idle = Instant::now();
-                }
+                Ok(first) => std::iter::once(first).chain(news.try_iter()).for_each(|news| bar.hear(news)),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => compiles = false,
             }
-            // It stays as long as there is anything to compile.
-            if card.waiting > 0 {
-                idle = Instant::now();
-            }
-            if !card.speaks() {
-                if card.waiting == 0 {
-                    break;
-                }
-                continue;
-            }
-            card.step();
-            let step = FRAME.as_secs_f32() / FADES;
-            shown = if idle.elapsed() < STAYS { (shown + step).min(1.0) } else { shown - step };
-            if shown <= 0.0 {
-                break;
-            }
-            let Some(place) = window.place() else { break };
-            let picture = painter.picture(&card, shown, started.elapsed().as_secs_f32(), place.scale);
-            window.show(&place, &picture.words(), picture.width, picture.height);
+        } else {
+            std::thread::sleep(FRAME);
         }
+        bar.step();
+        graphs.step();
+    }
+}
+
+/// The bar while it is there: from the first find to a moment after the last is done with.
+struct Bar {
+    painter: Painter,
+    began: Instant,
+    stepped: Instant,
+    /// When there was last something to compile, and how much the bar is there.
+    idle: Instant,
+    shown: f32,
+    on: Option<(Card, system::Layer)>,
+}
+
+impl Bar {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { painter: Painter::new(), began: now, stepped: now, idle: now, shown: 0.0, on: None }
+    }
+
+    fn hear(&mut self, news: News) {
+        if self.on.is_none() {
+            self.shown = 0.0;
+            self.on = system::Layer::open().map(|layer| (Card::default(), layer));
+        }
+        if let Some((card, _)) = &mut self.on {
+            card.hear(news);
+            self.idle = Instant::now();
+        }
+    }
+
+    fn step(&mut self) {
+        // News may come faster than the bar is drawn.
+        if self.stepped.elapsed() < FRAME / 2 {
+            return;
+        }
+        let step = self.stepped.elapsed().min(FRAME * 2).as_secs_f32() / FADES;
+        self.stepped = Instant::now();
+        let Some((card, layer)) = &mut self.on else { return };
+        // It stays as long as there is anything to compile.
+        if card.waiting > 0 {
+            self.idle = Instant::now();
+        }
+        let mut gone = !card.speaks() && card.waiting == 0;
+        if card.speaks() {
+            card.step();
+            self.shown = if self.idle.elapsed() < STAYS { (self.shown + step).min(1.0) } else { self.shown - step };
+            let place = layer.place().filter(|_| self.shown > 0.0);
+            gone = place.is_none();
+            if let Some(place) = place {
+                let time = self.began.elapsed().as_secs_f32();
+                let picture = self.painter.picture(SIZE, place.scale, |painter| card.paint(painter, self.shown, time));
+                let left = (place.width - picture.width as i32) / 2;
+                layer.show(&place, (left, 6), &picture.words(), picture.width, picture.height);
+            }
+        }
+        if gone {
+            self.on = None;
+        }
+    }
+}
+
+/// The graphs at the picture's corner.
+struct Graphs {
+    painter: Painter,
+    drawn: Instant,
+    layer: Option<system::Layer>,
+}
+
+impl Graphs {
+    fn new() -> Self {
+        Self { painter: Painter::new(), drawn: Instant::now(), layer: None }
+    }
+
+    fn step(&mut self) {
+        let mode = meter::mode();
+        if mode == Mode::None {
+            self.layer = None;
+            return;
+        }
+        if self.drawn.elapsed() < GRAPHS {
+            return;
+        }
+        self.drawn = Instant::now();
+        let readings = meter::readings();
+        if readings.is_empty() {
+            return;
+        }
+        if self.layer.is_none() {
+            self.layer = system::Layer::open();
+        }
+        let Some(layer) = &self.layer else { return };
+        let Some(place) = layer.place() else {
+            self.layer = None;
+            return;
+        };
+        if place.width <= 0 || place.height <= 0 {
+            return;
+        }
+        let rows = meter::shown().map_or_else(Vec::new, |console| (console.rows)(&readings));
+        let meters = meters::Meters { mode, readings, rows };
+        let size = meters.size();
+        // Beside the bar where there is room for both, else under it.
+        let (width, height) = (place.width as f32 / place.scale, place.height as f32 / place.scale);
+        let top = if width < SIZE.x + 2.0 * (size.x + CORNER) { SIZE.y + CORNER } else { CORNER };
+        // A small window has them smaller, to a size that can still be read.
+        let fits = ((height - top - CORNER) / size.y).clamp(0.55, 1.0);
+        let picture = self.painter.picture(size, place.scale * fits, |painter| meters.paint(painter));
+        let at = ((CORNER * place.scale) as i32, (top * place.scale) as i32);
+        layer.show(&place, at, &picture.words(), picture.width, picture.height);
     }
 }
 
@@ -410,10 +529,12 @@ mod system {
     const NO_ACTIVATE: u32 = 0x0800_0000;
     const POPUP: u32 = 0x8000_0000;
 
-    /// Where the card goes on the screen: over the game's picture, at its top and middle.
+    /// Where the game's picture is on the screen, in pixels, `scale` of them a point.
     pub(super) struct Place {
-        middle: i32,
-        top: i32,
+        pub(super) left: i32,
+        pub(super) top: i32,
+        pub(super) width: i32,
+        pub(super) height: i32,
         minimized: bool,
         pub(super) scale: f32,
     }
@@ -448,7 +569,7 @@ mod system {
             (window != 0).then_some(Self { window, game })
         }
 
-        /// Where the bar goes now; `None` once the game's window is gone.
+        /// Where the game's picture is now; `None` once its window is gone.
         pub(super) fn place(&self) -> Option<Place> {
             let mut message = Message::default();
             let mut area = Area::default();
@@ -462,12 +583,20 @@ mod system {
                     return None;
                 }
                 let scale = (GetDpiForWindow(self.game).max(96) as f32 / 96.0).clamp(1.0, 4.0);
-                Some(Place { middle: corner.x + area.right / 2, top: corner.y + 6, minimized: IsIconic(self.game) != 0, scale })
+                Some(Place {
+                    left: corner.x,
+                    top: corner.y,
+                    width: area.right,
+                    height: area.bottom,
+                    minimized: IsIconic(self.game) != 0,
+                    scale,
+                })
             }
         }
 
-        /// Shows `pixels`, premultiplied, `width` by `height`.
-        pub(super) fn show(&self, place: &Place, pixels: &[u32], width: usize, height: usize) {
+        /// Shows `pixels`, premultiplied, `width` by `height`, with their corner at `left`, `top`
+        /// of the game's picture.
+        pub(super) fn show(&self, place: &Place, (left, top): (i32, i32), pixels: &[u32], width: usize, height: usize) {
             let header = BitmapHeader {
                 size: size_of::<BitmapHeader>() as u32,
                 width: width as i32,
@@ -476,7 +605,7 @@ mod system {
                 bits: 32,
                 ..BitmapHeader::default()
             };
-            let at = Point { x: place.middle - width as i32 / 2, y: place.top };
+            let at = Point { x: place.left + left, y: place.top + top };
             let size = Point { x: width as i32, y: height as i32 };
             let blend = Blend { operation: 0, flags: 0, alpha: 255, format: 1 };
             // SAFETY: the section holds `width * height` words, as its header says, and each object
@@ -512,21 +641,30 @@ mod system {
 
 #[cfg(test)]
 mod tests {
-    use super::{Card, News, Painter, SIZE};
+    use ra_asm_platform::meter::{Mode, Reading, Row};
+
+    use super::meters::Meters;
+    use super::{Card, News, Painter, Picture, SIZE};
+
+    /// With `var=<file>` in the environment, the pictures' words are written there.
+    fn keep(var: &str, pictures: &[&[u32]]) {
+        if let Some(path) = std::env::var_os(var) {
+            let bytes: Vec<u8> = pictures.iter().flat_map(|words| words.iter()).flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
 
     /// The bar is drawn: its middle covers the game, its corners leave it, more of it is filled as
-    /// more is compiled, and one that has not come yet draws nothing. With `RA_CARD=<file>` its
-    /// pictures are written there.
+    /// more is compiled, and one that has not come yet draws nothing.
     #[test]
     fn the_bar_covers_its_middle_and_fills_as_functions_are_compiled() {
         let mut painter = Painter::new();
         let mut card = Card::default();
         card.hear(News::Found);
-        card.hear(News::Functions(1938));
-        card.hear(News::Compiled(612));
-        let mut picture = |card: &mut Card, opacity: f32| {
+        card.hear(News::Program { compiled: 612, all: 1938 });
+        let mut picture = |card: &mut Card, opacity: f32| -> Picture {
             (0..60).for_each(|_| card.step());
-            painter.picture(card, opacity, 1.5, 2.0)
+            painter.picture(SIZE, 2.0, |painter| card.paint(painter, opacity, 1.5))
         };
         let first = picture(&mut card, 1.0);
         assert_eq!((first.width, first.height), ((SIZE.x * 2.0) as usize, (SIZE.y * 2.0) as usize));
@@ -536,32 +674,66 @@ mod tests {
         assert_eq!(alpha(0, 0), 0);
         assert!(words.iter().any(|w| (w >> 8) & 0xff > 180), "no text was drawn");
         let red = |words: &[u32]| words.iter().filter(|&&w| (w >> 16) & 0xff > 200 && (w >> 8) & 0xff < 80).count();
-        card.hear(News::Compiled(1200));
+        card.hear(News::Program { compiled: 1812, all: 1938 });
         let more = picture(&mut card, 1.0).words();
         assert!(red(&more) > red(&words), "the bar did not fill");
-        card.hear(News::Compiled(126));
+        card.hear(News::Program { compiled: 1938, all: 1938 });
         card.hear(News::Over);
         let after = picture(&mut card, 1.0).words();
-        if let Some(path) = std::env::var_os("RA_CARD") {
-            let bytes: Vec<u8> = words.iter().chain(&more).chain(&after).flat_map(|w| w.to_le_bytes()).collect();
-            std::fs::write(path, bytes).unwrap();
-        }
+        keep("RA_CARD", &[&words, &more, &after]);
         assert!(picture(&mut card, 0.0).words().iter().all(|w| w >> 24 == 0));
     }
 
+    /// A few functions more of a program the run has most of: the bar counts them all.
     #[test]
-    fn the_bar_counts_what_is_compiled_until_nothing_is_left() {
+    fn the_bar_counts_the_whole_program_until_nothing_is_left() {
         let mut card = Card::default();
         card.hear(News::Found);
         assert!(!card.speaks(), "it is not known yet whether the run has it");
-        card.hear(News::Functions(1500));
+        card.hear(News::Program { compiled: 2059, all: 2064 });
         card.hear(News::Found);
-        card.hear(News::Compiled(1000));
-        assert_eq!((card.words().0, card.words().1.as_str()), ("Compiling new code", "1,000 / 1,500"));
-        card.hear(News::Compiled(500));
+        assert_eq!((card.words().0, card.words().1.as_str()), ("Compiling new code", "2,059 / 2,064"));
+        card.step();
+        assert!(card.filled.is_some_and(|filled| filled > 0.99), "it starts at what the run had");
+        card.hear(News::Program { compiled: 2064, all: 2064 });
         card.hear(News::Over);
         assert_eq!(card.words().0, "Compiling new code", "the second is not over");
         card.hear(News::Over);
-        assert_eq!((card.words().0, card.words().1.as_str()), ("New code runs natively", "1,500 / 1,500"));
+        assert_eq!((card.words().0, card.words().1.as_str()), ("New code runs natively", "2,064 / 2,064"));
+    }
+
+    /// The graphs in both modes: they fill the size they say, and a late frame stands out.
+    #[test]
+    fn the_graphs_are_drawn_in_both_modes_with_a_late_frame_marked() {
+        let mut painter = Painter::new();
+        let readings: Vec<Reading> = (0..600u16)
+            .map(|n| {
+                let took = 7.0 + 2.0 * (f32::from(n) / 9.0).sin();
+                Reading { every: 16.7, took, had: 16.7, parts: [2.1, 0.8, 9.9, 0.2], flipped: n % 2 == 0, ..Reading::default() }
+            })
+            .collect();
+        let row = |name| Row {
+            name,
+            value: "71%".to_owned(),
+            details: vec!["~402k / 564k cycles".to_owned(), "5.1 ms here".to_owned(), "9.1k interpreted".to_owned()],
+            history: (0..120u8).map(|n| 0.5 + 0.4 * (f32::from(n) / 7.0).sin()).collect(),
+        };
+        let rows: Vec<Row> = ["CPU", "GPU", "GTE", "SPU", "MDEC", "CD-ROM", "DMA"].map(row).to_vec();
+        let mut late = readings.clone();
+        late[590].took = 25.0;
+        let yellow = |words: &[u32]| words.iter().filter(|&&w| (w >> 16) & 0xff > 200 && (w >> 8) & 0xff > 170 && w & 0xff < 130).count();
+        for (mode, name) in [(Mode::Graphs, "RA_GRAPHS"), (Mode::Detailed, "RA_DETAILS")] {
+            let mut draw = |readings: &[Reading]| {
+                let meters = Meters { mode, readings: readings.to_vec(), rows: rows.clone() };
+                let size = meters.size();
+                let picture = painter.picture(size, 2.0, |painter| meters.paint(painter));
+                assert_eq!((picture.width, picture.height), ((size.x * 2.0) as usize, (size.y * 2.0) as usize));
+                picture.words()
+            };
+            let (steady, one_late) = (draw(&readings), draw(&late));
+            assert!(steady.iter().filter(|&&w| w >> 24 > 200).count() > steady.len() * 3 / 4, "{mode:?}");
+            assert!(yellow(&one_late) > yellow(&steady), "{mode:?}");
+            keep(name, &[&one_late]);
+        }
     }
 }

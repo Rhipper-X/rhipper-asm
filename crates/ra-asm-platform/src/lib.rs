@@ -44,9 +44,18 @@ pub mod profile {
         Draw,
         Sound,
         Show,
+        Decode,
     }
 
-    static NANOS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    /// How many there are.
+    pub const PARTS: usize = 4;
+
+    static NANOS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+    /// The time counted under each part so far.
+    pub fn nanos() -> [u64; PARTS] {
+        std::array::from_fn(|part| NANOS[part].load(Ordering::Relaxed))
+    }
 
     /// Whether the times are kept: for the run's end (`RA_RUN_STATS`), or to say of late frames
     /// as they happen (`RA_SLOW_FRAMES`).
@@ -61,9 +70,9 @@ pub mod profile {
         *SAYS.get_or_init(|| std::env::var_os("RA_SLOW_FRAMES").is_some())
     }
 
-    /// The clock's reading, when the times are kept.
+    /// The clock's reading, when the times are kept or looked at as the run goes.
     pub fn start() -> Option<Instant> {
-        on().then(Instant::now)
+        (on() || crate::meter::on()).then(Instant::now)
     }
 
     /// Counts the time since `started` under `part`.
@@ -357,6 +366,7 @@ pub mod disc;
 pub mod dreamcast;
 pub mod host;
 pub mod iso;
+pub mod meter;
 pub mod n64;
 pub mod pad;
 pub mod png;

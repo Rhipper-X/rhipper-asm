@@ -29,10 +29,9 @@ const PARTS: usize = 16;
 pub(crate) enum News {
     /// Some was found, and waits for the compiler or is with it until it is `Over`.
     Found,
-    /// So many functions of it are to be compiled.
-    Functions(usize),
-    /// So many of those are.
-    Compiled(usize),
+    /// So many of the functions known of the program it is of are compiled, out of all: those the
+    /// run had before count.
+    Program { compiled: usize, all: usize },
     /// The compiler is done with one find: the run has its functions, or it had them all.
     Over,
     /// The compiler is done with one, which did not compile: the processor goes on running it.
@@ -216,7 +215,7 @@ impl Work {
         let dll = self.dir.join(format!("{}-{name}-{hash:016x}.dll", self.port));
         let at = dll.with_extension("");
         std::fs::create_dir_all(&at)?;
-        let built = Self::compile(lifted, &at, &self.library, tell);
+        let built = Self::compile(lifted, &at, &self.library, have.len(), tell);
         // Under its own name only once it is whole: the run may end in the middle.
         let kept = built.and_then(|made| std::fs::rename(made, &dll).context("cannot keep the program's DLL"));
         let _ = std::fs::remove_dir_all(&at);
@@ -228,7 +227,14 @@ impl Work {
         Ok(Some(program))
     }
 
-    fn compile(mut lifted: ra_asm_lift::Lifted, dir: &Path, library: &Path, tell: &(dyn Fn(News) + Sync)) -> anyhow::Result<PathBuf> {
+    /// The DLL of `lifted`, whose program the run has `before` functions of.
+    fn compile(
+        mut lifted: ra_asm_lift::Lifted,
+        dir: &Path,
+        library: &Path,
+        before: usize,
+        tell: &(dyn Fn(News) + Sync),
+    ) -> anyhow::Result<PathBuf> {
         // The run has the functions compiled or not at all: what it reads is all but their bodies.
         let mut module = std::mem::take(&mut lifted.module);
         let functions = std::mem::take(&mut module.functions);
@@ -241,7 +247,8 @@ impl Work {
         std::fs::write(dir.join("late.c"), ra_asm_lift::port::late_source(&lifted))?;
         let (mut sources, mut sizes) = (Vec::new(), Vec::new());
         let parts = ra_asm_lift::port::split(lifted.module, PARTS);
-        tell(News::Functions(parts.iter().map(|part| part.functions.len()).sum()));
+        let all = before + parts.iter().map(|part| part.functions.len()).sum::<usize>();
+        tell(News::Program { compiled: before, all });
         for (n, part) in parts.iter().enumerate() {
             let name = Build::part(n);
             std::fs::write(dir.join(&name), ra_asm_lift::port::late_text(part))?;
@@ -250,7 +257,13 @@ impl Work {
         }
         sources.push("late.c".to_owned());
         // The C beside the parts has none of the functions.
-        let done = |number: usize| tell(News::Compiled(sizes.get(number).copied().unwrap_or(0)));
+        let compiled = Mutex::new(before);
+        let done = |number: usize| {
+            // Told under the lock: the compilers end at once, and the count only rises.
+            let mut compiled = compiled.lock().unwrap_or_else(PoisonError::into_inner);
+            *compiled += sizes.get(number).copied().unwrap_or(0);
+            tell(News::Program { compiled: *compiled, all });
+        };
         let build = Build {
             dir,
             sources,
