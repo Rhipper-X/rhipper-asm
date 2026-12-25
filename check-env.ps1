@@ -113,6 +113,21 @@ if (Want 'windows') {
     }
     $null = Test-Tool windows llvm-rc $llvmFix -Optional -NoVersion
     foreach ($t in 'llvm-objcopy','llvm-strip','llvm-ar') { $null = Test-Tool windows $t $llvmFix -Optional }
+    # LLDB loads the Python it was built for when it starts, and crashes without it.
+    $lldb = (Get-Command lldb -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    $lldbFix = $llvmFix
+    if ($lldb) {
+        $dll = 'python3.dll'
+        # With its error on the way out as text: PowerShell 5.1 makes an error record of each line.
+        if ("$(cmd /c "`"$lldb`" --version 2>&1")" -match "could not load '(python\d+\.dll)'") { $dll = $Matches[1] }
+        if (-not (Get-Command $dll -CommandType Application -ErrorAction SilentlyContinue)) {
+            $lldbFix = 'winget install Python.Python.3.13'
+            $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1
+            $home3 = if ($python) { "$(& $python.Source -c 'import sys; print(sys.base_prefix)')" }
+            if ($home3 -and (Test-Path (Join-Path $home3 $dll))) { $lldbFix = "Add to PATH: $home3" }
+        }
+    }
+    $null = Test-Tool windows lldb $lldbFix -Optional
     $null = Test-Tool windows cmake 'winget install Kitware.CMake'
     $null = Test-Tool windows ninja 'winget install Ninja-build.Ninja' -Optional
     $null = Test-Tool windows clang-format $llvmFix -Optional
