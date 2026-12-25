@@ -147,13 +147,12 @@ struct Timer {
     /// The upper half of the word last written to the target, which no counting reads and a
     /// read of the whole word gives back.
     above_target: u32,
-    /// The cycles counted toward the next tick of a divided clock (of the video clock's, at eleven
-    /// a cycle, for the dot clock).
+    /// The cycles counted toward the next tick of the third timer's divided clock.
     fraction: u64,
     /// A one-shot timer raised its interrupt.
     fired: bool,
-    /// The ticks of its clock the counter keeps its value for: a write holds it two, and a reset
-    /// at the target holds zero two.
+    /// The ticks of its clock the counter keeps its value for: a write holds it two of the
+    /// processor's clock and none of the video's, and a reset at the target holds zero two.
     hold: u64,
     /// The counter shows its target, and the next tick resets it.
     reached: bool,
@@ -230,6 +229,11 @@ impl Timer {
         self.mode ^= 1 << 10;
         self.mode & (1 << 10) == 0
     }
+}
+
+/// The video clock's cycles in a line of a frame of `lines`.
+fn line_clocks(lines: u64) -> u64 {
+    if lines == NTSC.1 { NTSC_LINE } else { PAL_LINE }
 }
 
 /// What a transfer of the controller port speaks to: the first byte is its address.
@@ -419,8 +423,8 @@ impl Psx {
             return if into < end { (true, start + end) } else { (false, start + frame) };
         }
         // In the frame's cycles times its lines, a line is a frame long.
-        let line_clocks = if lines == NTSC.1 { NTSC_LINE } else { PAL_LINE };
-        let blank = frame * (line_clocks - SHOWN) / line_clocks;
+        let clocks = line_clocks(lines);
+        let blank = frame * (clocks - SHOWN) / clocks;
         let (line, within) = ((into * lines) / frame, (into * lines) % frame);
         let edge = if within < blank { line * frame + blank } else { (line + 1) * frame };
         (within < blank, start + edge.div_ceil(lines))
@@ -429,21 +433,31 @@ impl Psx {
     /// The ticks of timer `n`'s clock from cycle `from` to `to`.
     fn ticks(&mut self, n: usize, from: u64, to: u64) -> u64 {
         let source = (self.timers[n].mode >> 8) & 3;
-        let (divisor, scale) = match (n, source) {
-            // The dot clock: the video clock's, eleven for seven of the processor's, a dot as
-            // wide as the display's width makes it.
-            (0, 1 | 3) => (7 * self.gpu.dot_cycles(), 11),
+        let divisor = match (n, source) {
+            // The dot clock: a dot as wide as the display's width makes it, whole dots in a line.
+            // The console counts 426 a line at a width of 320, not the 426.6 its clocks make.
+            (0, 1 | 3) => {
+                let (frame, lines) = self.system();
+                let (clocks, dot) = (line_clocks(lines), self.gpu.dot_cycles());
+                // The one count that is rounded up is of 425.75.
+                let whole = if (clocks, dot) == (PAL_LINE, 8) { 426 } else { clocks / dot };
+                let dots = |at: u64| {
+                    let into = (at - self.blank_at) * lines;
+                    into / frame * whole + (into % frame * clocks / frame / dot).min(whole)
+                };
+                return dots(to) - dots(from);
+            }
             // The horizontal blanks that start in the span, one a line.
             (1, 1 | 3) => {
                 let (frame, lines) = self.system();
                 let line = |at: u64| (at - self.blank_at) * lines / frame;
                 return line(to) - line(from);
             }
-            (2, 2 | 3) => (8, 1),
+            (2, 2 | 3) => 8,
             _ => return to - from,
         };
         let timer = &mut self.timers[n];
-        timer.fraction += (to - from) * scale;
+        timer.fraction += to - from;
         let ticks = timer.fraction / divisor;
         timer.fraction %= divisor;
         ticks
@@ -464,12 +478,16 @@ impl Psx {
     }
 
     fn timer_write(&mut self, offset: u64, value: u32) {
-        let timer = &mut self.timers[(offset >> 4) as usize % 3];
+        let n = (offset >> 4) as usize % 3;
+        // The horizontal blank's clock counts every line of a frame, so a write holds no tick of
+        // the video's clocks.
+        let held = |mode: u32| if n < 2 && mode & 0x100 != 0 { 0 } else { 2 };
+        let timer = &mut self.timers[n];
         match offset & 0xc {
-            0 => (timer.value, timer.reached, timer.hold) = (value & 0xffff, false, 2),
+            0 => (timer.value, timer.reached, timer.hold) = (value & 0xffff, false, held(timer.mode)),
             4 => {
                 timer.mode = (value & 0x3ff) | (1 << 10);
-                (timer.value, timer.reached, timer.hold) = (0, false, 2);
+                (timer.value, timer.reached, timer.hold) = (0, false, held(timer.mode));
                 timer.fired = false;
                 // A timer that waits for its blank once waits again.
                 timer.free = false;
@@ -1823,6 +1841,26 @@ mod tests {
             for tick in (step..=30).step_by(step) {
                 psx.advance(&mut ram, 8 * step as u64).unwrap();
                 assert_eq!(psx.read(&mut ram, PORTS + 0x120, 32), u64::from(tick % 3 == 0), "after {tick} ticks by {step}");
+            }
+        }
+    }
+
+    /// Over a frame the horizontal blank's clock counts every line and the dot clock whole dots a
+    /// line, as the console's log of `timers` has them (263, and 426 a line at a width of 320).
+    #[test]
+    fn the_video_clocks_count_whole_lines_and_whole_dots() {
+        for (port, width, ticks) in [(0x110, 1, 263), (0x100, 1, 263 * 426), (0x100, 0, 263 * 341)] {
+            for step in [NTSC.0, 1000] {
+                let (mut psx, mut ram, _) = machine();
+                psx.write(&mut ram, PORTS + 0x814, 32, 0x0800_0000 | width);
+                psx.write(&mut ram, PORTS + port + 4, 32, 0x100);
+                let mut left = NTSC.0;
+                while left > 0 {
+                    let cycles = left.min(step);
+                    psx.advance(&mut ram, cycles).unwrap();
+                    left -= cycles;
+                }
+                assert_eq!(psx.read(&mut ram, PORTS + port, 32), ticks & 0xffff, "{port:#x} by {step}");
             }
         }
     }
