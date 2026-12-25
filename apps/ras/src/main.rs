@@ -33,6 +33,7 @@ mod serve;
 mod shadow;
 mod signatures;
 mod smoke;
+mod source;
 mod trace;
 mod verify;
 mod xrefs;
@@ -409,17 +410,25 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Writes a port as a folder that runs by itself: the program, its library, the code its runs
-    /// found, and the disc's data as files, so that it needs no disc.
+    /// Writes a port as a folder that runs by itself: the program, its library and the disc's data
+    /// as files, so that it needs no disc; and with `--source` what it is made from.
     Export {
         /// The port's program, as `ras port` built it.
         port: PathBuf,
         /// The disc whose data goes with it.
         #[arg(long)]
         disc: Option<PathBuf>,
-        /// The code the port's runs found, the `-loaded` directory beside its `--entries`.
+        /// The code the port's runs found, the `-loaded` directory beside its `--entries`, to start
+        /// the folder's cache with. The program makes one as it runs otherwise.
         #[arg(long)]
         loaded: Option<PathBuf>,
+        /// A PlayStation disc, program or BIOS the port is of: its C goes into the folder with
+        /// what builds it, and a page that says how much of it is C. Repeatable.
+        #[arg(long)]
+        source: Vec<PathBuf>,
+        /// The entries the port's runs found: functions nothing in the program names, for its C.
+        #[arg(long)]
+        entries: Option<PathBuf>,
         /// The folder to write.
         #[arg(long)]
         out: PathBuf,
@@ -967,9 +976,20 @@ fn command() -> anyhow::Result<()> {
             let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
             real_c::decompile(&load(&pe, sigs)?, &out, &entries)
         }
-        Command::Refine { from, out, known, levels, image } => refine::refine(&refine::Options { from, out, known, levels, image }),
-        Command::Export { port, disc, loaded, out } => {
-            let options = export::Options { port: &port, disc: disc.as_deref(), out: &out, loaded: loaded.as_deref() };
+        Command::Refine { from, out, known, levels, image } => {
+            let read = |path: PathBuf| std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()));
+            refine::refine(&refine::Options { from, out, known: known.map(read).transpose()?, levels, image })
+        }
+        Command::Export { port, disc, loaded, source, entries, out } => {
+            let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
+            let options = export::Options {
+                port: &port,
+                disc: disc.as_deref(),
+                out: &out,
+                loaded: loaded.as_deref(),
+                source: &source,
+                entries: &entries,
+            };
             println!("{}", export::export(&options)?.display());
             Ok(())
         }

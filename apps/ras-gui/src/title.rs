@@ -349,15 +349,20 @@ impl Title {
         matches!(self.kind, Kind::Ps1Disc | Kind::Ps1Program | Kind::Ps1Bios)
     }
 
-    /// The command that writes the recompiled title into the folder `out`, with the disc's data.
-    pub(crate) fn export(&self, ras: &Path, port: &Port, out: &Path) -> Step {
+    /// The command that writes the recompiled title into the folder `out`, with the disc's data and
+    /// the source of the title and of the BIOS it was recompiled with.
+    pub(crate) fn export(&self, ras: &Path, bios: Option<&Path>, port: &Port, out: &Path) -> Step {
         let program = port.dir.join(format!("{}{}", port.name, std::env::consts::EXE_SUFFIX));
         let mut args: Vec<OsString> = vec!["export".into(), program.into(), "--out".into(), out.into()];
         if self.kind == Kind::Ps1Disc {
             args.extend(["--disc".into(), self.path.clone().into()]);
         }
-        if port.loaded().is_dir() {
-            args.extend(["--loaded".into(), port.loaded().into()]);
+        args.extend(["--source".into(), self.path.clone().into()]);
+        if let Some(bios) = bios.filter(|_| self.kind == Kind::Ps1Disc) {
+            args.extend(["--source".into(), bios.into()]);
+        }
+        if port.entries().is_file() {
+            args.extend(["--entries".into(), port.entries().into()]);
         }
         Step { program: ras.to_owned(), args, dir: None }
     }

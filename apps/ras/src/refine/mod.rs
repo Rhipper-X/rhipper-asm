@@ -23,7 +23,8 @@ pub(crate) struct Options {
     /// The directory of the emitter's sources, with `bios.h` and `functions.txt`.
     pub from: PathBuf,
     pub out: PathBuf,
-    pub known: Option<PathBuf>,
+    /// What is known, as text.
+    pub known: Option<String>,
     /// `<function> <level>` a line, for those that are not to have everything.
     pub levels: Option<PathBuf>,
     /// The program's image, for the texts its functions name.
@@ -85,10 +86,18 @@ fn renamed(text: &str, known: &Known) -> String {
     out
 }
 
+/// Whether what is `known` is of the program whose `functions.txt` this is: it has a function
+/// wherever one is given another name.
+pub(crate) fn known(known: &str, functions: &str) -> Result<bool> {
+    let known = Known::read(known)?;
+    let names: std::collections::HashSet<&str> = functions.lines().filter_map(|line| line.split(' ').nth(2)).collect();
+    Ok(!known.renamed.is_empty() && known.renamed.keys().all(|name| names.contains(name.as_str())))
+}
+
 pub(crate) fn refine(options: &Options) -> Result<()> {
     let read = |path: &PathBuf| std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()));
     let known = match &options.known {
-        Some(path) => Known::read(&read(path)?)?,
+        Some(text) => Known::read(text)?,
         None => Known::default(),
     };
     let levels: HashMap<String, Level> = match &options.levels {
@@ -173,8 +182,13 @@ pub(crate) fn refine(options: &Options) -> Result<()> {
         })
         .fold(String::new(), |out, line| out + line + "\n");
     std::fs::write(options.out.join("bios.h"), format!("{words}\n{DIVISIONS}\n{}\n{theirs}{declared}", known.header()))?;
+    // What builds the C reads the list, by the names the C has now.
+    let list = options.from.join("functions.txt");
+    if list.is_file() {
+        std::fs::write(options.out.join("functions.txt"), renamed(&read(&list)?, &known))?;
+    }
     for (level, count) in Level::ALL.iter().zip(done) {
-        println!("{count:5} {level:?}");
+        eprintln!("{count:5} {level:?}");
     }
     Ok(())
 }

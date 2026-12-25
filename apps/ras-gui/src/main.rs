@@ -364,7 +364,7 @@ impl App {
                 ("Recompile", title.recompile(ras, bios.as_deref(), &port))
             }
             Work::RunPort => ("Run recompiled", vec![title.run_port(ras, &port)]),
-            Work::Export => ("Export", vec![title.export(ras, &port, &port.exported(&self.ports))]),
+            Work::Export => ("Export", vec![title.export(ras, bios.as_deref(), &port, &port.exported(&self.ports))]),
         };
         self.fault = None;
         self.ended = false;
@@ -598,7 +598,7 @@ impl App {
             }
             if title.exports() {
                 let out = title.port(&self.ports).exported(&self.ports);
-                let hover = format!("A folder that runs by itself, with the game's data in it: no disc needed. In\n{}", out.display());
+                let hover = format!("A folder that runs by itself, with the game's data in it: no disc needed.\nThe C of the game and the BIOS, and a report of how much is C, go along. In\n{}", out.display());
                 if widgets::action(ui, "Export", theme::accent(), !busy && self.built).on_hover_text(hover).clicked() {
                     work = Some(Work::Export);
                 }

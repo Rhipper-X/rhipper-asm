@@ -670,7 +670,7 @@ impl Build<'_> {
 
 /// The folders of an exported port, beside its program: the disc's data, and the code its runs find.
 pub const DATA: &str = "data";
-pub const CODE: &str = "code";
+pub const CACHE: &str = "cache";
 
 /// The object a source of a port compiles to.
 pub fn object(source: &str) -> String {

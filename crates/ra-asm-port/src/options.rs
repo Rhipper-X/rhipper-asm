@@ -79,13 +79,18 @@ pub(crate) fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
 impl Arguments {
     /// Takes what an exported port has in its folder where the arguments name nothing else.
     pub(crate) fn beside(&mut self, folder: &std::path::Path) {
-        let map = folder.join(ra_asm_lift::port::DATA).join(ra_asm_platform::extract::MAP);
+        let data = folder.join(ra_asm_lift::port::DATA);
+        if !data.is_dir() {
+            return;
+        }
+        let map = data.join(ra_asm_platform::extract::MAP);
         if self.disc.is_none() && map.is_file() {
             self.disc = Some(map);
         }
-        let code = folder.join(ra_asm_lift::port::CODE);
-        if self.entries.is_none() && code.is_dir() {
-            self.entries = Some(code.join("run.txt"));
+        // Where nothing can be written the run does without.
+        let cache = folder.join(ra_asm_lift::port::CACHE);
+        if self.entries.is_none() && std::fs::create_dir_all(&cache).is_ok() {
+            self.entries = Some(cache.join("run.txt"));
         }
     }
 }

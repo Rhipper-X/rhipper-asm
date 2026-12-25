@@ -377,9 +377,14 @@ without its link-time optimization, for an interpreter at speed that links in se
   the other's each round of the main loop and names what stored a word last; with it
   `--watch ADDRESS` tells every store to a word, and `--call ROUND:FUNCTION:ARGUMENT` calls a function in both.
 - `ras export PORT.exe --disc DISC --out DIR` writes a port as a folder that runs by itself: the
-  program, `ra_asm_port.dll`, the code its runs found (`code`), and the disc in `data`: its files as
+  program, `ra_asm_port.dll`, and the disc in `data`: its files as
   files, its sound tracks as WAV files, and `disc.map`, by which every sector is the disc's again
   (`ra-asm-platform`'s `extract`). Every sector is held against the disc's before it is done.
+  The program keeps the code its runs find in `cache`, which it makes when it is not there.
+  `--source` (a disc, a program or a ROM, repeatable) adds `source`: the C of each and `build.py`,
+  which builds it back into the original with PSn00bSDK, and what the PC program is built from;
+  and `report.html`, how much of each is C, used and not. Both are of the ROM and the game: keep them
+  out of the repository.
 - `ras disc DISC --program EXE --out IMAGE.bin` writes a copy of a disc with another executable of
   the same size in the place of the one it boots, with its checksums and error correction.
 - A port (`ras port`) is a PlayStation ROM's: the other consoles run in the interpreter alone.

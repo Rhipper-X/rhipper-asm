@@ -1,12 +1,13 @@
 //! `ras export`: a port as a folder that runs by itself, without the disc, this tool or a
-//! compiler: the program and the run's library, the disc's data taken off it
-//! ([`ra_asm_platform::extract`]), and the code its runs found and compiled. The port takes what
-//! is in its folder when it is started with no arguments.
+//! compiler: the program and the run's library, and the disc's data taken off it
+//! ([`ra_asm_platform::extract`]). The port takes what is in its folder when it is started with no
+//! arguments, and keeps the code its runs find there. The source of it all can go along
+//! ([`crate::source`]).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use ra_asm_lift::port::{CODE, DATA};
+use ra_asm_lift::port::{CACHE, DATA};
 use ra_asm_platform::disc::Disc;
 
 pub(crate) struct Options<'a> {
@@ -16,10 +17,13 @@ pub(crate) struct Options<'a> {
     pub out: &'a Path,
     /// The code the port's runs found (`--entries`' directory beside it).
     pub loaded: Option<&'a Path>,
+    /// The discs, programs and ROMs whose source goes along, and the entries the runs found.
+    pub source: &'a [PathBuf],
+    pub entries: &'a [u64],
 }
 
 pub(crate) fn export(options: &Options<'_>) -> Result<PathBuf> {
-    let Options { port, disc, out, loaded } = *options;
+    let Options { port, disc, out, loaded, source, entries } = *options;
     let from = port.parent().unwrap_or(Path::new("."));
     let name = port.file_name().with_context(|| format!("{} names no program", port.display()))?;
     ensure!(port.is_file(), "there is no port at {}: `ras port` makes one", port.display());
@@ -44,23 +48,26 @@ pub(crate) fn export(options: &Options<'_>) -> Result<PathBuf> {
     windowed(port, &program)?;
 
     // The folders of an earlier export go: files of another disc would stay in them.
-    for folder in [DATA, CODE] {
+    for folder in [DATA, CACHE] {
         let folder = out.join(folder);
         if folder.is_dir() {
             std::fs::remove_dir_all(&folder).with_context(|| format!("cannot replace {}", folder.display()))?;
         }
     }
-    let code = out.join(CODE);
-    std::fs::create_dir_all(&code)?;
+    // By this folder the program knows it is an export, with a disc in it or not.
+    let data = out.join(DATA);
+    std::fs::create_dir_all(&data)?;
     if let Some(loaded) = loaded.filter(|dir| dir.is_dir()) {
-        copy(loaded, &code.join("run-loaded"))?;
+        copy(loaded, &out.join(CACHE).join("run-loaded"))?;
     }
     if let Some(disc) = disc {
-        let data = out.join(DATA);
         eprintln!("ra: taking the data off {}", disc.display());
         let (map, done) = ra_asm_platform::extract::extract(disc, &data).map_err(anyhow::Error::msg)?;
         same(disc, &map)?;
         eprintln!("ra: {} files and {} sound tracks, {} MB: every sector is the disc's", done.files, done.sounds, done.bytes >> 20);
+    }
+    if !source.is_empty() {
+        crate::source::write(source, entries, port, out)?;
     }
     eprintln!("ra: exported {}", program.display());
     Ok(program)

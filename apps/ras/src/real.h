@@ -18,6 +18,7 @@ typedef long long s64;
 #define RA_UNUSED __attribute__((unused))
 #define RA_ALIGNED(n) __attribute__((aligned(n)))
 #define trap() __builtin_trap()
+#define RA_UNREACHABLE() __builtin_trap()
 
 /* A round of a loop that only takes its time, as long as the console's own. */
 #define WAIT() __asm__ volatile("nop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop")

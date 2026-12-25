@@ -54,17 +54,19 @@ fn a_disc_with_a_bios_is_the_rom_with_the_disc_beside_it() {
 }
 
 #[test]
-fn an_export_takes_the_disc_with_it() {
+fn an_export_takes_the_disc_and_the_source_with_it() {
     let mut disc = title(&json!({ "format": "psx-exe", "platform": "psx", "psx": {} }));
     let port = Port { dir: "ports/a-1".into(), name: "a".into() };
     let program = port.dir.join(format!("a{}", std::env::consts::EXE_SUFFIX)).to_string_lossy().into_owned();
     let out = port.exported(Path::new("ports"));
     assert_eq!(out, Path::new("ports/Exported/a"));
     let out_word = out.to_string_lossy().into_owned();
-    let export = |title: &Title| words(&title.export(Path::new("ras"), &port, &out).args);
-    assert_eq!(export(&disc), ["export", program.as_str(), "--out", out_word.as_str()]);
+    let export = |title: &Title| words(&title.export(Path::new("ras"), Some(Path::new("rom.bin")), &port, &out).args);
+    let title = "/titles/a program.exe";
+    assert_eq!(export(&disc), ["export", program.as_str(), "--out", out_word.as_str(), "--source", title]);
     disc.kind = Kind::Ps1Disc;
-    assert_eq!(export(&disc), ["export", program.as_str(), "--out", out_word.as_str(), "--disc", "/titles/a program.exe"]);
+    let words = ["export", program.as_str(), "--out", out_word.as_str(), "--disc", title, "--source", title, "--source", "rom.bin"];
+    assert_eq!(export(&disc), words);
     assert!(disc.exports());
     disc.kind = Kind::Windows;
     assert!(!disc.exports());
