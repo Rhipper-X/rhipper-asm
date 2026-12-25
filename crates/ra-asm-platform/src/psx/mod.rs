@@ -7,6 +7,7 @@
 //! and the interrupt is raised.
 
 mod bios;
+pub mod boot;
 pub mod card;
 mod cdrom;
 pub mod gpu;
@@ -297,6 +298,8 @@ pub struct Psx {
     closed: bool,
     /// The program ended itself through the debug port, with this code.
     ended: Option<i32>,
+    /// How far the kernel's start says it is.
+    stages: boot::Stages,
     /// The register reads a trace has said already, each with its value.
     traced: std::collections::HashSet<(u64, u32)>,
 }
@@ -333,6 +336,7 @@ impl Psx {
             bios: bios::Bios::default(),
             closed: false,
             ended: None,
+            stages: boot::Stages::default(),
             traced: std::collections::HashSet::new(),
         }
     }
@@ -1196,6 +1200,12 @@ impl Platform for Psx {
             // The debug ports a development board has in the second expansion region, which a
             // test program ends itself and prints through: a character, and the exit code.
             0x1080 if bits == 8 => self.host.console.write(&[value as u8]),
+            // The POST display, where the kernel shows how far its start is.
+            0x1041 if bits == 8 => {
+                if let Some(stage) = self.stages.show(value as u8) {
+                    boot::say(stage);
+                }
+            }
             0x1082 if bits == 16 => self.ended = Some(i32::from(value as u16 as i16)),
             // A channel's length alone takes a narrow store for the bytes it addresses.
             0x80..=0xef if offset & 0xc == 4 && bits < 32 => {

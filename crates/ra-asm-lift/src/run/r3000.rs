@@ -22,6 +22,8 @@
 use ra_asm_ir::interp::memory::UNMAPPED;
 use ra_asm_ir::interp::{Stop, Symbol, Value, Vm};
 
+use ra_asm_platform::psx::boot;
+
 use super::host::Runtime;
 use crate::raise::prototypes::{PSX_SETJMP, psx_bios, psx_syscall};
 use crate::state::{MIPS_HI, MIPS_LO, N64_COP0, PSX_GP, PSX_GTE};
@@ -1370,7 +1372,8 @@ impl<'a> Runtime<'a> {
     /// A kernel's TTY is a serial port of a development board, which no console has: what a
     /// program prints is taken where it enters the kernel, at the table `entry` (`0xa0` or
     /// `0xb0`) with the number of `putchar`, `puts` or a `write` to the standard output in `t1`.
-    /// The kernel's own function runs after as it would.
+    /// The kernel's own function runs after as it would. The functions a kernel or a program
+    /// gives up through are here too, and what they are told goes to the kernel's log.
     fn psx_tty(&mut self, vm: &mut Vm<'_>, r: &[u32; 32], entry: u32) -> Result<(), Stop> {
         let [a0, a1, a2] = [r[4], r[5], r[6]].map(u64::from);
         let text = match (entry, r[9] & 0xff) {
@@ -1384,6 +1387,26 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 text
+            }
+            (0xa0, 0xa1) => {
+                boot::say(&boot::failure(r[4], r[5]));
+                return Ok(());
+            }
+            // The registers are the thread's, as the kernel's handler saved them.
+            (0xa0, 0x40) => {
+                let mut word = |at: u32| vm.memory.read_u32(u64::from(at)).unwrap_or(0);
+                let process = word(0x8000_0108);
+                let thread = word(process);
+                boot::say(&boot::unresolved(
+                    word(thread.wrapping_add(0x98)),
+                    word(thread.wrapping_add(0x88)),
+                    word(thread.wrapping_add(0x84)),
+                ));
+                return Ok(());
+            }
+            (0xa0, 0x3a) => {
+                boot::say(&format!("{}the program ended itself with code {}", boot::FAILED, r[4].cast_signed()));
+                return Ok(());
             }
             (0xa0, 0x03) | (0xb0, 0x35) if a0 == 1 => vm.memory.read_vec(a1, a2.min(1 << 16)).unwrap_or_default(),
             _ => return Ok(()),

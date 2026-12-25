@@ -6,6 +6,7 @@
 
 mod engine;
 mod fonts;
+mod log;
 mod settings;
 mod theme;
 mod title;
@@ -101,6 +102,8 @@ struct App {
     job: Option<(Work, Port, Job)>,
     /// Whether the job's end was acted on.
     ended: bool,
+    /// Whether the console shows the engine's lines too, or the title's and its BIOS's alone.
+    engine_lines: bool,
     /// Whether the open title has a recompiled program that is current.
     built: bool,
     /// What the page says of the open title's runs of its port: how much of the last was compiled.
@@ -211,6 +214,7 @@ impl App {
             filter: String::new(),
             job: None,
             ended: true,
+            engine_lines: false,
             built: false,
             runs: None,
             fault: None,
@@ -838,9 +842,12 @@ impl App {
         close
     }
 
-    /// What the job prints, and how it stands.
-    fn console(&self, ui: &mut Ui) {
-        let Some((.., job)) = &self.job else { return };
+    /// What the job prints, and how it stands. A run shows what the title and its BIOS say, and
+    /// over it why the BIOS stopped, when it did.
+    fn console(&mut self, ui: &mut Ui) {
+        let Some((work, _, job)) = &self.job else { return };
+        let run = matches!(work, Work::Run | Work::RunPort);
+        let engine = &mut self.engine_lines;
         ui.horizontal(|ui| {
             widgets::heading(ui, &job.name, theme::dim());
             let (words, color) = match job.state() {
@@ -852,12 +859,23 @@ impl App {
             };
             widgets::badge(ui, &words, color);
             ui.label(RichText::new(format!("{:.1} s", job.elapsed().as_secs_f32())).small().color(theme::dim()));
+            if run {
+                ui.checkbox(engine, "Engine messages")
+                    .on_hover_text("Show what the engine says of the run too, not only the game and the BIOS");
+            }
         });
         job.lines(|lines| {
+            if run && let Some(why) = lines.iter().rev().find_map(|(from, line)| log::failure(*from, line)) {
+                ui.label(RichText::new(format!("The BIOS stopped: {why}")).strong().color(theme::error_text()));
+            }
+            let shown: Vec<_> = lines.iter().filter(|(from, line)| !run || *engine || log::is_titles(*from, line)).collect();
             let height = ui.text_style_height(&TextStyle::Monospace);
-            ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, height, lines.len(), |ui, range| {
-                for (from, line) in lines.range(range) {
+            ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, height, shown.len(), |ui, range| {
+                for (from, line) in &shown[range] {
                     let color = match from {
+                        From::Err if log::failure(*from, line).is_some() => theme::error_text(),
+                        From::Err if log::is_titles(*from, line) => theme::online(),
+                        From::Out if log::complains(line) => theme::warn_text(),
                         From::Job => theme::trace(),
                         From::Out => theme::text(),
                         From::Err => theme::warn_text(),

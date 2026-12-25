@@ -240,6 +240,13 @@ it is until the cache is back, since the stores that flush the cache reach no me
 kernel's TTY is a development board's serial port, so what a program prints is taken where it
 enters the kernel's `putchar`, `puts` or `write`.
 
+Over a ROM's kernel a run also keeps the kernel's log, on stderr, a line each that starts with
+`bios: `. The stages of the start come from the POST display (`0x1f802041`), and a line that
+goes on with `failed: ` says why the kernel stopped: the numbers given to
+`SystemErrorBootOrDiskFailure` in words, the exception nobody handled with its address, or the
+program's own exit. The words are in `psx/boot.rs`. The window shows these with the program's
+text, and the engine's own lines on request.
+
 `ras run --bios <rom> program.exe` runs a program over a ROM's kernel in place of the answered
 one: the run starts at the ROM's reset vector, and where the kernel would enter its shell the
 program is loaded and entered in the shell's stead, as the kernel's `Exec` starts one. The
