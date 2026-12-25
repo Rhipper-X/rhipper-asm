@@ -1076,13 +1076,9 @@ fn emit_beside(
 
 /// Writes the programs a console's ROM keeps for RAM (a PlayStation BIOS's kernel and its shell),
 /// each as source of its own under `out`, named by the address it runs at.
-fn emit_parts(image: &Image, language: &str, out: &Path, quiet: bool, x87: ra_asm_lift::X87Unit) -> Result<()> {
-    let parts = image.psx_bios_parts()?;
-    if parts.is_empty() {
-        return Ok(());
-    }
+fn emit_parts(image: &Image, parts: &[Image], language: &str, out: &Path, quiet: bool, x87: ra_asm_lift::X87Unit) -> Result<()> {
     let program = ra_asm_analysis::analyze(image);
-    for part in &parts {
+    for part in parts {
         let name = format!("{:08x}", part.image_base());
         let beside = Beside { image: part, entries: &[], name: &name };
         emit_beside(image, &program, &beside, &BTreeMap::new(), language, &out.join(&name), quiet, x87)?;
@@ -1221,7 +1217,11 @@ pub(crate) fn emit(
         }
     }
     if let Some(dir) = out {
-        staged("ram", || emit_parts(image, language, &dir.join("ram"), quiet, x87))?;
+        // Only a ROM that keeps such programs has the stage.
+        let parts = image.psx_bios_parts()?;
+        if !parts.is_empty() {
+            staged("ram", || emit_parts(image, &parts, language, &dir.join("ram"), quiet, x87))?;
+        }
     }
     if let (Some(records), Some(dir)) = (loaded, out) {
         staged("loaded", || emit_loaded(image, records, language, &dir.join("loaded"), quiet, x87, project, entries))?;
