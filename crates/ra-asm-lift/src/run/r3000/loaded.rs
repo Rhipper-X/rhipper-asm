@@ -33,7 +33,8 @@ pub struct Record {
     pub bytes: Vec<u8>,
     /// The addresses calls came to.
     pub entries: BTreeSet<u32>,
-    /// The addresses the processor went on at after it left a context for another.
+    /// The addresses the processor went on at after it left a context for another, and the
+    /// loops it went round there.
     pub continuations: BTreeSet<u32>,
 }
 
@@ -74,10 +75,10 @@ impl Record {
         4 * same >= 3 * looked
     }
 
-    /// The record's entries as a file holds them: a line each, `jump` after a continuation.
+    /// The record's entries as a file holds them: a line each, `resume` after a continuation.
     fn lines(&self) -> String {
         let entries = self.entries.iter().map(|at| format!("{at:08x}\n"));
-        entries.chain(self.continuations.iter().map(|at| format!("{at:08x} jump\n"))).collect()
+        entries.chain(self.continuations.iter().map(|at| format!("{at:08x} resume\n"))).collect()
     }
 }
 
@@ -153,10 +154,11 @@ impl Recorder {
             for line in std::fs::read_to_string(path.with_extension("txt")).unwrap_or_default().lines() {
                 let mut words = line.split_whitespace();
                 let Some(at) = words.next().and_then(|at| u32::from_str_radix(at, 16).ok()) else { continue };
-                if words.next() == Some("jump") {
-                    record.continuations.insert(at);
-                } else {
-                    record.entries.insert(at);
+                match words.next() {
+                    None => _ = record.entries.insert(at),
+                    Some("resume") => _ = record.continuations.insert(at),
+                    // Of another build of the run, which meant something else.
+                    Some(_) => {}
                 }
             }
             recorder.records.push(record);

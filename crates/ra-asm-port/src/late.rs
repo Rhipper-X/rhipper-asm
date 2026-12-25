@@ -76,7 +76,7 @@ pub(crate) fn start(
     std::thread::Builder::new().name("compiler".into()).stack_size(64 << 20).spawn(move || {
         // The program someone plays comes first.
         // SAFETY: the calls are on this thread's own handle.
-        unsafe { SetThreadPriority(GetCurrentThread(), -15) };
+        unsafe { SetThreadPriority(GetCurrentThread(), -1) };
         let image = match ra_asm_pe::Image::parse(image) {
             Ok(image) => image,
             Err(error) => {

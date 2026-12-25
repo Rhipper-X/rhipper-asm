@@ -600,6 +600,11 @@ fn is_gte_command(vm: &mut Vm<'_>, at: u32) -> bool {
     fetch(vm, at).is_ok_and(|word| word >> 25 == 0x25)
 }
 
+/// Whether `word` is a `syscall`.
+fn is_syscall(word: u32) -> bool {
+    word >> 26 == 0 && word & 0x3f == 12
+}
+
 /// Whether `word` is a branch or a jump: an instruction with a delay slot.
 fn is_branch(word: u32) -> bool {
     match word >> 26 {
@@ -842,6 +847,10 @@ impl<'a> Runtime<'a> {
                     let processor = self.processor()?;
                     processor.exceptions.clear();
                     let target = processor.returned;
+                    // An interrupt switches threads between any two instructions, so where the
+                    // other goes on is an entry only when it left of its own accord: anywhere
+                    // else is another place each time, and the next loop there is one.
+                    let entry = !processor.left_by_rfe || fetch(vm, target.wrapping_sub(4)).is_ok_and(is_syscall);
                     stats::trail(|| format!("elsewhere: the processor goes on at {target:#x}"));
                     result = match self.psx_lifted(vm, u64::from(target))? {
                         // The run has a function for where it goes on: that function, and
@@ -851,7 +860,9 @@ impl<'a> Runtime<'a> {
                             self.r3000_run(vm, state, link, Frame::Bottom).map(|_| ())
                         }),
                         None => {
-                            loaded::meet(target, true);
+                            if entry {
+                                loaded::meet(target, true);
+                            }
                             self.r3000_run(vm, state, target, Frame::Bottom).map(|_| ())
                         }
                     };

@@ -584,9 +584,9 @@ impl Build<'_> {
     }
 
     /// How many compilers run at a time: half the processors, for the memory each takes.
-    fn jobs(&self) -> usize {
+    fn jobs() -> usize {
         let processors = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
-        (processors / if self.behind { 5 } else { 2 }).clamp(1, 8)
+        (processors / 2).clamp(1, 8)
     }
 
     fn clang(&self, arguments: &[std::ffi::OsString]) -> anyhow::Result<()> {
@@ -596,8 +596,10 @@ impl Build<'_> {
         {
             use std::os::windows::process::CommandExt;
             const NO_WINDOW: u32 = 0x0800_0000;
-            const IDLE: u32 = 0x40;
-            command.creation_flags(if self.behind { NO_WINDOW | IDLE } else { NO_WINDOW });
+            // Under the program someone plays and over nothing else: an idle process is kept to
+            // the slowest processors there are.
+            const BELOW_NORMAL: u32 = 0x4000;
+            command.creation_flags(if self.behind { NO_WINDOW | BELOW_NORMAL } else { NO_WINDOW });
         }
         let output = command.output().map_err(|e| anyhow::anyhow!("cannot run clang: {e}"))?;
         anyhow::ensure!(output.status.success(), "clang: {}", String::from_utf8_lossy(&output.stderr).trim());
@@ -609,7 +611,7 @@ impl Build<'_> {
         let object = |source: &str| format!("{}.obj", source.replace('.', "-"));
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..self.jobs().min(self.sources.len()))
+            let workers: Vec<_> = (0..Self::jobs().min(self.sources.len()))
                 .map(|_| {
                     scope.spawn(|| {
                         loop {

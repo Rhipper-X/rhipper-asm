@@ -193,7 +193,7 @@ over the same RAM. `ras port --with <disc>` lifts the one the disc boots and eve
 EXE` its file system has; what a disc keeps in archives of its own shows only once it is in RAM.
 The processor runs that code the first time, and with `--entries` the run records it. A run with a
 window (or `--live`) also compiles it as it goes: a thread behind the run lifts the record alone,
-has clang make a DLL of it at idle priority, linked to the port's own exports, and the run calls
+has clang make a DLL of it at a lower priority, linked to the port's own exports, and the run calls
 its functions from then on while the RAM holds the program's bytes. A record grows as more of the
 program is met, and each time only the functions the run has not are compiled. A bar over the
 window shows how many of them are (`overlay.rs`). The DLLs are kept in `<entries>-loaded/compiled` for the port's next run, and
