@@ -262,10 +262,11 @@ pub(super) fn compiled() -> Option<Program> {
 }
 
 /// How long a record is left to grow before it is compiled: a program's functions are met one
-/// after the other as it starts. Doubled for each time the same record was.
+/// after the other as it starts. Doubled for each time the same record was, though each time
+/// compiles only what it grew by.
 const SETTLE: Duration = Duration::from_millis(250);
 /// The most times that is doubled.
-const DOUBLED: u32 = 6;
+const DOUBLED: u32 = 3;
 
 /// The records that have an address no compiled function is for yet.
 #[derive(Default)]

@@ -247,3 +247,39 @@ fn loaded_programs_at_one_address_each_run_while_their_bytes_are_in_ram() {
         }
     }
 }
+
+/// A program some of whose functions a run has is lifted without them: the calls on one, and the
+/// code that goes on into one, are the run's to place, and name nothing the module lacks.
+#[test]
+fn a_program_is_lifted_without_the_functions_a_run_has() {
+    let mut text = vec![0u8; 0x100];
+    let jal = |to: u32| 0x0c00_0000 | (((AT + to) & 0x0fff_ffff) >> 2);
+    // jal 0x40; nop; jal 0x48; nop; b .; nop.
+    put(&mut text, 0, &[jal(0x40), 0, jal(0x48), 0, 0x1000_ffff, 0]);
+    // At 0x40, `addiu v0, zero, 1; nop`, and on into 0x48: `addiu v1, zero, 2; jr ra; nop`.
+    put(&mut text, 0x40, &[0x2402_0001, 0, 0x2403_0002, 0x03e0_0008, 0]);
+    let image = ra_asm_pe::Image::parse(rom(&program(0x10, 1))).expect("the ROM parses");
+    let rom = Whole::rom_alone(&image);
+    let at = |offset: u32| u64::from(AT + offset);
+    let program = Loaded::recorded(AT, &text, "loaded.exe", &[at(0), at(0x40), at(0x48)], &[]).expect("the record is a program");
+    let lift = |have: &[u64]| {
+        let have = have.iter().copied().collect();
+        Whole::lift_program(&image, &rom, &program, &have, LiftOptions::default(), RaiseLevel::Machine).lifted
+    };
+    let all = lift(&[]);
+    let of_program = |lifted: &crate::Lifted| -> Vec<u64> { lifted.resident[0].functions.keys().copied().collect() };
+    assert_eq!(of_program(&all), [at(0), at(0x40), at(0x48)]);
+    for have in [&[at(0x48)][..], &[at(0x40), at(0x48)], &[at(0), at(0x48)]] {
+        let lifted = lift(have);
+        let expected: Vec<u64> = of_program(&all).into_iter().filter(|at| !have.contains(at)).collect();
+        assert_eq!(of_program(&lifted), expected);
+        let named: Vec<&str> = lifted.module.functions.iter().map(|f| f.name.as_str()).collect();
+        for f in &lifted.module.functions {
+            for i in f.blocks.iter().flat_map(|b| &b.instrs) {
+                if let ra_asm_ir::Inst::Call { callee: ra_asm_ir::Callee::Direct(callee), .. } = &i.inst {
+                    assert!(!callee.starts_with("F_") || named.contains(&callee.as_str()), "{} calls {callee}, which is not there", f.name);
+                }
+            }
+        }
+    }
+}

@@ -576,7 +576,8 @@ impl Lifter<'_, '_> {
                 self.m.b.terminate(block, Terminator::Ret(None));
             }
             T::TailCall(t) => {
-                if self.past_a_blank(last, *t) {
+                // The run has one the lift was not to make.
+                if self.past_a_blank(last, *t) || (self.r3000 && !self.lifted.functions.contains_key(t)) {
                     self.runtime_call(block, *t as i64);
                 } else {
                     self.call_lifted(block, *t);

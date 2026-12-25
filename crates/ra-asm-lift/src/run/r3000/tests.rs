@@ -61,6 +61,28 @@ fn program() -> crate::Resident {
     }
 }
 
+/// A program compiled a few functions at a time: once it has more, those it had are still the
+/// RAM's, and a write to one that came later is seen.
+#[test]
+fn a_program_that_grew_holds_its_functions_old_and_new() {
+    let mut part = program();
+    part.bytes = (0..=u8::MAX).collect();
+    let later = part.functions.remove(&0x8001_0040).unwrap();
+    let mut memory = Memory::new();
+    memory.add_region(Region::owned(0x8001_0000, 0x1000, "ram"));
+    memory.write(0x8001_0000, &part.bytes).unwrap();
+    let mut held = Held::new(&mut memory, &part);
+    assert!(held.holds(&mut memory, &part, 0x8001_0000));
+
+    part.functions.insert(0x8001_0040, later);
+    held.grew(&mut memory, &part);
+    assert!(held.holds(&mut memory, &part, 0x8001_0000));
+    assert!(held.holds(&mut memory, &part, 0x8001_0040));
+    memory.write_u32(0x8001_0044, 0xdead_beef).unwrap();
+    assert!(!held.holds(&mut memory, &part, 0x8001_0040), "the write landed in it");
+    assert!(held.holds(&mut memory, &part, 0x8001_0000));
+}
+
 /// The stats of a run of the made program over the processor: one run from code of each reason,
 /// each with its count of instructions, and the crossings each way, the most first.
 #[test]

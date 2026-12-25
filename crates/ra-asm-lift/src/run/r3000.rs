@@ -106,7 +106,7 @@ pub(super) struct Processor {
     /// functions the RAM holds.
     resident: Vec<Held>,
     /// The programs compiled while the run ran ([`loaded::Program`]), after the lift's own in
-    /// `resident`; one a newer took the place of has no function left.
+    /// `resident`; one compiled a few functions at a time is one of them, which grows.
     late: Vec<&'static crate::Resident>,
     /// Whether an address is inside a function of the resident program of a tag, past its entry.
     inside: std::collections::HashMap<(u64, u64), bool>,
@@ -175,7 +175,18 @@ struct Held {
 
 impl Held {
     fn new(memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident) -> Self {
+        let watch = memory.watch(0, 0);
+        Self::of(memory, watch, part)
+    }
+
+    /// The same for `part` with more functions than it had.
+    fn grew(&mut self, memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident) {
+        *self = Self::of(memory, self.watch, part);
+    }
+
+    fn of(memory: &mut ra_asm_ir::interp::Memory, watch: usize, part: &crate::Resident) -> Self {
         let (start, len) = part.code();
+        memory.watch_again(watch, start, len);
         let mut code = vec![0u64; (len / 4) as usize / 64 + 1];
         for &(from, to) in part.functions.values().flatten() {
             for word in (from - start) / 4..(to - start).div_ceil(4) {
@@ -184,7 +195,7 @@ impl Held {
                 }
             }
         }
-        Self { watch: memory.watch(start, len), functions: Addresses::default(), start, code }
+        Self { watch, functions: Addresses::default(), start, code }
     }
 
     /// Whether an instruction of a function lies in the bytes from `from` to `to`.
@@ -735,18 +746,29 @@ impl<'a> Runtime<'a> {
         while let Some(program) = loaded::compiled() {
             let lifted = self.lifted;
             let processor = self.processor()?;
-            let tag = crate::DISPLACED * (lifted.resident.len() + processor.late.len() + 1) as u64;
+            // More functions of a program the run has some of join them.
+            let of = &program.resident;
+            let same = processor.late.iter().position(|part| part.start == of.start && part.bytes == of.bytes);
+            let number = same.unwrap_or(processor.late.len());
+            let tag = crate::DISPLACED * (lifted.resident.len() + number + 1) as u64;
             for (at, code) in program.functions {
                 vm.add_compiled(tag | (at & u64::from(u32::MAX)), code);
             }
             vm.memory.overlap_more(program.windows);
-            // The same program with fewer of its functions compiled: this one has them all.
-            for old in &mut processor.late {
-                if old.start == program.resident.start && old.bytes == program.resident.bytes {
-                    *old = Box::leak(Box::new(crate::Resident { functions: std::collections::BTreeMap::new(), ..(*old).clone() }));
+            let mut part = crate::Resident { tag, ..program.resident };
+            if same.is_some() {
+                let before = processor.late[number];
+                let more = std::mem::take(&mut part.functions);
+                part.functions = before.functions.clone();
+                part.functions.extend(more);
+                part.continuations.extend(&before.continuations);
+                processor.late[number] = Box::leak(Box::new(part));
+                if let Some(held) = processor.resident.get_mut(lifted.resident.len() + number) {
+                    held.grew(&mut vm.memory, processor.late[number]);
                 }
+            } else {
+                processor.late.push(Box::leak(Box::new(part)));
             }
-            processor.late.push(Box::leak(Box::new(crate::Resident { tag, ..program.resident })));
             // What was found out about an address was so without the program.
             processor.landings.clear();
             processor.inside.clear();

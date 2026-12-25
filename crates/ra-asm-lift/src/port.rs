@@ -573,6 +573,8 @@ pub struct Build<'a> {
     pub dll: bool,
     /// The build runs beside a program someone plays: it gives way to it.
     pub behind: bool,
+    /// Told the number of each source as it is compiled.
+    pub compiled: &'a (dyn Fn(usize) + Sync),
 }
 
 impl Build<'_> {
@@ -610,11 +612,14 @@ impl Build<'_> {
             let workers: Vec<_> = (0..self.jobs().min(self.sources.len()))
                 .map(|_| {
                     scope.spawn(|| {
-                        while let Some(source) = self.sources.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        loop {
+                            let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(source) = self.sources.get(number) else { break };
                             let mut arguments: Vec<std::ffi::OsString> = vec!["-O2".into(), "-c".into()];
                             arguments.push(if source.ends_with(".c") { "-std=c23" } else { "-Wno-override-module" }.into());
                             arguments.extend([source.into(), "-o".into(), object(source).into()]);
                             self.clang(&arguments)?;
+                            (self.compiled)(number);
                         }
                         Ok(())
                     })

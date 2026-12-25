@@ -1,10 +1,12 @@
 //! The programs a run finds loaded that the port has no functions of, compiled while it runs. A
 //! console's program loads others over the same RAM as it goes; the processor runs one the
 //! first time it is met, a thread behind the run lifts and compiles what was found of it, and
-//! the run calls the compiled functions from then on. A DLL made so is kept beside the record it
-//! was made of, for the next run of the same port; making the port again compiles them into it.
+//! the run calls the compiled functions from then on. A program is met a few functions at a
+//! time, and each time the ones the run has not are compiled, never those it has. A DLL made so is
+//! kept beside the record it was made of, for the next run of the same port; making the port again
+//! compiles them into it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -14,40 +16,51 @@ use anyhow::Context;
 use ra_asm_ir::interp::native::Code;
 use ra_asm_lift::port::Build;
 use ra_asm_lift::run::loaded_code::{self, Program, Record};
-use ra_asm_lift::{LiftOptions, Loaded, RaiseLevel, Whole};
+use ra_asm_lift::{LiftOptions, Loaded, RaiseLevel, Resident, Whole};
 
 use crate::shared::{add_imports, watch};
 use crate::{Function, Host};
 
 /// The most parts a program's module is compiled in.
-const PARTS: usize = 8;
+const PARTS: usize = 16;
 
-/// What a person is told of the programs found.
+/// What a person is told of the code found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum News {
-    /// One was found at an address, and waits for the compiler or is with it.
-    Found(u32),
-    /// The run has the functions of one, so many.
+    /// Some was found, and waits for the compiler or is with it until it is `Over`.
+    Found,
+    /// So many functions of it are to be compiled.
+    Functions(usize),
+    /// So many of those are.
     Compiled(usize),
-    /// One did not compile: the processor goes on running it.
+    /// The compiler is done with one find: the run has its functions, or it had them all.
+    Over,
+    /// The compiler is done with one, which did not compile: the processor goes on running it.
     Failed,
 }
 
-/// Starts the compiler behind the run: `image` is the port's ROM, `dir` where the run records
-/// the code it finds, and `tell` is told what becomes of it.
-pub(crate) fn start(image: Vec<u8>, dir: &Path, host: *mut Host, tell: impl Fn(News) + Send + Sync + 'static) -> anyhow::Result<()> {
+/// Starts the compiler behind the run: `image` is the port's ROM, `port` the programs the port
+/// was made with, `dir` where the run records the code it finds, and `tell` is told what becomes
+/// of it.
+pub(crate) fn start(
+    image: Vec<u8>,
+    programs: &[Resident],
+    dir: &Path,
+    host: *mut Host,
+    tell: impl Fn(News) + Send + Sync + 'static,
+) -> anyhow::Result<()> {
     let port = std::env::current_exe()?;
     let library = ra_asm_lift::port::import_library(&port);
     // A port made before programs were compiled as it runs exports nothing they need.
     anyhow::ensure!(library.is_file(), "the port was made without {}: make it again", library.display());
     let made = std::fs::metadata(&port)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    let work = Work {
-        image,
+    let mut work = Work {
+        programs: programs.to_vec(),
         library,
         dir: dir.join("compiled"),
         port: format!("{:016x}", made as u64),
         host: host as usize,
-        begun: Mutex::default(),
+        have: HashMap::new(),
     };
     std::fs::create_dir_all(&work.dir)?;
     work.sweep();
@@ -56,7 +69,7 @@ pub(crate) fn start(image: Vec<u8>, dir: &Path, host: *mut Host, tell: impl Fn(N
     let found = tell.clone();
     let sender = Mutex::new(sender);
     loaded_code::compile_with(Box::new(move |record| {
-        found(News::Found(record.start));
+        found(News::Found);
         let _ = sender.lock().unwrap_or_else(PoisonError::into_inner).send(record);
     }));
     // The lift of a large function goes deep.
@@ -64,33 +77,44 @@ pub(crate) fn start(image: Vec<u8>, dir: &Path, host: *mut Host, tell: impl Fn(N
         // The program someone plays comes first.
         // SAFETY: the calls are on this thread's own handle.
         unsafe { SetThreadPriority(GetCurrentThread(), -15) };
-        let image = match ra_asm_pe::Image::parse(work.image.clone()) {
+        let image = match ra_asm_pe::Image::parse(image) {
             Ok(image) => image,
             Err(error) => {
                 eprintln!("ra: no program is compiled as the port runs: {error:#}");
                 return;
             }
         };
+        let rom = Whole::rom_alone(&image);
         while let Ok(record) = receiver.recv() {
-            let started = std::time::Instant::now();
-            // An earlier run's, which has fewer of the functions, until this one's is compiled.
-            if let Some(program) = work.earlier(&record) {
-                loaded_code::deliver(program);
-            }
-            match work.program(&image, &record) {
-                Ok(program) => {
-                    let functions = program.functions.len();
-                    eprintln!(
-                        "ra: compiled the program found at {:#010x}: {functions} functions in {:.1} s",
-                        record.start,
-                        started.elapsed().as_secs_f64()
-                    );
-                    loaded_code::deliver(program);
-                    tell(News::Compiled(functions));
+            // A record that grew while the compiler was busy is there more than once, the last
+            // time with all the others have.
+            let mut records = vec![record];
+            for record in receiver.try_iter() {
+                if let Some(old) = records.iter_mut().find(|old| old.start == record.start && old.bytes == record.bytes) {
+                    *old = record;
+                    tell(News::Over);
+                } else {
+                    records.push(record);
                 }
-                Err(error) => {
-                    eprintln!("ra: the program found at {:#010x} stays the processor's: {error:#}", record.start);
-                    tell(News::Failed);
+            }
+            for record in records {
+                let started = std::time::Instant::now();
+                match work.program(&image, &rom, &record, tell.as_ref()) {
+                    Ok(None) => tell(News::Over),
+                    Ok(Some(program)) => {
+                        eprintln!(
+                            "ra: compiled {} functions of the program found at {:#010x} in {:.1} s",
+                            program.functions.len(),
+                            record.start,
+                            started.elapsed().as_secs_f64()
+                        );
+                        loaded_code::deliver(program);
+                        tell(News::Over);
+                    }
+                    Err(error) => {
+                        eprintln!("ra: the program found at {:#010x} stays the processor's: {error:#}", record.start);
+                        tell(News::Failed);
+                    }
                 }
             }
         }
@@ -99,14 +123,15 @@ pub(crate) fn start(image: Vec<u8>, dir: &Path, host: *mut Host, tell: impl Fn(N
 }
 
 struct Work {
-    image: Vec<u8>,
+    /// The programs the port was made with.
+    programs: Vec<Resident>,
     library: PathBuf,
     dir: PathBuf,
     /// What tells this build of the port from another, whose DLLs are no use to it.
     port: String,
     host: usize,
-    /// The records this run has begun with.
-    begun: Mutex<BTreeSet<String>>,
+    /// The functions the run has of each record, by its name.
+    have: HashMap<String, BTreeSet<u64>>,
 }
 
 /// What a late program's DLL gives the run ([`ra_asm_lift::port::late_source`]).
@@ -141,74 +166,69 @@ impl Work {
         }
     }
 
-    /// The DLLs earlier runs made of `record`, the newest first.
-    fn kept(&self, record: &str) -> Vec<PathBuf> {
-        let start = format!("{}-{record}-", self.port);
-        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        let mut kept: Vec<_> = files
-            .filter(|file| {
-                let name = file.file_name().to_string_lossy().into_owned();
-                name.starts_with(&start) && name.ends_with(".dll")
-            })
-            .filter_map(|file| Some((file.metadata().ok()?.modified().ok()?, file.path())))
-            .collect();
-        kept.sort_unstable();
-        kept.into_iter().rev().map(|(_, path)| path).collect()
+    /// The functions the run has of the record `name` before any is compiled for it here: the
+    /// port's own, and those of the DLLs earlier runs of it made, which the run takes now.
+    fn before(&self, name: &str, record: &Record) -> BTreeSet<u64> {
+        let of_port = self.programs.iter().filter(|part| part.start == u64::from(record.start) && part.bytes.starts_with(&record.bytes));
+        let mut have: BTreeSet<u64> = of_port.flat_map(|part| part.functions.keys().copied()).collect();
+        let start = format!("{}-{name}-", self.port);
+        for file in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let file_name = file.file_name().to_string_lossy().into_owned();
+            if file_name.starts_with(&start)
+                && file_name.ends_with(".dll")
+                && let Ok(program) = self.load(&file.path())
+            {
+                have.extend(program.resident.functions.keys());
+                loaded_code::deliver(program);
+            }
+        }
+        have
     }
 
-    /// The program of `record` as an earlier run compiled it, where that one had not met all its
-    /// entries: once, before the first of this run's own is compiled.
-    fn earlier(&self, record: &Record) -> Option<Program> {
+    /// The functions of `record` the run has not, compiled; `None` where it has them all.
+    fn program(
+        &mut self,
+        image: &ra_asm_pe::Image,
+        rom: &ra_asm_lift::Analysis<'_>,
+        record: &Record,
+        tell: &(dyn Fn(News) + Sync),
+    ) -> anyhow::Result<Option<Program>> {
         let name = record.name();
-        if !self.begun.lock().unwrap_or_else(PoisonError::into_inner).insert(name.clone()) || self.dll(record).is_file() {
-            return None;
+        if !self.have.contains_key(&name) {
+            let before = self.before(&name, record);
+            self.have.insert(name.clone(), before);
         }
-        let mut kept = self.kept(&name).into_iter();
-        let newest = kept.next()?;
-        for older in kept {
-            let _ = std::fs::remove_file(older);
+        let have = &self.have[&name];
+        let met = || record.entries.iter().chain(&record.continuations).map(|&at| u64::from(at));
+        if met().all(|at| have.contains(&at)) {
+            return Ok(None);
         }
-        self.load(&newest).ok()
-    }
-
-    /// The DLL of `record` with all the entries it has now.
-    fn dll(&self, record: &Record) -> PathBuf {
-        // One record's entries grow from run to run, and each set of them is a DLL.
-        let met = record.entries.iter().map(|&at| u64::from(at) << 1);
-        let met = met.chain(record.continuations.iter().map(|&at| u64::from(at) << 1 | 1));
-        let met = met.fold(0xcbf2_9ce4_8422_2325u64, |hash, at| (hash ^ at).wrapping_mul(0x0100_0000_01b3));
-        self.dir.join(format!("{}-{}-{met:016x}.dll", self.port, record.name()))
-    }
-
-    /// The program of `record`: from the DLL an earlier run made of it, or a new one.
-    fn program(&self, image: &ra_asm_pe::Image, record: &Record) -> anyhow::Result<Program> {
         let entries: Vec<u64> = record.entries.iter().map(|&at| u64::from(at)).collect();
         let continuations: Vec<u64> = record.continuations.iter().map(|&at| u64::from(at)).collect();
-        let dll = self.dll(record);
-        if !dll.is_file() {
-            let at = dll.with_extension("");
-            std::fs::create_dir_all(&at)?;
-            let built = Self::compile(image, record, &entries, &continuations, &at, &self.library);
-            // Under its own name only once it is whole: the run may end in the middle.
-            let kept = built.and_then(|made| std::fs::rename(made, &dll).context("cannot keep the program's DLL"));
-            let _ = std::fs::remove_dir_all(&at);
-            kept?;
+        let program = Loaded::recorded(record.start, &record.bytes, "late.exe", &entries, &continuations)?;
+        let options = LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+        let lifted = Whole::lift_program(image, rom, &program, have, options, RaiseLevel::Machine).lifted;
+        if lifted.functions.is_empty() {
+            return Ok(None);
         }
-        self.load(&dll)
+        // Each DLL is named for the functions it has.
+        let hash = lifted.functions.keys().fold(0xcbf2_9ce4_8422_2325u64, |hash, at| (hash ^ at).wrapping_mul(0x0100_0000_01b3));
+        let dll = self.dir.join(format!("{}-{name}-{hash:016x}.dll", self.port));
+        let at = dll.with_extension("");
+        std::fs::create_dir_all(&at)?;
+        let built = Self::compile(lifted, &at, &self.library, tell);
+        // Under its own name only once it is whole: the run may end in the middle.
+        let kept = built.and_then(|made| std::fs::rename(made, &dll).context("cannot keep the program's DLL"));
+        let _ = std::fs::remove_dir_all(&at);
+        kept?;
+        let program = self.load(&dll)?;
+        if let Some(have) = self.have.get_mut(&name) {
+            have.extend(program.resident.functions.keys());
+        }
+        Ok(Some(program))
     }
 
-    fn compile(
-        image: &ra_asm_pe::Image,
-        record: &Record,
-        entries: &[u64],
-        continuations: &[u64],
-        dir: &Path,
-        library: &Path,
-    ) -> anyhow::Result<PathBuf> {
-        let program = Loaded::recorded(record.start, &record.bytes, "late.exe", entries, continuations)?;
-        let options = LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
-        let mut lifted = Whole::lift_program(image, &program, options, RaiseLevel::Machine).lifted;
-        anyhow::ensure!(!lifted.functions.is_empty(), "no function was found in it");
+    fn compile(mut lifted: ra_asm_lift::Lifted, dir: &Path, library: &Path, tell: &(dyn Fn(News) + Sync)) -> anyhow::Result<PathBuf> {
         // The run has the functions compiled or not at all: what it reads is all but their bodies.
         let mut module = std::mem::take(&mut lifted.module);
         let functions = std::mem::take(&mut module.functions);
@@ -219,14 +239,28 @@ impl Work {
         ra_asm_lift::port::nativize(&mut module);
         lifted.module = module;
         std::fs::write(dir.join("late.c"), ra_asm_lift::port::late_source(&lifted))?;
-        let mut sources = Vec::new();
-        for (n, part) in ra_asm_lift::port::split(lifted.module, PARTS).iter().enumerate() {
+        let (mut sources, mut sizes) = (Vec::new(), Vec::new());
+        let parts = ra_asm_lift::port::split(lifted.module, PARTS);
+        tell(News::Functions(parts.iter().map(|part| part.functions.len()).sum()));
+        for (n, part) in parts.iter().enumerate() {
             let name = Build::part(n);
             std::fs::write(dir.join(&name), ra_asm_lift::port::late_text(part))?;
             sources.push(name);
+            sizes.push(part.functions.len());
         }
         sources.push("late.c".to_owned());
-        Build { dir, sources, libraries: vec![library.into()], output: "late.dll".to_owned(), dll: true, behind: true }.run()?;
+        // The C beside the parts has none of the functions.
+        let done = |number: usize| tell(News::Compiled(sizes.get(number).copied().unwrap_or(0)));
+        let build = Build {
+            dir,
+            sources,
+            libraries: vec![library.into()],
+            output: "late.dll".to_owned(),
+            dll: true,
+            behind: true,
+            compiled: &done,
+        };
+        build.run()?;
         Ok(dir.join("late.dll"))
     }
 

@@ -1,7 +1,8 @@
-//! The card over the top of a port's window that says a program was found and is being compiled.
-//! It is a window of its own, layered over the game's and moved with it, which takes no click and
-//! no key: egui lays it out and tessellates it on a thread behind the run, and the triangles are
-//! drawn here into the picture Windows composes, so nothing of the game's own drawing waits.
+//! The bar over the top of a port's window that says code was found and is being compiled, and
+//! how far along that is. It is a window of its own, layered over the game's and moved with it,
+//! which takes no click and no key: egui lays it out and tessellates it on a thread behind the
+//! run, and the triangles are drawn here into the picture Windows composes, so nothing of the
+//! game's own drawing waits.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -22,93 +23,118 @@ const DIM: Color32 = Color32::from_rgb(170, 118, 124);
 const ONLINE: Color32 = Color32::from_rgb(63, 185, 80);
 const WARN: Color32 = Color32::from_rgb(242, 204, 96);
 
-/// The card with room around it for its shadow, in points.
-const SIZE: Vec2 = vec2(372.0, 84.0);
-const MARGIN: f32 = 12.0;
-/// How long the card stays once there is nothing left to compile, and how long it takes to come
+/// The bar with room around it for its shadow, in points.
+const SIZE: Vec2 = vec2(328.0, 52.0);
+const MARGIN: f32 = 9.0;
+/// How long the bar stays once there is nothing left to compile, and how long it takes to come
 /// and to go.
-const STAYS: Duration = Duration::from_millis(2600);
+const STAYS: Duration = Duration::from_millis(1100);
 const FADES: f32 = 0.28;
 const FRAME: Duration = Duration::from_millis(33);
 
-/// What the card says.
+/// What the bar says.
 #[derive(Default)]
 struct Card {
-    /// The programs with the compiler or waiting for it.
+    /// The finds with the compiler or waiting for it.
     waiting: usize,
-    /// Those compiled since the card came, and their functions.
-    programs: usize,
+    /// The functions to compile since the bar came, and those that are.
     functions: usize,
-    failed: usize,
-    /// Where the last one was found.
-    at: u32,
+    compiled: usize,
+    /// The last find did not compile.
+    failed: bool,
+    /// How much of the bar is filled, which follows the count smoothly.
+    filled: f32,
 }
 
 impl Card {
     fn hear(&mut self, news: News) {
         match news {
-            News::Found(at) => {
-                self.waiting += 1;
-                self.at = at;
-            }
-            News::Compiled(functions) => {
+            News::Found => self.waiting += 1,
+            News::Functions(functions) => self.functions += functions,
+            News::Compiled(functions) => self.compiled += functions,
+            News::Over | News::Failed => {
                 self.waiting = self.waiting.saturating_sub(1);
-                self.programs += 1;
-                self.functions += functions;
-            }
-            News::Failed => {
-                self.waiting = self.waiting.saturating_sub(1);
-                self.failed += 1;
+                self.failed = news == News::Failed;
             }
         }
     }
 
-    /// The headline, the line under it and the color of the mark.
-    fn words(&self) -> (String, String, Color32) {
+    /// Whether there is anything to say: code the run turned out to have is none.
+    fn speaks(&self) -> bool {
+        self.functions > 0 || self.failed
+    }
+
+    fn step(&mut self) {
+        let to = if self.functions == 0 { 0.0 } else { self.compiled as f32 / self.functions as f32 };
+        self.filled += (to - self.filled) * 0.22;
+    }
+
+    /// What is going on, how far along it is, and the color of both.
+    fn words(&self) -> (&'static str, String, Color32) {
+        let count = format!("{} / {}", grouped(self.compiled), grouped(self.functions));
         if self.waiting > 0 {
-            let head = if self.waiting == 1 { "New program found".to_owned() } else { format!("{} new programs found", self.waiting) };
-            return (head, format!("Compiling the code at {:08X}", self.at), ACCENT);
+            ("Compiling new code", count, ACCENT)
+        } else if self.failed {
+            ("Not compiled, still interpreted", count, WARN)
+        } else {
+            ("New code runs natively", count, ONLINE)
         }
-        if self.programs == 0 {
-            return ("Not compiled".to_owned(), "The interpreter keeps running this one".to_owned(), WARN);
-        }
-        let programs = if self.programs == 1 { "Program compiled".to_owned() } else { format!("{} programs compiled", self.programs) };
-        let functions = if self.functions == 1 { "1 function runs".to_owned() } else { format!("{} functions run", self.functions) };
-        (programs, format!("{functions} natively now"), ONLINE)
     }
 
-    /// The card at `opacity`, `time` seconds into the thread's run.
+    /// The bar at `opacity`, `time` seconds into the thread's run.
     fn paint(&self, painter: &egui::Painter, opacity: f32, time: f32) {
-        let (head, line, mark) = self.words();
+        let (head, count, mark) = self.words();
         let fade = |color: Color32| color.gamma_multiply(opacity);
         let card = Rect::from_min_size(pos2(MARGIN, MARGIN), SIZE - Vec2::splat(2.0 * MARGIN));
-        let round = CornerRadius::same(12);
-        for ring in 1..=6u8 {
-            let grown = card.expand(f32::from(ring) * 1.6).translate(vec2(0.0, 2.0));
-            painter.rect_filled(grown, CornerRadius::same(12 + ring), fade(Color32::from_black_alpha(20)));
+        for ring in 1..=5u8 {
+            let grown = card.expand(f32::from(ring) * 1.4).translate(vec2(0.0, 1.5));
+            painter.rect_filled(grown, CornerRadius::same(9 + ring), fade(Color32::from_black_alpha(20)));
         }
-        painter.rect_filled(card, round, fade(PANEL.gamma_multiply(0.96)));
-        painter.rect_stroke(card, round, Stroke::new(1.0, fade(RULE)), egui::StrokeKind::Inside);
-        // The moon: a disc in the card's red with its shadow drawn over it, and a ring that turns
-        // while the compiler works.
-        let moon = pos2(card.left() + 31.0, card.center().y);
-        painter.circle_filled(moon, 12.0, fade(mark));
-        painter.circle_filled(moon + vec2(5.0, -3.5), 10.0, fade(DEEP.gamma_multiply(0.55)));
-        painter.circle_stroke(moon, 18.0, Stroke::new(1.5, fade(RULE)));
+        painter.rect_filled(card, CornerRadius::same(9), fade(PANEL.gamma_multiply(0.95)));
+        painter.rect_stroke(card, CornerRadius::same(9), Stroke::new(1.0, fade(RULE)), egui::StrokeKind::Inside);
+        // The moon: a disc with its shadow drawn over it.
+        let moon = pos2(card.left() + 18.0, card.top() + 13.5);
+        painter.circle_filled(moon, 6.5, fade(mark));
+        painter.circle_filled(moon + vec2(2.8, -2.0), 5.4, fade(DEEP.gamma_multiply(0.6)));
+        let line = card.top() + 13.0;
+        painter.text(pos2(card.left() + 32.0, line), egui::Align2::LEFT_CENTER, head, FontId::proportional(12.5), fade(TEXT));
+        if self.functions > 0 {
+            painter.text(pos2(card.right() - 13.0, line), egui::Align2::RIGHT_CENTER, count, FontId::proportional(12.5), fade(DIM));
+        }
+        let track = Rect::from_min_max(pos2(card.left() + 12.0, card.bottom() - 8.0), pos2(card.right() - 12.0, card.bottom() - 5.0));
+        painter.rect_filled(track, CornerRadius::same(2), fade(DEEP));
+        let to = track.left() + track.width() * self.filled.clamp(0.0, 1.0);
+        if to > track.left() + 1.0 {
+            painter.rect_filled(track.with_max_x(to), CornerRadius::same(2), fade(mark));
+        }
+        // A light that runs along the track says the compiler works between two steps of the count.
         if self.waiting > 0 {
-            let points: Vec<Pos2> =
-                (0..=16u8).map(|n| moon + Vec2::angled(time * 4.0 + f32::from(n) * std::f32::consts::PI / 22.0) * 18.0).collect();
-            painter.add(egui::Shape::line(points, Stroke::new(2.0, fade(ACCENT))));
-        } else {
-            painter.circle_stroke(moon, 18.0, Stroke::new(1.5, fade(mark)));
+            let middle = track.left() + track.width() * (time * 0.55).fract();
+            for (half, alpha) in [(22.0, 26), (14.0, 40), (7.0, 60)] {
+                let light = Rect::from_min_max(
+                    pos2((middle - half).max(track.left()), track.top()),
+                    pos2((middle + half).min(track.right()), track.bottom()),
+                );
+                painter.rect_filled(light, CornerRadius::same(2), fade(Color32::from_rgba_unmultiplied(255, 150, 140, alpha)));
+            }
         }
-        let left = card.left() + 62.0;
-        painter.text(pos2(left, card.top() + 11.0), egui::Align2::LEFT_TOP, head, FontId::proportional(15.5), fade(TEXT));
-        painter.text(pos2(left, card.top() + 33.0), egui::Align2::LEFT_TOP, line, FontId::proportional(12.5), fade(DIM));
     }
 }
 
-/// The card's picture: premultiplied `0xAARRGGBB`, a row after the other from the top.
+/// `n` with its thousands apart.
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The bar's picture: premultiplied `0xAARRGGBB`, a row after the other from the top.
 struct Picture {
     width: usize,
     height: usize,
@@ -231,7 +257,7 @@ pub(crate) fn start(news: Receiver<News>) -> std::io::Result<()> {
 fn run(news: &Receiver<News>) {
     let started = Instant::now();
     let mut painter = Painter::new();
-    // Nothing is on screen between two cards, and the thread sleeps.
+    // Nothing is on screen between two bars, and the thread sleeps.
     while let Ok(first) = news.recv() {
         let mut card = Card::default();
         card.hear(first);
@@ -246,9 +272,17 @@ fn run(news: &Receiver<News>) {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            // It stays as long as there is anything to compile.
             if card.waiting > 0 {
                 idle = Instant::now();
             }
+            if !card.speaks() {
+                if card.waiting == 0 {
+                    break;
+                }
+                continue;
+            }
+            card.step();
             let step = FRAME.as_secs_f32() / FADES;
             shown = if idle.elapsed() < STAYS { (shown + step).min(1.0) } else { shown - step };
             if shown <= 0.0 {
@@ -414,7 +448,7 @@ mod system {
             (window != 0).then_some(Self { window, game })
         }
 
-        /// Where the card goes now; `None` once the game's window is gone.
+        /// Where the bar goes now; `None` once the game's window is gone.
         pub(super) fn place(&self) -> Option<Place> {
             let mut message = Message::default();
             let mut area = Area::default();
@@ -480,38 +514,54 @@ mod system {
 mod tests {
     use super::{Card, News, Painter, SIZE};
 
-    /// The card is drawn: its middle covers the game, its corners leave it, and a card that has
-    /// not come yet draws nothing. With `RA_CARD=<file>` its pictures are written there.
+    /// The bar is drawn: its middle covers the game, its corners leave it, more of it is filled as
+    /// more is compiled, and one that has not come yet draws nothing. With `RA_CARD=<file>` its
+    /// pictures are written there.
     #[test]
-    fn the_card_covers_its_middle_and_leaves_its_corners() {
+    fn the_bar_covers_its_middle_and_fills_as_functions_are_compiled() {
         let mut painter = Painter::new();
         let mut card = Card::default();
-        card.hear(News::Found(0x800c_0f30));
-        let picture = painter.picture(&card, 1.0, 0.4, 2.0);
-        assert_eq!((picture.width, picture.height), ((SIZE.x * 2.0) as usize, (SIZE.y * 2.0) as usize));
-        let words = picture.words();
-        let alpha = |words: &[u32], x: usize, y: usize| words[y * picture.width + x] >> 24;
-        assert!(alpha(&words, picture.width / 2, picture.height - 40) > 230);
-        assert_eq!(alpha(&words, 0, 0), 0);
+        card.hear(News::Found);
+        card.hear(News::Functions(1938));
+        card.hear(News::Compiled(612));
+        let mut picture = |card: &mut Card, opacity: f32| {
+            (0..60).for_each(|_| card.step());
+            painter.picture(card, opacity, 1.5, 2.0)
+        };
+        let first = picture(&mut card, 1.0);
+        assert_eq!((first.width, first.height), ((SIZE.x * 2.0) as usize, (SIZE.y * 2.0) as usize));
+        let words = first.words();
+        let alpha = |x: usize, y: usize| words[y * first.width + x] >> 24;
+        assert!(alpha(first.width / 2, first.height / 2) > 230);
+        assert_eq!(alpha(0, 0), 0);
         assert!(words.iter().any(|w| (w >> 8) & 0xff > 180), "no text was drawn");
-        card.hear(News::Compiled(212));
-        let after = painter.picture(&card, 1.0, 0.4, 2.0).words();
+        let red = |words: &[u32]| words.iter().filter(|&&w| (w >> 16) & 0xff > 200 && (w >> 8) & 0xff < 80).count();
+        card.hear(News::Compiled(1200));
+        let more = picture(&mut card, 1.0).words();
+        assert!(red(&more) > red(&words), "the bar did not fill");
+        card.hear(News::Compiled(126));
+        card.hear(News::Over);
+        let after = picture(&mut card, 1.0).words();
         if let Some(path) = std::env::var_os("RA_CARD") {
-            let bytes: Vec<u8> = words.iter().chain(&after).flat_map(|w| w.to_le_bytes()).collect();
+            let bytes: Vec<u8> = words.iter().chain(&more).chain(&after).flat_map(|w| w.to_le_bytes()).collect();
             std::fs::write(path, bytes).unwrap();
         }
-        assert!(painter.picture(&card, 0.0, 0.4, 2.0).words().iter().all(|w| w >> 24 == 0));
+        assert!(picture(&mut card, 0.0).words().iter().all(|w| w >> 24 == 0));
     }
 
     #[test]
-    fn the_card_counts_what_is_found_and_what_is_compiled() {
+    fn the_bar_counts_what_is_compiled_until_nothing_is_left() {
         let mut card = Card::default();
-        card.hear(News::Found(1));
-        card.hear(News::Found(2));
-        assert_eq!(card.words().0, "2 new programs found");
-        card.hear(News::Compiled(3));
-        assert_eq!(card.words().0, "New program found");
-        card.hear(News::Compiled(4));
-        assert_eq!((card.words().0.as_str(), card.words().1.as_str()), ("2 programs compiled", "7 functions run natively now"));
+        card.hear(News::Found);
+        assert!(!card.speaks(), "it is not known yet whether the run has it");
+        card.hear(News::Functions(1500));
+        card.hear(News::Found);
+        card.hear(News::Compiled(1000));
+        assert_eq!((card.words().0, card.words().1.as_str()), ("Compiling new code", "1,000 / 1,500"));
+        card.hear(News::Compiled(500));
+        card.hear(News::Over);
+        assert_eq!(card.words().0, "Compiling new code", "the second is not over");
+        card.hear(News::Over);
+        assert_eq!((card.words().0, card.words().1.as_str()), ("New code runs natively", "1,500 / 1,500"));
     }
 }

@@ -328,7 +328,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
                     let _ = sender.send(news);
                 }
             };
-            if let Err(error) = late::start(image.file().to_vec(), &loaded_dir(path), port.host, tell) {
+            if let Err(error) = late::start(image.file().to_vec(), &lifted.resident, &loaded_dir(path), port.host, tell) {
                 eprintln!("ra: no program is compiled as the port runs: {error:#}");
             }
         }

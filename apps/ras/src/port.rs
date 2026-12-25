@@ -165,7 +165,15 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
     if !options.quiet {
         eprintln!("ra: {} functions; building {}", functions, out.join(&exe).display());
     }
-    let build = Build { dir: out, sources, libraries: vec![IMPORT_LIBRARY.into()], output: exe.clone(), dll: false, behind: false };
+    let build = Build {
+        dir: out,
+        sources,
+        libraries: vec![IMPORT_LIBRARY.into()],
+        output: exe.clone(),
+        dll: false,
+        behind: false,
+        compiled: &|_| {},
+    };
     build.run().with_context(|| {
         format!(
             "clang did not build the port: the command is in {}, and `ras doctor` says what a port needs",

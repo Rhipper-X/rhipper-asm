@@ -194,8 +194,9 @@ EXE` its file system has; what a disc keeps in archives of its own shows only on
 The processor runs that code the first time, and with `--entries` the run records it. A run with a
 window (or `--live`) also compiles it as it goes: a thread behind the run lifts the record alone,
 has clang make a DLL of it at idle priority, linked to the port's own exports, and the run calls
-its functions from then on while the RAM holds the program's bytes. A card over the window says
-so (`overlay.rs`). The DLLs are kept in `<entries>-loaded/compiled` for the port's next run, and
+its functions from then on while the RAM holds the program's bytes. A record grows as more of the
+program is met, and each time only the functions the run has not are compiled. A bar over the
+window shows how many of them are (`overlay.rs`). The DLLs are kept in `<entries>-loaded/compiled` for the port's next run, and
 making the port again compiles the records into it. A loop the processor goes round often is
 an entry too, so that a function it came into past its start is not left to it.
 

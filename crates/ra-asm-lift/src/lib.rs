@@ -30,7 +30,8 @@ pub use x87::X87Unit;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use ra_asm_analysis::{Analysis, Kind, Origin};
+pub use ra_asm_analysis::Analysis;
+use ra_asm_analysis::{Kind, Origin};
 use ra_asm_ir::{CallConv, Const, Declaration, Global, Linkage, Module, Type};
 use ra_asm_pe::Image;
 
@@ -283,15 +284,29 @@ impl Whole {
         Self::lift_with(image, &[], options, level)
     }
 
-    /// Lifts `program` alone, for the console of the ROM `image`, which is not lifted: what the
-    /// program calls outside itself it calls through the run.
-    pub fn lift_program(image: &Image, program: &Loaded, options: LiftOptions, level: RaiseLevel) -> Self {
+    /// The analysis of the ROM `image` for [`Self::lift_program`], which lifts nothing of it.
+    pub fn rom_alone(image: &Image) -> Analysis<'_> {
         let mut rom = ra_asm_analysis::analyze_with(image, &ra_asm_analysis::Facts::default());
         rom.functions.clear();
         rom.program_entry = None;
-        let analysis = ra_asm_analysis::analyze_with(&program.image, &program.facts());
+        rom
+    }
+
+    /// Lifts the functions of `program` that `have` has not, for the console of the ROM `image`,
+    /// which is not lifted (`rom`, from [`Self::rom_alone`]): what they call outside themselves,
+    /// a function of `have` too, they call through the run.
+    pub fn lift_program(
+        image: &Image,
+        rom: &Analysis<'_>,
+        program: &Loaded,
+        have: &BTreeSet<u64>,
+        options: LiftOptions,
+        level: RaiseLevel,
+    ) -> Self {
+        let mut analysis = ra_asm_analysis::analyze_with(&program.image, &program.facts());
+        analysis.functions.retain(|at, _| !have.contains(at));
         let own = Companion { image: &program.image, analysis: &analysis };
-        let mut lifted = lift_on(image, &rom, &[], &[(DISPLACED, own)], options, None, true);
+        let mut lifted = lift_on(image, rom, &[], &[(DISPLACED, own)], options, None, true);
         for resident in &mut lifted.resident {
             resident.continuations = program.continuations.iter().copied().collect();
         }

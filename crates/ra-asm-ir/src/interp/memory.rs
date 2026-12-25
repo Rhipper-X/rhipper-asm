@@ -319,6 +319,14 @@ impl Memory {
         self.watched.len() - 1
     }
 
+    /// Has watch `number` watch the `len` bytes at `start` from now on, as a new one would.
+    pub fn watch_again(&mut self, number: usize, start: u64, len: u64) {
+        if let Some(watch) = self.watched.get_mut(number) {
+            let end = start.saturating_add(len);
+            *watch = Watch { start, end, written: vec![(start, end)] };
+        }
+    }
+
     /// The spans of the range of watch `number` written since the last ask, each its start and
     /// its end, none when nothing was: so a reader of the range rereads only what changed. A new
     /// watch gives its whole range once.
