@@ -1591,11 +1591,14 @@ impl<'a> Runtime<'a> {
         if !start && from != Some(to.wrapping_sub(4)) && branch(vm, to)? {
             return Ok(());
         }
-        // A kernel returns past a command of the GTE's, which the processor has started by the
-        // time it takes the interrupt: it is run where the code goes on, so either return is to it.
-        let past = is_gte_command(vm, to as u32).then(|| (to as u32).wrapping_add(4));
+        // Nor at a command of the GTE's, which the processor has started by the time it takes the
+        // interrupt: a kernel returns past it, and one that goes on in another thread comes back
+        // there long after, with nothing left to run the command. The next block's start does.
+        if is_gte_command(vm, to as u32) {
+            return Ok(());
+        }
         stats::cross(true);
-        self.psx_exception(vm, state, INTERRUPT, to as u32, false, [Some(to as u32), past]).map(|_| ())
+        self.psx_exception(vm, state, INTERRUPT, to as u32, false, [Some(to as u32), None]).map(|_| ())
     }
 
     /// The status register was written: when the write cuts the data cache off from the memory

@@ -1784,7 +1784,8 @@ fn psx_loop_cost_of_a_load_after_a_store_waits_for_the_store() {
 /// which the processor runs; the handler keeps the last exception's code beside the count. A
 /// function whose first instruction is its loop's too waits for a blank as any other code does.
 /// The handler steps over a GTE command an interrupt came at, as the console's kernel does, and
-/// the command has run all the same.
+/// counts it in `s6`: the run takes none there, since a kernel that goes on in another thread
+/// comes back past the command, which nothing would run.
 #[test]
 fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     use ra_asm_lift::run::{Console, Options};
@@ -1794,6 +1795,7 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     const S1: u32 = 17;
     const S2: u32 = 18;
     const S5: u32 = 21;
+    const S6: u32 = 22;
     const K0: u32 = 26;
     const K1: u32 = 27;
     const RFE: u32 = 0x4200_0010;
@@ -1818,7 +1820,7 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
         mfc0(K0, 13),
         0,
         i_type(0x0c, K0, K0, 0x7c),
-        i_type(5, K0, 0, 20),
+        i_type(5, K0, 0, 21),
         i_type(0x2b, K1, K0, 4),
         i_type(0x23, K1, K0, 0),
         0,
@@ -1834,6 +1836,7 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
         r_type(0, K0, K0, 25, 2),
         i_type(0x0e, K0, K0, 0x25),
         i_type(0x0b, K0, K0, 1),
+        r_type(S6, K0, S6, 0, 0x21),
         r_type(0, K0, K0, 2, 0),
         mfc0(K1, 14),
         0,
@@ -1851,7 +1854,8 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
     let breaks = [0x0000_000d, r_type(31, 0, 0, 0, 8), 0];
 
     // Interrupts off while the vector is written.
-    let mut setup = vec![mtc0(0, 12), r_type(0, 0, S5, 0, 0x25), i_type(0x0f, 0, T0, 0x8000), i_type(0x0f, 0, T1, 0x8018)];
+    let mut setup =
+        vec![mtc0(0, 12), r_type(0, 0, S5, 0, 0x25), r_type(0, 0, S6, 0, 0x25), i_type(0x0f, 0, T0, 0x8000), i_type(0x0f, 0, T1, 0x8018)];
     for (base, offset, words) in [(T0, 0x80u16, &vector[..]), (T1, 0, &handler[..]), (T1, 0x100, &breaks[..])] {
         for (k, &word) in (0u16..).zip(words) {
             setup.extend(want(word));
@@ -1911,6 +1915,24 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
             .collect(),
             0,
         ),
+        // A loop back to a command, with another block after it, until forty more blanks came.
+        (
+            "no interrupt is taken at a command a loop goes back to",
+            vec![
+                i_type(0x23, S1, T0, 0),
+                0,
+                i_type(9, T0, T0, 40),
+                0x4a08_003e,
+                i_type(5, T0, 0, 1),
+                0,
+                i_type(0x23, S1, GOT, 0),
+                0,
+                i_type(5, GOT, T0, 0xfffa),
+                0,
+                r_type(S6, 0, GOT, 0, 0x25),
+            ],
+            0,
+        ),
         ("the interrupt's code", vec![mtc0(0, 12), i_type(0x23, S1, GOT, 4)], 0),
         (
             "a break returns past it",
@@ -1918,7 +1940,7 @@ fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
             1,
         ),
         ("the break's code", vec![i_type(0x23, S1, GOT, 4)], 9 << 2),
-        ("the vertical blanks taken", vec![i_type(0x23, S1, GOT, 0)], 42),
+        ("the vertical blanks taken", vec![i_type(0x23, S1, GOT, 0)], 82),
     ];
     let program = vfpu_program(&setup, &cases);
     let bytes: Vec<u8> = waits.iter().chain(&program).flat_map(|w| w.to_le_bytes()).collect();
