@@ -66,6 +66,7 @@ use anyhow::{Result, anyhow, bail};
 use ra_asm_ir::interp::memory::Access;
 use ra_asm_ir::interp::{Host, Memory, Observer, Region, Stop, Value, Vm, mask};
 use ra_asm_ir::{BlockId, Const, Declaration, FnType, Module, Type};
+use ra_asm_lift::data::DeviceCall;
 use ra_asm_lift::port::SHARED_GLOBALS;
 use ra_asm_lift::raise::abi::{Kind, Signature};
 use ra_asm_lift::raise::prototypes::psx_bios_calls;
@@ -1176,6 +1177,11 @@ impl Answers<'_> {
             };
             return Ok(Value::Int(u128::from(pops)));
         }
+        // The raise named a device register's load or store; the record has it as the memory access
+        // it was.
+        if let Some(access) = DeviceCall::parse(name) {
+            return named_access(vm, vector, &access, args);
+        }
         let called = abi.called(name);
         let recorded = vector.calls.get(self.next);
         let index = self.next + 1;
@@ -1237,6 +1243,27 @@ impl Answers<'_> {
             Err(register) => Err(self.differ(Difference::Unanswered { index, callee: call.callee.clone(), register })),
         }
     }
+}
+
+/// A device register's access the raise made a call, as the load or store it was. The call names
+/// the register by its physical address, the record by the address the program used: the mirror
+/// of it, in the uncached or the cached segment, that the vector holds.
+fn named_access(vm: &mut Vm<'_>, vector: &Vector, access: &DeviceCall<'_>, args: &[Value]) -> Result<Value, Stop> {
+    let register = args.first().map_or(0, Value::as_u64);
+    let len = usize::from(access.bits / 8);
+    let held = |address: u64| {
+        let mut runs = vector.memory_in.iter().chain(&vector.memory_out);
+        runs.any(|(start, bytes)| (*start..*start + bytes.len() as u64).contains(&address))
+    };
+    let address = [0, 0xa000_0000, 0x8000_0000].map(|segment| segment | register).into_iter().find(|a| held(*a)).unwrap_or(register);
+    let mut bytes = [0u8; 8];
+    if access.write {
+        bytes = args.get(1).map_or(0, Value::as_u64).to_le_bytes();
+        vm.memory.write(address, &bytes[..len])?;
+        return Ok(Value::Int(0));
+    }
+    vm.memory.read(address, &mut bytes[..len])?;
+    Ok(Value::Int(u128::from(u64::from_le_bytes(bytes))))
 }
 
 impl Host for Answers<'_> {
