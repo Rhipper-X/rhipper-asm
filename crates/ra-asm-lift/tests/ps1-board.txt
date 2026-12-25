@@ -51,8 +51,8 @@ spu_ram_sandbox                          -       -     -    ok    0%
 spu_stereo                               -       -     -    ok    0%
 spu_test                                 -       -     -    ok    0%
 spu_toolbox                              -       -     -    ok    0%
-timer_dump                          70/283       -    no    ok    0%
-timers                              55/110       -    no    ok    5%
+timer_dump                          90/283       -    no    ok    0%
+timers                              56/110       -    no    ok    5%
 # cdrom_getloc: GetlocL and GetlocP after a seek read where a paused drive's head sits, a few sectors before or after the sector sought (40:00:13 and 39:58:16 for 40:00:00, 00:00:33 for 00:00:30), by no rule the documentation gives; and its GetlocP lines cannot match, as the released getloc.exe reads one byte and at most six more of the drive's answer (0x800115a0: slti at,a1,7), so the last part of its absolute time always prints 00, and its psx.log is of another build
 # cpu_io_access_bitwidth: T0_TARGET's word store and EXPANSION3's reads keep values the console's bus was left with, and GPUSTAT's bit 31 is the interlace field of the moment it was read
 # gpu_lines: 64 pixels, the last segment of each of its two gouraudMultiLine calls: the source sets the second colour twice (setRGB2) and never the fourth vertex's, so the console drew with what its stack held there
