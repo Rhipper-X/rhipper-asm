@@ -38,21 +38,21 @@ gte_fuzz                                 -       -     -    ok    0%
 gte_test_all                           5/5       -   yes    ok    0%
 input_pad                                -       -     -    ok    0%
 mdec_4bit                            17/17       0   yes    ok    0%
-mdec_8bit                            12/17       0    no    ok    0%
-mdec_frame_15bit                         -   18578    no    ok    0%
-mdec_frame_15bit_dma                     -   15345    no    ok    0%
-mdec_frame_24bit                         -  102284    no    ok    0%
-mdec_frame_24bit_dma                     -   38559    no    ok    0%
+mdec_8bit                            16/17       0    no    ok    0%
+mdec_frame_15bit                         -   15386    no    ok    0%
+mdec_frame_15bit_dma                     -   12036    no    ok    0%
+mdec_frame_24bit                         -   98603    no    ok    0%
+mdec_frame_24bit_dma                     -   11045    no    ok    0%
 mdec_movie_15bit                         -   43871    no    ok    0%
-mdec_movie_24bit                         -   69403    no    ok    0%
-mdec_step_by_step_log             631/1639       -    no    ok    0%
+mdec_movie_24bit                         -   69402    no    ok    0%
+mdec_step_by_step_log             636/1639       -    no    ok    0%
 spu_memory_transfer                  10/10       -   yes    ok    0%
 spu_ram_sandbox                          -       -     -    ok    0%
 spu_stereo                               -       -     -    ok    0%
 spu_test                                 -       -     -    ok    0%
 spu_toolbox                              -       -     -    ok    0%
 timer_dump                          90/283       -    no    ok    0%
-timers                              56/110       -    no    ok    5%
+timers                              58/110       -    no    ok    5%
 # cdrom_getloc: GetlocL and GetlocP after a seek read where a paused drive's head sits, a few sectors before or after the sector sought (40:00:13 and 39:58:16 for 40:00:00, 00:00:33 for 00:00:30), by no rule the documentation gives; and its GetlocP lines cannot match, as the released getloc.exe reads one byte and at most six more of the drive's answer (0x800115a0: slti at,a1,7), so the last part of its absolute time always prints 00, and its psx.log is of another build
 # cpu_io_access_bitwidth: T0_TARGET's word store and EXPANSION3's reads keep values the console's bus was left with, and GPUSTAT's bit 31 is the interlace field of the moment it was read
 # gpu_lines: 64 pixels, the last segment of each of its two gouraudMultiLine calls: the source sets the second colour twice (setRGB2) and never the fourth vertex's, so the console drew with what its stack held there
@@ -65,4 +65,4 @@ timers                              56/110       -    no    ok    5%
 # mdec_movie_24bit: no public source has the decoder's transform exact, and the reference is one frame of the film
 # mdec_step_by_step_log: the decoder's status a word at a time depends on how long the console takes to decode a block (it says block 4 and empty where ours has block 1 out), and its addresses are of another build
 # timer_dump: its log is of a modified board, as its first lines say: the processor's RTS pin clocks timer 0 in place of the GPU's dot clock, which on any other console runs by itself
-# timers: its sampling loop runs 127 cycles where the console's runs 123, each of its two timer reads two cycles too long: a load's time is hidden only up to the next branch, and these reads return right after theirs (jr), while cpu/access-time's loads, followed by a branch too, show their whole time on the console, and no rule found gives both; its other lines depend on where the program starts against the scanline and the frame
+# timers: its log is of another build (ResetGraph names 8001207c where the released program names 8001376c), so the cycles its sampling loop counts are of other code; its other lines depend on where the program starts against the scanline and the frame
