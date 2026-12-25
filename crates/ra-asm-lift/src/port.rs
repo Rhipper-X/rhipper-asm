@@ -242,15 +242,25 @@ fn accesses(function: &mut Function) {
 }
 
 /// Puts the look at the machine at the start of each block of the program, after its phis,
-/// with the count of the program's instructions the block holds; a block the lift split off
-/// another counts its own.
+/// with the count of the program's instructions the block holds. The instruction the lift split
+/// a block at (a load behind its address's check) is in both parts and counts in the first, as
+/// the interpreter counts it once.
 fn ticks(function: &mut Function) {
     if function.ty.params != [Type::Ptr] {
         return;
     }
     let Some(&state) = function.params.first() else { return };
-    for block in &mut function.blocks {
-        let instructions = block.instrs.iter().filter_map(|i| i.address).collect::<BTreeSet<u64>>().len() as i64;
+    let mut before: Vec<Vec<usize>> = vec![Vec::new(); function.blocks.len()];
+    for (at, block) in function.blocks.iter().enumerate() {
+        for next in block.terminator.successors() {
+            before[next.0 as usize].push(at);
+        }
+    }
+    let last: Vec<Option<u64>> = function.blocks.iter().map(|b| b.instrs.iter().rev().find_map(|i| i.address)).collect();
+    for (at, block) in function.blocks.iter_mut().enumerate() {
+        let first = block.instrs.iter().find_map(|i| i.address);
+        let split = first.is_some() && !before[at].is_empty() && before[at].iter().all(|&from| from != at && last[from] == first);
+        let instructions = block.instrs.iter().filter_map(|i| i.address).collect::<BTreeSet<u64>>().len() as i64 - i64::from(split);
         if instructions == 0 && block.address.is_none() {
             continue;
         }
