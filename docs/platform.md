@@ -357,6 +357,27 @@ without its link-time optimization, for an interpreter at speed that links in se
   runtime is tested at its registers. The tile accelerator and the renderer, the AICA and its
   processor, the GD-ROM drive and the boot ROM's system calls are not there.
 - The Xbox (`xbox` images load and lift) has no runtime: its kernel's exports and the NV2A.
+- `ras port bios.bin --out DIR --kernel-c` writes the ROM's own code as C (the kernel
+  it keeps in RAM in `kernel.c`, what runs in the ROM in `rom.c`, the shell in `shell.c`, all on
+  `kernel.h`) and builds the port on it, with a PDB, over the same devices: the
+  registers are `cpu->a0`, the memory `lw`/`sw`, and the functions have the names of the
+  kernel's tables. `DIR/build.cmd` compiles only that again after an edit (`build.cmd kernel.c`: only the source named), `DIR/debug.cmd`
+  starts LLDB at the exception handler, and in it `p *running()`, `p events()[3]`,
+  `p handlers(0)[0]` and `p *system_registers()` show the kernel's state. A second `--kernel-c`
+  keeps an edited source as `<name>.old.c`. The C comes from the ROM: keep it out of the
+  repository.
+- `ras decompile IMAGE --out DIR` writes a PlayStation program (an executable, a disc's or a BIOS ROM)
+  as ordinary C for the console's own compiler: functions with parameters, a result and locals.
+  What cannot be C (system calls, a jump into its own middle, coprocessor work) stays the
+  program's own and `functions.txt` says why. `ras refine` gives that C its structures and names
+  and puts it into files by subsystem.
+- `ras shadow ORIGINAL REBUILT --functions F --places P` runs a program and the same one with
+  functions rebuilt on two machines at once and tells where they part: each call, its arguments,
+  its result and its stores. `--bios` and `--disc` run a disc's program over a BIOS. `--ram-each FUNCTION` holds all the RAM against
+  the other's each round of the main loop and names what stored a word last; with it
+  `--watch ADDRESS` tells every store to a word, and `--call ROUND:FUNCTION:ARGUMENT` calls a function in both.
+- `ras disc DISC --program EXE --out IMAGE.bin` writes a copy of a disc with another executable of
+  the same size in the place of the one it boots, with its checksums and error correction.
 - A port (`ras port`) is a PlayStation ROM's: the other consoles run in the interpreter alone.
 - Threads run nested in the thread that started them: a thread that waits for the one below it
   never wakes.

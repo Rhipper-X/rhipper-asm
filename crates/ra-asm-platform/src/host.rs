@@ -326,10 +326,15 @@ impl Audio for Capture {
     }
 }
 
+/// The round a program's main loop is in, where a run counts them: an input script goes by these
+/// then, and by the frames otherwise.
+pub static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 impl Input for Capture {
     fn pad(&mut self, port: usize) -> Option<pad::State> {
         let kept = self.lock();
-        let now = kept.frames;
+        let round = ROUND.load(std::sync::atomic::Ordering::Relaxed);
+        let now = if round == u64::MAX { kept.frames } else { round };
         // The first port holds a pad from the start; the second, once the script names it.
         let scripted = kept.script.iter().filter(|(from, p, _)| *p == port && *from <= now).max_by_key(|(from, ..)| *from);
         match scripted {

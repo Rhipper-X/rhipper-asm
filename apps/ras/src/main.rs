@@ -9,10 +9,12 @@ mod case;
 mod diff;
 mod disasm;
 mod disc_boot;
+mod disc_with;
 mod doctor;
 mod emit;
 mod functions;
 mod java;
+mod kernel_c;
 mod lift;
 mod lockstep;
 mod machines;
@@ -21,10 +23,13 @@ mod plugins;
 mod port;
 mod preflight;
 mod project;
+mod real_c;
+mod refine;
 mod report;
 mod run;
 mod score;
 mod serve;
+mod shadow;
 mod signatures;
 mod smoke;
 mod trace;
@@ -324,6 +329,10 @@ enum Command {
         /// one more program of the port, its functions compiled and run while the RAM holds their bytes.
         #[arg(long, value_name = "DIR")]
         loaded: Option<PathBuf>,
+        /// Write the kernel the ROM keeps in RAM as C (`kernel.c`) in place of its IR, compiled with debug information:
+        /// a debugger stops in its exception handler and steps through its source while the console runs.
+        #[arg(long)]
+        kernel_c: bool,
         #[arg(long)]
         quiet: bool,
     },
@@ -387,6 +396,100 @@ enum Command {
         /// Stop the run after this many instructions of the IR; zero for no limit.
         #[arg(long, default_value_t = 0)]
         limit: u64,
+    },
+    /// Writes a PlayStation disc with another program in the place of the one it boots: a raw image,
+    /// and its cue sheet beside it.
+    Disc {
+        disc: PathBuf,
+        /// The program (an executable of the same size) to put on it.
+        #[arg(long)]
+        program: PathBuf,
+        /// The image to write, a `.bin`.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// A console's program and the same one with functions rebuilt, on two machines at the same
+    /// time: every call with its arguments and every result of one is held against the other's,
+    /// and where the two part is told. The exit code is 0 when they never did.
+    Shadow {
+        original: PathBuf,
+        rebuilt: PathBuf,
+        /// The functions, a line each: address, size, name, how many arguments, whether it gives
+        /// a result.
+        #[arg(long)]
+        functions: PathBuf,
+        /// Where the rebuilt functions are, a line each: name, address.
+        #[arg(long)]
+        places: PathBuf,
+        /// How many frames to run.
+        #[arg(long, default_value_t = 700)]
+        frames: u64,
+        /// The disc in both drives.
+        #[arg(long)]
+        disc: Option<PathBuf>,
+        /// The BIOS ROM that loads the two, when they are programs and no ROMs themselves.
+        #[arg(long)]
+        bios: Option<PathBuf>,
+        /// Buttons held in both, as `ras run` takes them. Repeatable.
+        #[arg(long)]
+        pad: Vec<String>,
+        /// A function that reads a clock, which no two builds find at the same time (`<name>`, or
+        /// `<name>:<n>` for its first calls only, where a wait reads the same clock): its result is
+        /// made the same in both. Repeatable.
+        #[arg(long)]
+        same: Vec<String>,
+        /// Stop after this many differences of arguments and results.
+        #[arg(long, default_value_t = 12)]
+        most: usize,
+        /// Hold the RAM of the two against each other at this call or return, and end there.
+        #[arg(long)]
+        ram: Option<u64>,
+        /// Hold all the RAM of the two against each other at every call of these functions, which the
+        /// program's main loop calls once a round (by commas), and tell who stored what differs.
+        #[arg(long)]
+        ram_each: Option<String>,
+        /// Tell every store to this word of the RAM too (hexadecimal; more than once for more).
+        #[arg(long, requires = "ram_each")]
+        watch: Vec<String>,
+        /// Call a function in both as a pass ends: `<pass>:<function>:<argument>`.
+        #[arg(long, requires = "ram_each")]
+        call: Vec<String>,
+        /// Keep the memory cards of the two in `original` and `rebuilt` here.
+        #[arg(long)]
+        files: Option<PathBuf>,
+        /// Put the frames of the two as pictures into `original` and `rebuilt` here.
+        #[arg(long)]
+        frame_dir: Option<PathBuf>,
+    },
+    /// Writes the C of a PlayStation program (its executable, its disc or a BIOS ROM) for the
+    /// console's own compiler: ordinary functions, which built again take the old ones' places.
+    /// `functions.txt` beside it lists every function, with why it is kept if it is.
+    Decompile {
+        pe: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// The entries a run found (what `--entries` of a port writes): functions nothing in the
+        /// program names.
+        #[arg(long)]
+        entries: Option<PathBuf>,
+    },
+    /// Makes the C of a program's functions into what somebody would write: values where they are
+    /// used, the structures of a file of what is known, a source for each part.
+    Refine {
+        /// The directory of the C, with its `bios.h`.
+        from: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// The structures, variables, functions and sources that are known.
+        #[arg(long)]
+        known: Option<PathBuf>,
+        /// The functions that are not to have everything done to them: `<name> <level>` a line, 0
+        /// to 4.
+        #[arg(long)]
+        levels: Option<PathBuf>,
+        /// The image of the program, for the texts its functions name.
+        #[arg(long)]
+        image: Option<PathBuf>,
     },
     /// The program through the IR interpreter: what it prints goes to stdout, its exit code is
     /// the command's. The lift traps and the faults of the machine stop the run with a message
@@ -841,8 +944,55 @@ fn command() -> anyhow::Result<()> {
         Command::Riscv { program, ll, port, no_build, run, limit } => {
             machines::machine(&program, &machines::Options { ll, port, no_build, run, limit })
         }
-        Command::Port { pe, out, name, no_build, quiet, with, entries, loaded } => {
-            port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded })
+        Command::Port { pe, out, name, no_build, quiet, with, entries, loaded, kernel_c } => {
+            port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded, kernel_c })
+        }
+        Command::Decompile { pe, out, entries } => {
+            let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
+            real_c::decompile(&load(&pe, sigs)?, &out, &entries)
+        }
+        Command::Refine { from, out, known, levels, image } => refine::refine(&refine::Options { from, out, known, levels, image }),
+        Command::Disc { disc, program, out } => {
+            println!("{}", disc_with::write(&disc, &program, &out)?.display());
+            Ok(())
+        }
+        Command::Shadow {
+            original,
+            rebuilt,
+            functions,
+            places,
+            frames,
+            disc,
+            bios,
+            pad,
+            same,
+            most,
+            ram,
+            ram_each,
+            watch,
+            call,
+            files,
+            frame_dir,
+        } => {
+            let alike = shadow::shadow(&shadow::Options {
+                original,
+                rebuilt,
+                functions,
+                places,
+                frames,
+                disc,
+                bios,
+                pad,
+                same,
+                most,
+                ram,
+                ram_each,
+                watch,
+                call,
+                files,
+                frame_dir,
+            })?;
+            std::process::exit(i32::from(!alike))
         }
         Command::Run {
             pe,

@@ -493,6 +493,7 @@ pub mod stats {
 }
 
 pub mod loaded;
+pub mod shadow;
 
 /// What a run of the processor is the run of.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -725,6 +726,9 @@ impl<'a> Runtime<'a> {
     /// lifted function only while the RAM holds the bytes it was lifted from; other code there
     /// is the processor's.
     pub(super) fn psx_lifted(&mut self, vm: &mut Vm<'_>, target: u64) -> Result<Option<u64>, Stop> {
+        if shadow::on() {
+            return Ok(None);
+        }
         let physical = target & 0x1fff_ffff;
         let at = match target >> 29 {
             0 | 4 | 5 if physical < 0x80_0000 => 0x8000_0000 | (physical & 0x1f_ffff),
@@ -1172,6 +1176,22 @@ impl<'a> Runtime<'a> {
                     (cpu.pc, cpu.next) = (target, target.wrapping_add(4));
                 }
             }
+            if shadow::on() && !slot {
+                // The load in the slot of a call or a return has landed for the one that reads it.
+                let mut r = cpu.r;
+                if let Some((n, value)) = cpu.load {
+                    r[n] = value;
+                }
+                let was = r;
+                shadow::at(vm, cpu.pc, &mut r);
+                // A result made the same, or the return address of a call put in between.
+                for n in [2, 31] {
+                    if r[n] != was[n] {
+                        cpu.r[n] = r[n];
+                        cpu.load = cpu.load.filter(|&(to, _)| to != n);
+                    }
+                }
+            }
             let current = cpu.pc;
             if kernel && matches!(current & 0x1fff_ffff, 0xa0 | 0xb0) {
                 self.psx_tty(vm, &cpu.r, current & 0xff)?;
@@ -1394,7 +1414,8 @@ impl<'a> Runtime<'a> {
         let entry = exe.entry();
         self.r3000_flush(vm, state, cpu)?;
         match vm.name_at(entry).map(str::to_owned) {
-            Some(name) if matches!(vm.symbol_at(entry), Some(Symbol::Function(_))) => {
+            // A machine another is held against runs on its processor alone.
+            Some(name) if !shadow::on() && matches!(vm.symbol_at(entry), Some(Symbol::Function(_))) => {
                 vm.call_named(self, &name, vec![Value::Int(u128::from(state))])?;
             }
             _ => {
@@ -1515,6 +1536,9 @@ impl<'a> Runtime<'a> {
         let processor = self.processor()?;
         let index = processor.exceptions.len();
         processor.exceptions.push(Taken { returns, sp });
+        if shadow::on() {
+            shadow::exception(code, address);
+        }
         let mut result = self.r3000_run(vm, state, vector, Frame::Handler(index));
         // A handler that leaves through a jump buffer (its kernel's way out of an interrupt) is
         // still this exception's handler where the buffer was filled: it goes on there, in this
@@ -1528,6 +1552,9 @@ impl<'a> Runtime<'a> {
             }
             let target = processor.returned;
             result = self.r3000_run(vm, state, target, Frame::Handler(index));
+        }
+        if shadow::on() {
+            shadow::over();
         }
         let processor = self.processor()?;
         processor.exceptions.truncate(index);
@@ -1752,6 +1779,13 @@ impl<'a> Runtime<'a> {
         let simm = i32::from(word as u16 as i16).cast_unsigned();
         let address = s.wrapping_add(simm);
         let at = u64::from(address);
+        // Beside another machine, each store is told.
+        let sp = cpu.r[29];
+        let tell = |at: u32, size: u32, value: u32| {
+            if shadow::on() {
+                shadow::store(at, size, value, current, sp);
+            }
+        };
         // An access of the instruction to memory: over a kernel, one nothing answers is the
         // processor's bus error.
         macro_rules! bus {
@@ -1979,11 +2013,13 @@ impl<'a> Runtime<'a> {
                 self.psx_drive(at, t);
                 vm.memory.program = true;
                 bus!(vm.memory.write_u8(at, t as u8));
+                tell(address, 0, t & 0xff);
             }
             41 => {
                 self.psx_drive(at, t);
                 vm.memory.program = true;
                 bus!(vm.memory.write_u16(at, t as u16));
+                tell(address, 1, t & 0xffff);
             }
             42 | 46 => {
                 let memory = bus!(vm.memory.read_u32(at & !3));
@@ -1998,10 +2034,12 @@ impl<'a> Runtime<'a> {
                 };
                 vm.memory.program = true;
                 bus!(vm.memory.write_u32(at & !3, value));
+                tell(address & !3, 2, value);
             }
             43 => {
                 vm.memory.program = true;
                 bus!(vm.memory.write_u32(at, t));
+                tell(address, 2, t);
             }
             50 => {
                 let value = bus!(vm.memory.read_u32(at));
@@ -2011,6 +2049,7 @@ impl<'a> Runtime<'a> {
                 let value = self.gte_data(vm, rt as u32)?;
                 vm.memory.program = true;
                 bus!(vm.memory.write_u32(at, value));
+                tell(address, 2, value);
             }
             _ => self.r3000_raise(vm, state, cpu, RESERVED, current, in_slot)?,
         }

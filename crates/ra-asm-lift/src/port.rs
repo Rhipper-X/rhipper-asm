@@ -570,6 +570,11 @@ pub fn import_library(port: &std::path::Path) -> std::path::PathBuf {
     port.with_extension("lib")
 }
 
+/// The sources a `PlayStation` ROM's own code is written to where a port keeps it as C: the kernel
+/// it copies to RAM, the code that runs in the ROM, and the shell. They are for reading and
+/// stepping through, and are compiled so.
+pub const BIOS_C: [&str; 3] = ["kernel.c", "rom.c", "shell.c"];
+
 /// A compile of a port or of a program for one, with clang: the parts of its module
 /// ([`split`]), each `<module>.ll` or `<module>-<n>.ll`, beside one another, and its C, linked.
 pub struct Build<'a> {
@@ -618,7 +623,6 @@ impl Build<'_> {
 
     /// Compiles the sources and links them.
     pub fn run(&self) -> anyhow::Result<()> {
-        let object = |source: &str| format!("{}.obj", source.replace('.', "-"));
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..Self::jobs().min(self.sources.len()))
@@ -627,7 +631,12 @@ impl Build<'_> {
                         loop {
                             let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(source) = self.sources.get(number) else { break };
-                            let mut arguments: Vec<std::ffi::OsString> = vec!["-O2".into(), "-c".into()];
+                            let mut arguments: Vec<std::ffi::OsString> = vec!["-c".into()];
+                            if BIOS_C.contains(&source.as_str()) {
+                                arguments.extend(["-O0".into(), "-g".into(), "-fno-builtin".into()]);
+                            } else {
+                                arguments.push("-O2".into());
+                            }
                             arguments.push(if source.ends_with(".c") { "-std=c23" } else { "-Wno-override-module" }.into());
                             arguments.extend([source.into(), "-o".into(), object(source).into()]);
                             self.clang(&arguments)?;
@@ -644,13 +653,24 @@ impl Build<'_> {
         if self.dll {
             arguments.push("-shared".into());
         }
+        if self.sources.iter().any(|source| BIOS_C.contains(&source.as_str())) {
+            arguments.push("-g".into());
+        }
         arguments.extend(["-o".into(), self.output.clone().into()]);
         let linked = self.clang(&arguments);
-        for source in &self.sources {
-            let _ = std::fs::remove_file(self.dir.join(object(source)));
+        // A port with its kernel as C keeps them, for `build.cmd` to compile only that again.
+        if !self.sources.iter().any(|source| BIOS_C.contains(&source.as_str())) {
+            for source in &self.sources {
+                let _ = std::fs::remove_file(self.dir.join(object(source)));
+            }
         }
         linked
     }
+}
+
+/// The object a source of a port compiles to.
+pub fn object(source: &str) -> String {
+    format!("{}.obj", source.replace('.', "-"))
 }
 
 /// The types of the tables, the run's entries and the accessors.

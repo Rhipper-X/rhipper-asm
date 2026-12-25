@@ -977,7 +977,6 @@ pub(crate) fn emit_loaded(
     let facts = entries.map(|path| entry_facts(image, path)).transpose()?.unwrap_or_default();
     let mut program = ra_asm_analysis::analyze_with(image, &facts);
     let (annotations, _) = project.map(|root| crate::annotations::annotate(root, &mut program)).unwrap_or_default();
-    let taken: HashSet<String> = program.functions.values().map(|f| f.name.clone()).collect();
     let range = |i: &Image| i.image_base()..i.image_base() + u64::from(i.size_of_image());
     for record in &recorder.records {
         let name = record.name();
@@ -991,60 +990,102 @@ pub(crate) fn emit_loaded(
         // The record runs over the kernel the program runs over: the one the port answers, unless
         // the program's own is code too.
         loaded.image.loaded = image.psx_kernel();
-        let mut analysis = ra_asm_analysis::analyze_with(
-            &loaded.image,
-            &ra_asm_analysis::Facts {
-                input: ra_asm_analysis::facts::Input::of(&loaded.image, &[]),
-                residual: loaded.entries.clone(),
-                ..ra_asm_analysis::Facts::default()
-            },
+        let beside = Beside { image: &loaded.image, entries: &loaded.entries, name: &name };
+        emit_beside(image, &program, &beside, &annotations, language, &out.join(&name), quiet, x87)?;
+    }
+    Ok(())
+}
+
+/// Code that runs beside a program, over it in the console's memory: code it loaded, or a program
+/// its ROM keeps for RAM.
+struct Beside<'a> {
+    image: &'a Image,
+    /// The entries known besides those the analysis finds.
+    entries: &'a [u64],
+    name: &'a str,
+}
+
+/// Writes `beside` as source of its own in `dir`: its calls into `image`, whose analysis is
+/// `program`, are calls of the program's functions by name, declared and not defined.
+#[allow(clippy::too_many_arguments)]
+fn emit_beside(
+    image: &Image,
+    program: &ra_asm_analysis::Analysis<'_>,
+    beside: &Beside<'_>,
+    annotations: &BTreeMap<u64, Annotation>,
+    language: &str,
+    dir: &Path,
+    quiet: bool,
+    x87: ra_asm_lift::X87Unit,
+) -> Result<()> {
+    let taken: HashSet<String> = program.functions.values().map(|f| f.name.clone()).collect();
+    let mut analysis = ra_asm_analysis::analyze_with(
+        beside.image,
+        &ra_asm_analysis::Facts {
+            input: ra_asm_analysis::facts::Input::of(beside.image, &[]),
+            residual: beside.entries.to_vec(),
+            ..ra_asm_analysis::Facts::default()
+        },
+    );
+    // A name the program has (its `entry`) is the program's: the record's takes its address.
+    for f in analysis.functions.values_mut() {
+        if taken.contains(&f.name) {
+            f.name = format!("{}_{:08x}", f.name, beside.image.image_base());
+        }
+    }
+    let companions = [Companion { image, analysis: program }];
+    let mut lifted =
+        ra_asm_lift::lift_frozen_with(beside.image, &analysis, &companions, ra_asm_lift::LiftOptions { standalone: true, x87 });
+    // The program is the port's, which starts it: the record's source does not.
+    lifted.attach.clear();
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Abi);
+    let mut signatures = ra_asm_lift::raise::raise_frozen(&mut lifted.module, &lifted.roots, options);
+    lifted.apply_names(&analysis, Some(&mut signatures));
+    lifted.apply_names(program, Some(&mut signatures));
+    // The program's functions are declared with the types the raise gave them: the record's
+    // calls name them, and the program's port defines them.
+    let theirs: HashSet<String> = program.ported().filter_map(|f| lifted.functions.get(&f.entry).cloned()).collect();
+    ra_asm_lift::raise::thaw(&mut lifted.module);
+    let (declared, kept): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut lifted.module.functions).into_iter().partition(|f| theirs.contains(&f.name));
+    lifted.module.functions = kept;
+    for f in declared {
+        lifted.module.declare(ra_asm_ir::Declaration { name: f.name, ty: f.ty, conv: f.conv, attrs: Vec::new() });
+    }
+    let name = beside.name;
+    let options = Options { lang: language, package: name, trace: false, hand: &[], annotations, checked: false, with: &[] };
+    let mut translation = translate(beside.image, &analysis, &mut lifted, &signatures, &options)?;
+    let header = ra_asm_lift::image_header(beside.image, &analysis, &lifted, Some(&signatures));
+    let bytes = translation.format_and_write(dir)?;
+    std::fs::write(dir.join("image.h"), header)?;
+    std::fs::write(dir.join("functions.json"), translation.table())?;
+    if !quiet {
+        eprintln!(
+            "{name}: {} functions, {bytes} bytes of {language} in {} files -> {}",
+            translation.functions.len(),
+            translation.files.len(),
+            dir.display()
         );
-        // A name the program has (its `entry`) is the program's: the record's takes its address.
-        for f in analysis.functions.values_mut() {
-            if taken.contains(&f.name) {
-                f.name = format!("{}_{:08x}", f.name, record.start);
-            }
+        let warnings = analysis.warnings.iter().chain(&lifted.warnings).chain(&translation.warnings);
+        for w in warnings {
+            eprintln!("warning: {name}: {w}");
         }
-        let companions = [Companion { image, analysis: &program }];
-        let mut lifted =
-            ra_asm_lift::lift_frozen_with(&loaded.image, &analysis, &companions, ra_asm_lift::LiftOptions { standalone: true, x87 });
-        // The program is the port's, which starts it: the record's source does not.
-        lifted.attach.clear();
-        let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Abi);
-        let mut signatures = ra_asm_lift::raise::raise_frozen(&mut lifted.module, &lifted.roots, options);
-        lifted.apply_names(&analysis, Some(&mut signatures));
-        lifted.apply_names(&program, Some(&mut signatures));
-        // The program's functions are declared with the types the raise gave them: the record's
-        // calls name them, and the program's port defines them.
-        let theirs: HashSet<String> = program.ported().filter_map(|f| lifted.functions.get(&f.entry).cloned()).collect();
-        ra_asm_lift::raise::thaw(&mut lifted.module);
-        let (declared, kept): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut lifted.module.functions).into_iter().partition(|f| theirs.contains(&f.name));
-        lifted.module.functions = kept;
-        for f in declared {
-            lifted.module.declare(ra_asm_ir::Declaration { name: f.name, ty: f.ty, conv: f.conv, attrs: Vec::new() });
-        }
-        let package = name.clone();
-        let options =
-            Options { lang: language, package: &package, trace: false, hand: &[], annotations: &annotations, checked: false, with: &[] };
-        let mut translation = translate(&loaded.image, &analysis, &mut lifted, &signatures, &options)?;
-        let header = ra_asm_lift::image_header(&loaded.image, &analysis, &lifted, Some(&signatures));
-        let dir = out.join(&name);
-        let bytes = translation.format_and_write(&dir)?;
-        std::fs::write(dir.join("image.h"), header)?;
-        std::fs::write(dir.join("functions.json"), translation.table())?;
-        if !quiet {
-            eprintln!(
-                "{name}: {} functions, {bytes} bytes of {language} in {} files -> {}",
-                translation.functions.len(),
-                translation.files.len(),
-                dir.display()
-            );
-            let warnings = analysis.warnings.iter().chain(&lifted.warnings).chain(&translation.warnings);
-            for w in warnings {
-                eprintln!("warning: {name}: {w}");
-            }
-        }
+    }
+    Ok(())
+}
+
+/// Writes the programs a console's ROM keeps for RAM (a PlayStation BIOS's kernel and its shell),
+/// each as source of its own under `out`, named by the address it runs at.
+fn emit_parts(image: &Image, language: &str, out: &Path, quiet: bool, x87: ra_asm_lift::X87Unit) -> Result<()> {
+    let parts = image.psx_bios_parts()?;
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let program = ra_asm_analysis::analyze(image);
+    for part in &parts {
+        let name = format!("{:08x}", part.image_base());
+        let beside = Beside { image: part, entries: &[], name: &name };
+        emit_beside(image, &program, &beside, &BTreeMap::new(), language, &out.join(&name), quiet, x87)?;
     }
     Ok(())
 }
@@ -1178,6 +1219,9 @@ pub(crate) fn emit(
         for w in &warnings {
             eprintln!("warning: {w}");
         }
+    }
+    if let Some(dir) = out {
+        staged("ram", || emit_parts(image, language, &dir.join("ram"), quiet, x87))?;
     }
     if let (Some(records), Some(dir)) = (loaded, out) {
         staged("loaded", || emit_loaded(image, records, language, &dir.join("loaded"), quiet, x87, project, entries))?;

@@ -32,6 +32,8 @@ pub(crate) struct Options {
     /// The directory a port's run recorded the code its program loaded into (`--entries`'s
     /// `<stem>-loaded`): each record is one more program of the port.
     pub loaded: Option<PathBuf>,
+    /// Write the kernel the ROM keeps in RAM as C, compiled with debug information in place of its IR.
+    pub kernel_c: bool,
 }
 
 /// Where the run's library is: the directory `RA_PORT_LIBRARY` names, else beside this
@@ -50,6 +52,26 @@ fn library_dir() -> Result<PathBuf> {
         );
     }
     Ok(dir)
+}
+
+/// The functions a ROM built from sources is known to have: the addresses its build left, a line
+/// each, in the file of the ROM's name that ends in `.functions`. None of a ROM that is a dump.
+fn own_entries(image: &Image) -> Result<Vec<u64>> {
+    let Some(path) = image.path.as_ref().map(|path| path.with_extension("functions")).filter(|path| path.is_file()) else {
+        return Ok(Vec::new());
+    };
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read the functions at {}", path.display()))?;
+    let address = |line: &str| line.split_whitespace().next().and_then(|word| u64::from_str_radix(word.trim_start_matches("0x"), 16).ok());
+    Ok(text.lines().filter_map(address).collect())
+}
+
+/// The addresses of a file of entries, a line each, that are functions: not those a run saw a jump
+/// through a register come to in the middle of one.
+pub(crate) fn functions_of(path: &Path) -> Result<Vec<u64>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read the entries at {}", path.display()))?;
+    let lines = text.lines().map(|line| line.split_whitespace().collect::<Vec<_>>());
+    let functions = lines.filter(|words| words.get(2) != Some(&"jump"));
+    Ok(functions.filter_map(|words| u64::from_str_radix(words.first()?.trim_start_matches("0x"), 16).ok()).collect())
 }
 
 /// Writes the port of `image` into `out` and builds it.
@@ -117,7 +139,8 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
             loaded.push(program);
         }
     }
-    let mut whole = ra_asm_lift::Whole::lift_with(image, &loaded, lift, level)?;
+    let own = own_entries(image)?;
+    let mut whole = ra_asm_lift::Whole::lift_rom_with(image, &own, &loaded, lift, level)?;
     if !options.quiet {
         for w in &whole.warnings {
             eprintln!("warning: {w}");
@@ -131,6 +154,13 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
     // What the run reads of the lift, of the module it interprets: before the module is made
     // ready for the compiler.
     write("tables.bin", &ra_asm_lift::port::tables(&whole.lifted))?;
+    let bios = if options.kernel_c {
+        let bios = crate::kernel_c::Bios::of(image)?;
+        crate::kernel_c::plain(&mut whole.lifted.module, |at| bios.source(at).is_some());
+        Some(bios)
+    } else {
+        None
+    };
     ra_asm_lift::port::nativize(&mut whole.lifted.module);
     write("port.c", ra_asm_lift::port::source(&whole.lifted).as_bytes())?;
     // The parts of an earlier build of more of them go.
@@ -141,6 +171,21 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
         }
     }
     let functions = whole.lifted.functions.len();
+    let mut readable = Vec::new();
+    if let Some(bios) = &bios {
+        write("kernel.h", crate::kernel_c::HEADER.as_bytes())?;
+        for (name, source) in crate::kernel_c::take(&mut whole.lifted.module, bios) {
+            // Somebody may have worked on the last one: it is kept beside the new one.
+            let path = out.join(name);
+            if std::fs::read(&path).is_ok_and(|old| old != source.as_bytes()) {
+                let kept = path.with_extension("old.c");
+                std::fs::rename(&path, &kept).with_context(|| format!("cannot keep the last {name} as {}", kept.display()))?;
+                eprintln!("ra: the last {name} is now {}", kept.display());
+            }
+            write(name, source.as_bytes())?;
+            readable.push(name.to_owned());
+        }
+    }
     let parts = ra_asm_lift::port::split(std::mem::take(&mut whole.lifted.module), PARTS);
     let mut sources = Vec::new();
     for (n, part) in parts.into_iter().enumerate() {
@@ -149,6 +194,7 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
         sources.push(name);
     }
     sources.push("port.c".to_owned());
+    sources.extend(readable.iter().cloned());
     write("image.bin", image.file())?;
     let library = library_dir()?;
     for name in [LIBRARY, IMPORT_LIBRARY] {
@@ -157,7 +203,23 @@ pub(crate) fn port(image: &Image, out: &Path, options: &Options) -> Result<()> {
     let name =
         options.name.clone().or_else(|| out.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "port".to_owned());
     let exe = format!("{name}.exe");
-    let command = format!("clang -O2 -std=c23 -Wno-override-module {} {IMPORT_LIBRARY} -o {exe}", sources.join(" "));
+    let mut command = format!("clang -O2 -std=c23 -Wno-override-module {} {IMPORT_LIBRARY} -o {exe}", sources.join(" "));
+    if bios.is_some() {
+        // The BIOS's C is for reading and stepping through, and only it is compiled again: all
+        // of it, or the sources named.
+        let objects: Vec<String> = sources.iter().map(|source| ra_asm_lift::port::object(source)).collect();
+        command = format!(
+            "cd /d \"%~dp0\"\r\nset sources=%*\r\nif \"%~1\"==\"\" set sources={}\r\n\
+             for %%f in (%sources%) do clang -O0 -g -fno-builtin -std=c23 -c %%f -o %%~nf-c.obj || exit /b 1\r\n\
+             clang -g {} {IMPORT_LIBRARY} -o {exe}",
+            readable.join(" "),
+            objects.join(" "),
+        );
+        // Windows gives a program a debugger starts a heap that checks itself at every use, and
+        // the start of a port takes minutes on it.
+        let debug = format!("@echo off\r\nset _NO_DEBUG_HEAP=1\r\ncd /d \"%~dp0\"\r\nlldb -o \"b ExceptionHandler\" -- {exe} %*\r\n");
+        write("debug.cmd", debug.as_bytes())?;
+    }
     write("build.cmd", format!("@echo off\r\n{command}\r\n").as_bytes())?;
     if options.no_build {
         return Ok(());

@@ -228,11 +228,16 @@ impl Loaded {
     }
 
     fn facts(&self) -> ra_asm_analysis::Facts {
-        ra_asm_analysis::Facts {
-            input: ra_asm_analysis::facts::Input::of(&self.image, &[]),
-            residual: self.entries.clone(),
-            ..ra_asm_analysis::Facts::default()
-        }
+        entered(&self.image, &self.entries)
+    }
+}
+
+/// The facts of an image that has functions at those of `entries` that are in its code.
+fn entered(image: &Image, entries: &[u64]) -> ra_asm_analysis::Facts {
+    ra_asm_analysis::Facts {
+        input: ra_asm_analysis::facts::Input::of(image, &[]),
+        residual: entries.iter().copied().filter(|at| at % 4 == 0 && image.is_code(*at)).collect(),
+        ..ra_asm_analysis::Facts::default()
     }
 }
 
@@ -250,10 +255,15 @@ pub struct Companion<'a> {
 /// the other images': a name two images share (`entry`, a thunk's) takes its image's stem, so the
 /// one module defines each once.
 pub fn analyze_companions<'a>(analysis: &Analysis<'_>, with: &'a [Image]) -> Vec<Analysis<'a>> {
+    analyze_companions_at(analysis, with, &[])
+}
+
+/// [`analyze_companions`] of images that have functions at `entries`.
+fn analyze_companions_at<'a>(analysis: &Analysis<'_>, with: &'a [Image], entries: &[u64]) -> Vec<Analysis<'a>> {
     let mut taken: HashSet<String> = analysis.functions.values().map(|f| f.name.clone()).collect();
     let mut analyses = Vec::with_capacity(with.len());
     for image in with {
-        let mut analysis = ra_asm_analysis::analyze(image);
+        let mut analysis = ra_asm_analysis::analyze_with(image, &entered(image, entries));
         let stem = image.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "with".to_owned(), |s| s.to_string_lossy().into_owned());
         for f in analysis.functions.values_mut() {
             if !taken.insert(f.name.clone()) {
@@ -323,7 +333,19 @@ impl Whole {
     /// a run recorded are each under a [`DISPLACED`] tag of their own, beside the others' at the
     /// same addresses.
     pub fn lift_with(image: &Image, loaded: &[Loaded], options: LiftOptions, level: RaiseLevel) -> anyhow::Result<Self> {
-        let analysis = ra_asm_analysis::analyze(image);
+        Self::lift_rom_with(image, &[], loaded, options, level)
+    }
+
+    /// [`Self::lift_with`] of a ROM that is known to have functions at `entries`, in itself or in
+    /// the programs it keeps for RAM: what built it can say so where nothing in it does.
+    pub fn lift_rom_with(
+        image: &Image,
+        entries: &[u64],
+        loaded: &[Loaded],
+        options: LiftOptions,
+        level: RaiseLevel,
+    ) -> anyhow::Result<Self> {
+        let analysis = ra_asm_analysis::analyze_with(image, &entered(image, entries));
         let range = |i: &Image| i.image_base()..i.image_base() + u64::from(i.size_of_image());
         let overlap = |a: &Image, b: &Image| range(a).start < range(b).end && range(b).start < range(a).end;
         let parts = image.psx_bios_parts()?;
@@ -346,11 +368,11 @@ impl Whole {
             .iter()
             .map(|&(image, program)| match program {
                 Some(program) => ra_asm_analysis::analyze_with(image, &program.facts()),
-                None => ra_asm_analysis::analyze(image),
+                None => ra_asm_analysis::analyze_with(image, &entered(image, entries)),
             })
             .collect();
         let tags: Vec<u64> = (1..=under.len() as u64).map(|n| DISPLACED * n).collect();
-        let mut part_analyses = analyze_companions(&analysis, &parts);
+        let mut part_analyses = analyze_companions_at(&analysis, &parts, entries);
         let mut taken: HashSet<String> =
             analysis.functions.values().chain(part_analyses.iter().flat_map(|a| a.functions.values())).map(|f| f.name.clone()).collect();
         for program in &loaded {

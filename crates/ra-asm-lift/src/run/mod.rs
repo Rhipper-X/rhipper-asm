@@ -34,6 +34,7 @@ use crate::raise::abi::{Kind, Signature};
 pub use console::{Console, Native};
 use host::Runtime;
 pub use r3000::loaded as loaded_code;
+pub use r3000::shadow;
 pub use r3000::stats as processor_stats;
 pub use ra_asm_platform::host::Capture;
 pub use ra_asm_platform::profile::{
@@ -705,7 +706,9 @@ fn enter(
             vm.memory.write_u64(state + 28 * 8, gp)?;
         }
         if image.psx_bios.is_some() {
-            runtime.psx_boot(vm, state, Some(&name), entry as u32)?;
+            // A machine another is held against runs on its processor alone.
+            let lifted = (!shadow::on()).then_some(name.as_str());
+            runtime.psx_boot(vm, state, lifted, entry as u32)?;
         } else {
             vm.call_named(runtime, &name, vec![Value::Int(u128::from(state))])?;
         }
