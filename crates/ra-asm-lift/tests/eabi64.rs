@@ -199,6 +199,30 @@ fn a_temporary_lasts_over_a_call_that_leaves_it_alone() {
     assert_eq!(returned, Some(ra_asm_ir::Operand::Int(42)));
 }
 
+/// A callee through a pointer leaves the stack as it was, whoever it is: a function that keeps a
+/// register's 128 bits over one still knows its frame, and takes no block of its caller's stack.
+#[test]
+fn a_call_through_a_pointer_leaves_the_stack_alone() {
+    let sq = |rt, at| i(0x1f, SP, rt, at);
+    let lq = |rt, at| i(0x1e, SP, rt, at);
+    let through = vec![
+        addiu(SP, SP, -48),
+        sq(S0, 32),
+        or(S0, A0, 0),
+        sd(RA, 16),
+        jalr(A1),
+        addiu(A0, SP, 0),
+        or(V0, S0, 0),
+        ld(RA, 16),
+        lq(S0, 32),
+        JR_RA,
+        addiu(SP, SP, 48),
+    ];
+    let program = raised(&[(AT, calls(SECOND)), (SECOND, through)]);
+    let signature = &program.signatures[&program.function(SECOND).name];
+    assert!(!signature.variadic, "{signature:?}");
+}
+
 /// A function that nothing in the program calls, between two that are, is found: another program
 /// of the disc may call it by its address.
 #[test]
@@ -208,4 +232,15 @@ fn a_function_nothing_calls_is_found_in_the_gap() {
     let between = AT + 0x20;
     let program = raised(&[(AT, calls(THIRD)), (between, answer(1)), (THIRD, answer(2))]);
     assert!(program.found.contains(&between), "{between:#x} was not found");
+}
+
+/// The middle of an interrupt's handler, where it changes to a stack of its own in two halves, is
+/// no function: compiled as one it would change registers the handler has yet to save.
+#[test]
+fn a_change_of_stacks_is_no_function() {
+    let lui_sp = i(0x0f, 0, SP, 0x20);
+    let at = AT + 0x20;
+    let answer = vec![addiu(V0, A0, 2), JR_RA, r(V0, A1, V0, 0, 0x21)];
+    let program = raised(&[(AT, calls(THIRD)), (at - 4, vec![lui_sp, addiu(SP, SP, -64), JR_RA, 0]), (THIRD, answer)]);
+    assert!(!program.found.contains(&at), "{at:#x} was found");
 }

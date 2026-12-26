@@ -622,7 +622,10 @@ fn analyze_with(
                                     };
                                     match pops {
                                         Some(pops) => regs[sp] = regs[sp].map(|k| k + pushed + pops),
-                                        None if target.is_64() || plain => regs[sp] = regs[sp].map(|k| k + pushed),
+                                        // A callee pops arguments only where the call pushed its
+                                        // return address: a machine with a link register has no
+                                        // `ret N`, and the caller's frame is as it was.
+                                        None if target.is_64() || plain || pushed == 0 => regs[sp] = regs[sp].map(|k| k + pushed),
                                         None => {
                                             to_call |= regs[sp].is_some();
                                             regs[sp] = None;

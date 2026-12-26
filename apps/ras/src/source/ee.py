@@ -173,6 +173,9 @@ class Elf:
                     self.sections[name], self.sizes[name] = h[3], h[5]
                     if h[1] == 0x70000006:  # .reginfo, whose last word is $gp
                         self.gp, = struct.unpack_from('<I', data, h[4] + 20)
+        else:
+            # A program without a section table is one section without a name.
+            _, _, self.sections[''], _, _, self.sizes[''], *_ = self.segments[0]
 
     def offset(self, at):
         for _, offset, start, _, size, *_ in self.segments:
@@ -217,7 +220,8 @@ def upper_halves(body, params):
     now = re.sub(r'\buint8_t \*\w+ = state \+ \d+;', ';', text)
     for name, n in at.items():
         now = re.sub(rf'\b{name}\b', f'state + {n}', now)
-    arguments = 0 if params == 'void' else params.count(',') + 1
+    # The floats have registers of their own.
+    arguments = 0 if params == 'void' else sum(not p.lstrip().startswith('float ') for p in params.split(','))
     reads = [int(n) - 5 for n in re.findall(r'RA_U64\(state \+ (\d+)\)', now)]
     if re.search(r'RA_U64\(state \+ \d+\) = ', now) or any(4 <= n < 4 + arguments for n in reads):
         return body
@@ -470,11 +474,13 @@ def build(directory, path, out, only=None):
         at = int(f['addr'], 16)
         if at in lists:
             kept.setdefault(name, 'it takes any number of arguments')
-        elif stack[name][1][0] -{*range(16, 24), 30, 31} and lists & set(targets(elf, at, f['size'])):
+        elif stack[name][1][0] - {*range(16, 24), 30, 31} and lists & set(targets(elf, at, f['size'])):
             kept.setdefault(name, 'it passes arguments on the stack to one that takes any number')
     # A function that still names the machine's state takes or leaves something in the upper half of a
     # register, which C has no way to say: it stays, and so does who calls it and whom it calls.
-    calls, quad = {}, set()
+    # So do a function with a result in `$v0` and another in `$v1`, which the C has as the halves of
+    # one, and who calls it.
+    calls, quad, pairs = {}, set(), set()
     for name, (file, start, end, params) in found.items():
         lines = files[file]
         lines[start + 1:end] = upper_halves(lines[start + 1:end], params)
@@ -482,6 +488,11 @@ def build(directory, path, out, only=None):
         calls[name] = {c for c in re.findall(r'\b([A-Za-z_]\w*)\(', body) if c in found}
         if re.search(r'\bstate\b', body):
             quad.add(name)
+        if re.search(r'return \(.* & 4294967295ull\) \| \(.* << 32ull\);', body):
+            pairs.add(name)
+    for name, called in calls.items():
+        if name in pairs or called & pairs:
+            kept.setdefault(name, 'it has two results, or calls one that has')
     for name in quad:
         kept.setdefault(name, 'it takes or leaves a quadword in a register')
         file, start, end, _ = found[name]
@@ -591,8 +602,10 @@ def build(directory, path, out, only=None):
     address = {name: int(f['addr'], 16) for name, f in functions.items()}
     base = {}
     for name in set(re.findall(r'\bsec_\w+', ' '.join(s for r in refs.values() for s in r))):
-        if name[4:] in elf.sections:
-            base[name] = elf.sections[name[4:]]
+        # A large one's bytes and its structure are a union, `sec_<name>_storage`.
+        section = name[4:] if name[4:] in elf.sections else name[4:].removesuffix('_storage')
+        if section in elf.sections:
+            base[name] = elf.sections[section]
     base_of = lambda s: s in base or s in address
 
     def closure(name, seen):

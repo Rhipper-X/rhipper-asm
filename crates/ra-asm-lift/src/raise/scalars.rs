@@ -243,7 +243,9 @@ pub fn fields(f: &mut Function) {
             if entry == Some(n) {
                 read_state(f, &locals, &geps, &types, false, &mut out);
             }
-            let call = matches!(&i.inst, Inst::Call { callee, .. } if !matches!(callee, Callee::Direct(name) if name.starts_with("llvm.")));
+            // The runtime's own functions, the FPU's arithmetic among them, have no state to change.
+            let call = matches!(&i.inst, Inst::Call { callee, .. }
+                if !matches!(callee, Callee::Direct(name) if name.starts_with("llvm.") || name.starts_with("ra_")));
             out.push(i);
             if call {
                 read_state(f, &locals, &geps, &types, true, &mut out);

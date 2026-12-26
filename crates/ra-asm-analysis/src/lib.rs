@@ -1122,9 +1122,10 @@ impl<'a> State<'a> {
     /// data that is an address in the middle of a function would cut that function in two.
     fn begins_there(&self, va: u64) -> bool {
         let word = |at: u64| self.image.u32(at).ok();
-        // addiu, daddiu $sp, $sp, -n
+        // addiu, daddiu $sp, $sp, -n; after a `lui $sp` it is the other half of the address of a
+        // stack, which an interrupt's handler changes to in its middle.
         if word(va).is_some_and(|w| matches!(w >> 16, 0x27bd | 0x67bd) && w & 0x8000 != 0) {
-            return true;
+            return word(va - 4).is_none_or(|w| w >> 16 != 0x3c1d);
         }
         // A word that is the address of code begins a table of them, not a function.
         if word(va).is_some_and(|w| w % 4 == 0 && self.image.is_code(u64::from(w))) {
@@ -1136,12 +1137,13 @@ impl<'a> State<'a> {
         }
         // The slot may be one of the `nop`s, or the word before them.
         let ends = |w: u32| {
-            // `jr $ra`, `eret`, and `j`, a call at the end of a function; a `b` or the jump of a switch
+            // `jr $ra` and `j`, a call at the end of a function; a `b` or the jump of a switch
             // ends a case as often, in the middle of its function.
-            w == 0x03e0_0008 || w == 0x4200_0018 || w >> 26 == 2
+            w == 0x03e0_0008 || w >> 26 == 2
         };
         let near = [at.wrapping_sub(4), at.wrapping_sub(8)];
-        word(va - 4).is_none() || near.into_iter().any(|at| word(at).is_some_and(ends))
+        // An `eret` has no slot: what is after it is no part of what is before.
+        word(va - 4).is_none() || word(at.wrapping_sub(4)) == Some(0x4200_0018) || near.into_iter().any(|at| word(at).is_some_and(ends))
     }
 
     fn seed(&mut self, va: u64, origin: Origin) {
