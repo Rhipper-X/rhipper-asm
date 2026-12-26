@@ -635,6 +635,18 @@ impl Watch {
     pub fn page(&self, at: u32) -> bool {
         self.pages[at as usize >> 12]
     }
+
+    /// The pages whose code was written over. No code is left on them, so they are not watched any
+    /// more: data may be where it was.
+    fn take(&mut self) -> Vec<u32> {
+        let written = std::mem::take(&mut self.written);
+        for &page in &written {
+            let page = page as usize;
+            self.pages[page] = false;
+            self.words[page << 4..(page + 1) << 4].fill(0);
+        }
+        written
+    }
 }
 
 struct Installed {
@@ -811,7 +823,7 @@ impl Native {
     /// Takes out the code with words on the pages that were written: what is still in memory comes
     /// back where the run next comes to it.
     fn written<C: Core>(&mut self, hardware: &mut Hardware) {
-        let written = std::mem::take(&mut C::watch(hardware).written);
+        let written = C::watch(hardware).take();
         let gone: Vec<u32> =
             self.installed.iter().filter(|(_, i)| i.pages.iter().any(|page| written.contains(page))).map(|(at, _)| *at).collect();
         self.remove(&gone);
@@ -876,5 +888,9 @@ mod tests {
         assert!(watch.written.is_empty());
         watch.write(0x1002, 1);
         assert_eq!(watch.written, [1]);
+        // What comes there next is data until there is code again.
+        assert_eq!(watch.take(), [1]);
+        watch.write(0x1000, 4);
+        assert!(watch.written.is_empty());
     }
 }
