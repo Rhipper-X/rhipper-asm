@@ -135,6 +135,8 @@ pub struct Hardware {
     d_control: u32,
     d_enable: u32,
     d_watch: u32,
+    /// What the scratchpad's channels take and leave out of memory in turn.
+    d_leaves: u32,
     dma: [Channel; 10],
     timers: [Timer; 4],
     /// The registers both processors see: a word each way, flags each way, the control.
@@ -218,6 +220,7 @@ impl Machine {
                 d_control: 0,
                 d_enable: 0x1201,
                 d_watch: 0,
+                d_leaves: 0,
                 dma: [Channel::default(); 10],
                 timers: [Timer::default(); 4],
                 shared: [0; 8],
@@ -583,10 +586,16 @@ iop channel {n}: {:x?}",
     /// and the next tag's place. Whether it is the last.
     fn follow(&mut self, n: usize) -> bool {
         let at = self.dma[n].tag;
+        // The scratchpad's own chain has its tags there, each before its data: where that goes.
+        let at = if n == FROM_SCRATCHPAD { self.inside(n) } else { at };
         let [head, address, ..] = self.words(at);
         let channel = &mut self.dma[n];
         channel.quadwords = head & 0xffff;
         channel.control = channel.control & 0xffff | head & 0xffff_0000;
+        if n == FROM_SCRATCHPAD {
+            channel.address = address;
+            return head >> 28 & 7 == 7 || head >> 31 != 0 && channel.control & 1 << 7 != 0;
+        }
         let after = at.wrapping_add(16);
         let past = after.wrapping_add(16 * channel.quadwords);
         channel.address = after;
@@ -748,7 +757,14 @@ iop channel {n}: {:x?}",
 
     /// Notes whether what channel `n` is about to move is its last.
     fn ready(&mut self, n: usize) {
-        self.dma[n].last = n == FROM_SCRATCHPAD || self.dma[n].starts_last();
+        self.dma[n].last = self.dma[n].starts_last();
+    }
+
+    /// The next quadword of the scratchpad for channel `n`, as an address of the DMA's.
+    fn inside(&mut self, n: usize) -> u32 {
+        let at = self.dma[n].scratchpad;
+        self.dma[n].scratchpad = (at + 16) & 0x3ff0;
+        1 << 31 | at
     }
 
     /// Runs channel `n`, from its start or from where its data was held up.
@@ -789,11 +805,15 @@ iop channel {n}: {:x?}",
                         self.third.feed(u64::from(a) | u64::from(b) << 32, u64::from(c) | u64::from(d) << 32, &mut self.gs);
                     }
                     FROM_SCRATCHPAD | TO_SCRATCHPAD => {
-                        let inside = 1 << 31 | self.dma[n].scratchpad;
-                        self.dma[n].scratchpad = (self.dma[n].scratchpad + 16) & 0x3ff0;
+                        let inside = self.inside(n);
                         let (from, to) = if n == FROM_SCRATCHPAD { (inside, address) } else { (address, inside) };
                         let words = self.words(from);
                         self.set_words(to, words);
+                        // Some quadwords of memory, and then some it leaves out.
+                        let (out, some) = (self.d_leaves & 0xff, self.d_leaves >> 16 & 0xff);
+                        if self.dma[n].control >> 2 & 3 == 2 && some != 0 && (count - left) % some == 0 {
+                            self.dma[n].address = self.dma[n].address.wrapping_add(16 * out);
+                        }
                     }
                     _ => {}
                 }
@@ -807,10 +827,16 @@ iop channel {n}: {:x?}",
             }
             let tag = self.dma[n].tag;
             self.dma[n].last = self.follow(n);
-            // The tag's upper half goes along where the channel says so.
-            if n < 2 && self.dma[n].control & 0x40 != 0 {
+            // The tag goes along where the channel says so: its upper half to a vector unit, and all
+            // of it to the scratchpad.
+            if self.dma[n].control & 0x40 != 0 && matches!(n, 0 | 1 | TO_SCRATCHPAD) {
                 let words = self.words(tag);
-                self.feed(n == 1, &words[2..]);
+                if n == TO_SCRATCHPAD {
+                    let to = self.inside(n);
+                    self.set_words(to, words);
+                } else {
+                    self.feed(n == 1, &words[2..]);
+                }
             }
         }
         if n == GIF {
@@ -1043,6 +1069,7 @@ iop channel {n}: {:x?}",
             0x1000_e000 => self.d_control,
             0x1000_e010 => self.d_stat,
             0x1000_e020 => self.d_watch,
+            0x1000_e030 => self.d_leaves,
             0x1000_f520 => self.d_enable,
             0x1000_f000 => self.i_stat,
             0x1000_f010 => self.i_mask,
@@ -1152,6 +1179,7 @@ iop channel {n}: {:x?}",
             }
             0x1000_e010 => self.d_stat = (self.d_stat & !(value & 0xffff)) ^ value & 0xffff_0000,
             0x1000_e020 => self.d_watch = value,
+            0x1000_e030 => self.d_leaves = value,
             // A one acknowledges a line, and turns a mask over.
             0x1000_f000 => self.i_stat &= !value,
             0x1000_f010 => self.i_mask ^= value & 0x7fff,
@@ -1504,6 +1532,37 @@ mod tests {
         hardware.write32(0x1000_b420, 0x80);
         hardware.write32(0x1000_b400, 0x105);
         assert_eq!(hardware.read32(0x1000_b400), 0x105);
+    }
+
+    #[test]
+    fn the_scratchpads_channels_take_tags_along_and_leave_parts_out() {
+        let mut hardware = Machine::new(Vec::new()).hardware;
+        hardware.write32(0x1000_e000, 1);
+        for n in 0..64 {
+            hardware.write32(0x2000 + 4 * n, n);
+        }
+        // The first word of a quadword of the scratchpad.
+        let there = |hardware: &mut Hardware, at: u32| hardware.words(1 << 31 | at)[0];
+        // `ref` of two quadwords and the end, their tags along.
+        hardware.write32(0x1000, 0x3000_0002);
+        hardware.write32(0x1004, 0x2000);
+        hardware.write32(0x1010, 0x7000_0000);
+        hardware.write32(0x1000_d430, 0x1000);
+        hardware.write32(0x1000_d400, 0x145);
+        assert_eq!([0, 0x10, 0x20, 0x30].map(|at| there(&mut hardware, at)), [0x3000_0002, 0, 4, 0x7000_0000]);
+        // The other way by a chain in the scratchpad: its last tag there, with the two after it.
+        hardware.set_words(1 << 31, [0x7000_0002, 0x3000, 0, 0]);
+        hardware.advance(TURN);
+        hardware.write32(0x1000_d000, 0x104);
+        assert_eq!([0x3000, 0x3010, 0x3020].map(|at| hardware.read32(at)), [0, 4, 0]);
+        // One quadword of every three.
+        hardware.advance(TURN);
+        hardware.write32(0x1000_e030, 0x0001_0002);
+        hardware.write32(0x1000_d480, 0x100);
+        hardware.write32(0x1000_d410, 0x2000);
+        hardware.write32(0x1000_d420, 3);
+        hardware.write32(0x1000_d400, 0x109);
+        assert_eq!([0x100, 0x110, 0x120].map(|at| there(&mut hardware, at)), [0, 12, 24]);
     }
 
     #[test]
