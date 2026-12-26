@@ -1,0 +1,724 @@
+<title>Rhipper Asm Machine Coverage</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;600;800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: the dashboard's Blood Moon console. A moon-lit header, then a coverage matrix, then one deep panel per CPU family, then the engine and the road. */
+:root {
+  --bg: rgb(23 7 9); --deep: rgb(16 5 7); --panel: rgb(38 14 18); --raised: rgb(48 18 23);
+  --rule: rgb(75 34 40); --dim: rgb(140 91 98); --text: rgb(233 213 211); --accent: rgb(230 57 53);
+  --err: rgb(255 138 122); --warn: rgb(210 153 34); --warn-t: rgb(242 204 96); --debug: rgb(57 197 207);
+  --trace: rgb(188 140 255); --ok: rgb(63 185 80); --sel: rgb(120 30 34); --hover: rgb(70 26 31);
+  --moon-a: rgb(255 215 208); --moon-b: rgb(229 115 115); --moon-c: rgb(120 20 26);
+  --l0: rgb(30 11 14); --l1: rgb(72 28 34); --l2: rgb(120 40 46); --l3: rgb(176 62 52); --l4: rgb(230 96 70); --l5: rgb(255 170 140);
+  --f-display: "Oxanium", "Bahnschrift", "Segoe UI", sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) {
+  --bg: rgb(250 246 243); --deep: rgb(255 252 250); --panel: rgb(242 235 231); --raised: rgb(255 255 255);
+  --rule: rgb(214 200 196); --dim: rgb(138 112 116); --text: rgb(44 24 28); --accent: rgb(200 40 46);
+  --err: rgb(190 40 30); --warn: rgb(196 128 10); --warn-t: rgb(160 104 0); --debug: rgb(0 130 142);
+  --trace: rgb(112 70 200); --ok: rgb(28 140 52); --sel: rgb(250 208 204); --hover: rgb(244 224 220);
+  --moon-a: rgb(255 236 230); --moon-b: rgb(214 80 80); --moon-c: rgb(150 30 36);
+  --l0: rgb(240 230 226); --l1: rgb(244 212 206); --l2: rgb(236 170 160); --l3: rgb(222 118 104); --l4: rgb(200 60 54); --l5: rgb(140 20 30);
+  color-scheme: light } }
+:root[data-theme="light"] {
+  --bg: rgb(250 246 243); --deep: rgb(255 252 250); --panel: rgb(242 235 231); --raised: rgb(255 255 255);
+  --rule: rgb(214 200 196); --dim: rgb(138 112 116); --text: rgb(44 24 28); --accent: rgb(200 40 46);
+  --err: rgb(190 40 30); --warn: rgb(196 128 10); --warn-t: rgb(160 104 0); --debug: rgb(0 130 142);
+  --trace: rgb(112 70 200); --ok: rgb(28 140 52); --sel: rgb(250 208 204); --hover: rgb(244 224 220);
+  --moon-a: rgb(255 236 230); --moon-b: rgb(214 80 80); --moon-c: rgb(150 30 36);
+  --l0: rgb(240 230 226); --l1: rgb(244 212 206); --l2: rgb(236 170 160); --l3: rgb(222 118 104); --l4: rgb(200 60 54); --l5: rgb(140 20 30);
+  color-scheme: light }
+
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--text); font: 15px/1.55 var(--f-body); padding-inline: 16px; padding-block: 0 64px }
+.wrap { max-width: 1240px; margin-inline: auto; display: grid; gap: 40px }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; letter-spacing: .01em }
+h2 { font-size: 1.55rem; font-weight: 600 }
+h3 { font-size: 1.15rem; font-weight: 600 }
+p { margin: 0; max-width: 68ch }
+.mono, td.n, .num { font-family: var(--f-mono); font-variant-numeric: tabular-nums }
+.eyebrow { font: 600 .72rem/1 var(--f-mono); text-transform: uppercase; letter-spacing: .14em; color: var(--dim) }
+.dim { color: var(--dim) }
+a { color: var(--accent) }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+
+/* top bar, like the window's */
+.bar { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: var(--deep); border-bottom: 1px solid var(--rule);
+  margin-inline: -16px; padding: 10px 16px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font: 500 .82rem var(--f-mono) }
+.bar .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim) }
+.bar .proj { color: var(--text); font-weight: 600 }
+.bar nav { display: flex; gap: 4px; flex-wrap: wrap; margin-left: auto }
+.bar nav a { color: var(--dim); text-decoration: none; padding: 3px 8px; border-radius: 4px }
+.bar nav a:hover { background: var(--hover); color: var(--text) }
+
+/* hero */
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 32px; align-items: center; padding-top: 36px }
+.hero h1 { font-size: clamp(2.2rem, 6vw, 4.2rem); font-weight: 800; line-height: .98; text-transform: uppercase }
+.hero h1 span { color: var(--accent) }
+.hero p { margin-top: 14px; color: var(--dim); font-size: 1.02rem }
+.moon { width: clamp(120px, 20vw, 210px); aspect-ratio: 1; max-width: 100%; border-radius: 50%; position: relative;
+  background: radial-gradient(circle at 36% 32%, var(--moon-a) 0%, var(--moon-b) 34%, var(--moon-c) 78%, var(--deep) 100%);
+  box-shadow: 0 0 60px 6px color-mix(in srgb, var(--accent) 35%, transparent), inset -18px -14px 40px rgb(0 0 0 / .45) }
+.moon::after { content: ""; position: absolute; inset: 0; border-radius: 50%;
+  background: radial-gradient(circle at 62% 58%, rgb(0 0 0 / .18) 0 9%, transparent 10%), radial-gradient(circle at 40% 70%, rgb(0 0 0 / .14) 0 6%, transparent 7%), radial-gradient(circle at 70% 30%, rgb(0 0 0 / .12) 0 5%, transparent 6%) }
+@media (prefers-reduced-motion: no-preference) { .moon { animation: glow 6s ease-in-out infinite alternate } }
+@keyframes glow { to { box-shadow: 0 0 90px 14px color-mix(in srgb, var(--accent) 45%, transparent), inset -18px -14px 40px rgb(0 0 0 / .45) } }
+
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: 8px; overflow: hidden }
+.kpi { background: var(--panel); padding: 14px 16px; display: grid; gap: 4px }
+.kpi b { font: 600 1.7rem/1.1 var(--f-display) }
+.kpi b small { font-size: .9rem; color: var(--dim); font-weight: 400 }
+.kpi span { font-size: .8rem; color: var(--dim) }
+
+section { display: grid; gap: 16px; scroll-margin-top: 60px }
+.head { display: grid; gap: 6px }
+.panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 18px }
+
+/* level legend + cells */
+.legend { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: .8rem; color: var(--dim) }
+.legend i { display: inline-block; width: 14px; height: 14px; border-radius: 3px; vertical-align: -2px; margin-right: 6px; border: 1px solid var(--rule) }
+.L0 { background: var(--l0) } .L1 { background: var(--l1) } .L2 { background: var(--l2) } .L3 { background: var(--l3) } .L4 { background: var(--l4) } .L5 { background: var(--l5) }
+
+/* matrix */
+.scroll { overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; background: var(--panel) }
+table { border-collapse: collapse; width: 100%; font-size: .85rem }
+.matrix { min-width: 860px }
+.matrix th, .matrix td { padding: 6px 8px; border-bottom: 1px solid var(--rule); text-align: left }
+.matrix thead th { font: 600 .7rem var(--f-mono); text-transform: uppercase; letter-spacing: .08em; color: var(--dim); background: var(--deep); position: sticky; top: 0 }
+.matrix td.cell { width: 76px; padding: 4px }
+.matrix td.cell div { height: 24px; border-radius: 3px; display: grid; place-items: center; font: 600 .7rem var(--f-mono); color: var(--text) }
+.matrix td.cell .L4, .matrix td.cell .L5 { color: rgb(30 6 8) }
+.matrix tr.fam td { background: var(--raised); font: 600 .78rem var(--f-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent) }
+.matrix td.plat b { font-weight: 600 }
+.matrix td.plat small { display: block; color: var(--dim); font-size: .74rem }
+.matrix td.score { width: 120px }
+.blk { font: 600 .66rem var(--f-mono); color: var(--err); border: 1px solid var(--err); border-radius: 3px; padding: 0 4px; margin-left: 6px; vertical-align: 1px }
+
+/* bars */
+.meter { height: 8px; background: var(--l0); border-radius: 4px; overflow: hidden; border: 1px solid var(--rule) }
+.meter i { display: block; height: 100%; background: linear-gradient(90deg, var(--l3), var(--accent)) }
+.rank { display: grid; gap: 10px }
+.rank .row { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr) 54px; gap: 12px; align-items: center }
+.rank .row .meter { height: 16px }
+.rank .row span:last-child { text-align: right }
+
+/* family panels */
+.fams { display: grid; gap: 22px }
+.fam { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 22px; background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 20px; border-top: 3px solid var(--fc, var(--accent)) }
+.fam > * { min-width: 0 }
+.fam .side { display: grid; gap: 14px; align-content: start }
+.fam .tag { font: 600 .72rem var(--f-mono); color: var(--fc); letter-spacing: .1em; text-transform: uppercase }
+.fam h3 { font-size: 1.45rem }
+.fam .big { font: 800 2.6rem/1 var(--f-display); color: var(--fc) }
+.fam .big small { font-size: .95rem; color: var(--dim); font-weight: 400 }
+.radar { width: 100%; max-width: 280px; aspect-ratio: 1 }
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px }
+.fact { background: var(--deep); border: 1px solid var(--rule); border-radius: 6px; padding: 8px 10px; display: grid; gap: 2px }
+.fact b { font: 600 1.05rem var(--f-mono) }
+.fact span { font-size: .74rem; color: var(--dim) }
+.plats { display: grid; gap: 6px }
+.plat { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 8px 10px; background: var(--deep); border: 1px solid var(--rule); border-radius: 6px }
+.plat .strip { display: grid; grid-template-columns: repeat(8, 14px); gap: 3px }
+.plat .strip i { height: 14px; border-radius: 2px; border: 1px solid var(--rule) }
+.plat small { grid-column: 1 / -1; color: var(--dim); font-size: .78rem }
+.cards { display: grid; gap: 6px }
+.stack { display: flex; height: 18px; border-radius: 4px; overflow: hidden; border: 1px solid var(--rule); background: var(--l0) }
+.stack i { display: block; height: 100% }
+.s-acc { background: var(--ok) } .s-def { background: var(--l2) } .s-blk { background: var(--err) } .s-rev { background: var(--warn) } .s-env { background: repeating-linear-gradient(45deg, var(--l1) 0 6px, var(--l0) 6px 12px) }
+.keys { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: .76rem; color: var(--dim) }
+.keys i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px }
+.list { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: .84rem }
+.list li { display: grid; grid-template-columns: 54px minmax(0, 1fr) auto; gap: 8px; align-items: baseline }
+.list li .id { font-family: var(--f-mono); color: var(--dim) }
+.pill { font: 600 .66rem var(--f-mono); text-transform: uppercase; letter-spacing: .06em; padding: 1px 6px; border-radius: 10px; border: 1px solid currentColor }
+.p-acc { color: var(--ok) } .p-def { color: var(--dim) } .p-blk { color: var(--err) } .p-env { color: var(--trace) }
+.note { font-size: .86rem; color: var(--text); border-left: 2px solid var(--fc, var(--accent)); padding-left: 10px }
+
+/* charts */
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 18px }
+.grid2 > * { min-width: 0 }
+.hbars { display: grid; gap: 7px }
+.hbars .r { display: grid; grid-template-columns: 130px minmax(0, 1fr) 70px; gap: 10px; align-items: center; font-size: .8rem }
+.hbars .r .t { height: 14px; background: var(--l0); border-radius: 3px; overflow: hidden }
+.hbars .r .t i { display: block; height: 100% }
+.hbars .r span:last-child { text-align: right; font-family: var(--f-mono) }
+.hbars .r span:first-child { font-family: var(--f-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+svg text { fill: var(--dim); font: 11px var(--f-mono) }
+svg .lbl { fill: var(--text) }
+.fixt { min-width: 640px }
+.fixt th, .fixt td { padding: 6px 8px; border-bottom: 1px solid var(--rule); text-align: center }
+.fixt th:first-child, .fixt td:first-child { text-align: left }
+.fixt thead th { font: 600 .7rem var(--f-mono); text-transform: uppercase; letter-spacing: .06em; color: var(--dim); background: var(--deep) }
+.yes { color: var(--ok); font-weight: 600 } .no { color: var(--rule) }
+
+.road { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px }
+.phase { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 12px; display: grid; gap: 6px; align-content: start }
+.phase .eyebrow { color: var(--accent) }
+.phase b { font-family: var(--f-display); font-size: 1rem }
+.phase p { font-size: .8rem; color: var(--dim) }
+.chips { display: flex; flex-wrap: wrap; gap: 4px }
+.chip { font: 500 .68rem var(--f-mono); padding: 1px 6px; border-radius: 3px; background: var(--deep); border: 1px solid var(--rule); color: var(--text) }
+.method { font-size: .86rem; color: var(--dim); display: grid; gap: 8px }
+.method li { margin-bottom: 4px }
+
+@media (max-width: 860px) {
+  .fam { grid-template-columns: 1fr }
+  .radar { max-width: 240px; justify-self: center }
+  .hero { grid-template-columns: 1fr }
+  .moon { justify-self: start; order: -1 }
+  .rank .row { grid-template-columns: minmax(0, 130px) minmax(0, 1fr) 46px }
+  .hbars .r { grid-template-columns: 96px minmax(0, 1fr) 56px }
+}
+</style>
+
+<div class="bar">
+  <span class="dot" title="idle"></span><span class="proj">rhipper-asm</span>
+  <span class="dim">main @ <span id="head">?</span> · <span id="date">?</span> · rebuilt on every push</span>
+  <nav aria-label="Sections">
+    <a href="#matrix">Matrix</a><a href="#consoles">Consoles</a><a href="#families">Families</a><a href="#engine">Engine</a><a href="#road">Road</a><a href="#method">Method</a>
+  </nav>
+</div>
+
+<div class="wrap">
+  <header class="hero">
+    <div>
+      <div class="eyebrow">Rhipper Asm · coverage report</div>
+      <h1>Every machine,<br><span>by its CPU</span></h1><!-- and the machines that are no CPU: Java's -->
+      <p>How far each processor family and each console or platform on it gets through asm's pipeline: from reading the container to a C port that runs and checks itself against the original. Measured from the code, the fixtures and the roadmap at <span class="mono" id="head2">?</span>.</p>
+    </div>
+    <div class="moon" role="img" aria-label="A blood moon"></div>
+  </header>
+
+  <div class="kpis" id="kpis"></div>
+
+  <section id="families-rank">
+    <div class="head">
+      <div class="eyebrow">At a glance</div>
+      <h2>Coverage by CPU family</h2>
+      <p class="dim">Each family's score is its best platform's average across the eight stages, out of 5. Families below 1.5 exist only as roadmap sections or cards so far.</p>
+    </div>
+    <div class="panel rank" id="rank"></div>
+  </section>
+
+  <section id="matrix">
+    <div class="head">
+      <div class="eyebrow">The matrix</div>
+      <h2>Every platform, every stage</h2>
+      <p class="dim">Rows are platforms grouped by CPU. Columns are the stages a program passes through on its way to a port.</p>
+    </div>
+    <div class="legend" id="legend"></div>
+    <div class="scroll"><table class="matrix" id="mx"></table></div>
+  </section>
+
+  <section id="consoles">
+    <div class="head">
+      <div class="eyebrow">The scoreboard</div>
+      <h2>Each console's machine, against the PlayStation's</h2>
+      <p class="dim">The matrix's Runtime column, taken apart. A console's program is half machine: rows are the consoles with a platform runtime, columns are the parts of the machine every console has. All of them answer through one boundary and one memory map description, so a part built for one console is the pattern for the next.</p>
+    </div>
+    <div class="scroll"><table class="matrix" id="cs"></table></div>
+    <p class="dim" style="font-size:.82rem">5: a committed fixture or a real program crosses the part end to end and its picture or output is checked. 4: the part works and is tested at its registers or calls. 3: part of it is there. 0: not there. n/a: the console has no such part. Lines, tests and fixtures are counted from <span class="mono">crates/ra-asm-platform</span> and <span class="mono">testdata</span>.</p>
+  </section>
+
+  <section id="families">
+    <div class="head">
+      <div class="eyebrow">In depth</div>
+      <h2>The families</h2>
+      <p class="dim">One panel per CPU family. The radar shows the family's best level at each stage. Under each platform, the eight boxes follow the matrix's column order.</p>
+    </div>
+    <div class="fams" id="fams"></div>
+  </section>
+
+  <section id="engine">
+    <div class="head">
+      <div class="eyebrow">The engine</div>
+      <h2>What the coverage stands on</h2>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h3>Rust lines by crate</h3><p class="dim" style="margin:4px 0 12px">Source and tests together. The ARM decoders are thin because the ARM64 decoder wraps <span class="mono">yaxpeax-arm</span>. x86 wraps <span class="mono">iced-x86</span>.</p><div class="hbars" id="loc"></div></div>
+      <div class="panel"><h3>Tests by crate</h3><p class="dim" style="margin:4px 0 12px">The count of <span class="mono">#[test]</span> functions: <span id="ntests">?</span> in all. The instruction oracle runs x86 forms on the host CPU.</p><div class="hbars" id="tests"></div></div>
+      <div class="panel"><h3>Instruction forms the lifts name</h3><p class="dim" style="margin:4px 0 12px">The distinct decoder opcodes each lift handles. Each architecture is counted its own way, so these are scale, not exact parity.</p><div class="hbars" id="forms"></div></div>
+      <div class="panel"><h3>Boundary knowledge</h3><p class="dim" style="margin:4px 0 12px">What asm knows about the platform a program of an operating system calls into. Win32 is the only full one. A console's boundary is its platform runtime, beside this panel.</p><div class="hbars" id="boundary"></div></div>
+      <div class="panel"><h3>Console runtimes</h3><p class="dim" style="margin:4px 0 12px">The lines of each console's machine in <span class="mono">ra-asm-platform</span>, and of what the consoles share: the host, the clock, the rasterizer, the scan-out, the disc, the pad.</p><div class="hbars" id="runtimes"></div></div>
+    </div>
+    <div class="panel">
+      <h3>Committed fixtures: container × machine</h3>
+      <p class="dim" style="margin:4px 0 12px">The binaries in <span class="mono">testdata/bin</span>, with the <span id="ngolden">?</span> golden outputs in <span class="mono">testdata/expected</span>. Each one checks that a ported program prints what the original printed.</p>
+      <div class="scroll" style="border:0"><table class="fixt" id="fixt"></table></div>
+    </div>
+  </section>
+
+  <section id="road">
+    <div class="head">
+      <div class="eyebrow">The road</div>
+      <h2>Cards, phases and pace</h2>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h3>Every card by state</h3><p class="dim" style="margin:4px 0 8px"><span id="ncards">?</span> tasks across <span class="mono">rhipper.md</span> and <span class="mono">rhipper.done.md</span>. Phases 4–11 are sections, not cards yet.</p><svg id="donut" viewBox="0 0 320 200" role="img" aria-label="Cards by state"></svg></div>
+      <div class="panel"><h3>Complexity: done and open</h3><p class="dim" style="margin:4px 0 8px">Accepted and open cards at each complexity rating, c1 to c5.</p><svg id="cx" viewBox="0 0 420 210" role="img" aria-label="Cards by complexity"></svg></div>
+      <div class="panel"><h3>Machine cards by family</h3><p class="dim" style="margin:4px 0 12px">Cards that name a specific machine. The hatched width marks endgame sections that have no cards yet.</p><div id="famcards" class="hbars"></div></div>
+      <div class="panel"><h3>Commits per day</h3><p class="dim" style="margin:4px 0 8px"><span id="ncommits">?</span> commits on <span class="mono">main</span>; the last 30 days with commits.</p><svg id="pace" viewBox="0 0 420 210" role="img" aria-label="Commits per day"></svg></div>
+    </div>
+    <div class="road" id="phases"></div>
+  </section>
+
+  <section id="method">
+    <div class="head">
+      <div class="eyebrow">Method</div>
+      <h2>How the levels were set</h2>
+    </div>
+    <div class="panel method">
+      <ul>
+        <li><b>5 · verified</b>: committed fixtures pass through this stage and an oracle (objdump, the host CPU, the original program's output) agrees.</li>
+        <li><b>4 · working</b>: the code exists and is exercised by tests, but nothing outside asm checks the answer yet.</li>
+        <li><b>3 · partial</b>: the code exists for part of the stage, or only for a related target (for example the ARM64 decoder that the Switch would reuse).</li>
+        <li><b>2 · carded</b>: defined cards with acceptance criteria are on the roadmap. <span class="blk">blocked</span> marks cards waiting on a missing tool or a decision.</li>
+        <li><b>1 · envisioned</b>: an endgame section names it (phases 4–11), with no cards yet.</li>
+        <li><b>0</b>: nothing yet.</li>
+      </ul>
+      <p>Line, test and card counts are measured. Levels are judged from those counts plus the accepted cards' acceptance criteria, so treat them as ±1. The "retail" column means one commercial program from your own copy, carried from boot to its title screen (card 100, §422). The PlayStation has reached it; no other platform has.</p>
+      <p>The consoles' scoreboard uses the same six levels for the parts of a console's machine. A 5 there is a part a committed fixture or a real program crosses end to end with its picture or output checked; a 4 is a part tested at its registers or calls alone.</p>
+    </div>
+  </section>
+</div>
+
+<script>
+const STAGES = ["Container", "Decode", "Lift", "Raise · ABI", "Emit C", "Verified", "Runtime", "Retail"];
+const STAGE_TIPS = ["the image format is read", "bytes become instructions", "instructions become IR", "registers become variables, calls get prototypes", "C (and C++ / Rust) is written", "an oracle agrees with the port", "the platform the program calls into is provided", "a commercial program reaches its title screen"];
+const LEVELS = ["none", "envisioned", "carded", "partial", "working", "verified"];
+
+const FAMILIES = [
+  { id: "x86", name: "x86 · IA-32 and x86-64", tag: "shipped", color: "var(--accent)",
+    blurb: "The home machine. Every stage up to a running port works on 32-bit and 64-bit Windows programs, with the x87 at its full 80 bits, SEH and C++ exceptions, TLS, MSVC's CRT shapes and UPX-packed images. The original Xbox's XBE loads and its fixture prints \"hello from the xbox\".",
+    facts: [["{x86}", "x86 opcodes in the lift"], ["{x87}", "x87 opcodes"], ["{win32}", "Win32 prototype and name lines"], ["{pe_x86}", "PE fixtures"], ["4", "XBE · ELF · Mach-O · PE"], ["iced-x86", "decoder"]],
+    scope: { milestones: [40, 214], ids: [92], sections: [420, 440] },
+    keyCards: [[41, "The 32-bit lift", "acc"], [58, "The x87 unit at 80 bits", "acc"], [56, "Visual Studio 2010 builds: a statically linked CRT", "acc"], [92, "The original Xbox: XBE", "acc"], [267, "Packed programs: card 53 in four", "def"], [256, "The Win32 boundary as a file", "def"], [440, "x86 beyond Windows: DOS, the Xbox's kernel, Linux, macOS", "env"]],
+    platforms: [
+      { n: "Windows x86 (PE32)", s: [5, 5, 5, 4, 4, 5, 4, 2], d: "18 fixtures; the instruction oracle runs on the host CPU; driver.c and rhipper.h provide the Win32 host" },
+      { n: "Windows x64 (PE32+)", s: [5, 5, 5, 4, 4, 5, 4, 2], d: "19 fixtures including PDB, C++ throw and SEH; the -O1 control build" },
+      { n: "Original Xbox (XBE)", s: [5, 5, 4, 3, 3, 4, 1, 1], d: "xbe.rs is 743 lines with 237 lines of tests; the fixture's port prints its expected output; the kernel exports and a platform runtime are §440" },
+      { n: "Linux x86-64 (ELF)", s: [4, 5, 5, 3, 3, 4, 2, 0], d: "hello_linux64 with a golden output. A static program that makes its system calls itself lifts them to the runtime, which answers write and exit: x64sys (syscall) and its 32-bit build x86sys (int 0x80) print, lifted, what they print run as they are under Linux, and the 32-bit one's port through the C backend does too. The 64-bit one's port does not: the raise takes a 64-bit function's parameters from the Windows convention's registers, not System V's. A switch of position-independent 32-bit code, which finds its table by the address a call leaves, does not resolve; the libc boundary is §440" },
+      { n: "macOS x86-64 (Mach-O)", s: [4, 5, 5, 3, 3, 3, 1, 0], d: "hello_macos_x64; macho.rs is 1 071 lines in ra-asm-format" },
+      { n: "DOS (real mode)", s: [1, 1, 1, 1, 1, 1, 1, 0], d: "Segments, real mode and DOS extenders as loaders: §440" },
+    ],
+    note: "Next for x86: card 214, \"The real program, proven\". It moves the port from the fixtures to a real XP-era game, with the Win32 boundary as a data file." },
+  { id: "arm", name: "ARM · AArch64, ARM32 and Thumb-2", tag: "lifting", color: "var(--warn-t)",
+    blurb: "64-bit ARM lifts and raises from PE, ELF and Mach-O, including NEON, Android .so libraries and Apple Silicon binaries. 32-bit ARM runs through a hand-written Thumb-2 decoder and lift. Neither lift has instruction vectors yet: cards 364–366 are next.",
+    facts: [["~{a64}", "AArch64 opcodes in the lift"], ["{a64_adapter}", "opcodes in the AArch64 adapter"], ["{thumb}", "Thumb-2 op groups"], ["{thumb_decoder_lines}", "Thumb-2 decoder lines"], ["{arm_fixtures}", "ARM fixtures"], ["yaxpeax", "AArch64 decoder"]],
+    scope: { milestones: [74], ids: [364, 365, 366], sections: [439, 441] },
+    keyCards: [[38, "ARM64 PE", "acc"], [75, "The ARM64 raise", "acc"], [76, "ARM64 ELF and Mach-O: Linux, Android, macOS", "acc"], [77, "NEON and the vector lift", "acc"], [78, "ARM32 and Thumb-2", "acc"], [365, "ARM64 vectors from qemu-aarch64-static", "def"], [439, "ARM before Thumb-2: the GBA, the DS, the 3DS", "env"], [441, "The phone, the Switch, the current consoles", "env"]],
+    platforms: [
+      { n: "Windows on ARM64 (PE)", s: [5, 4, 4, 4, 3, 3, 2, 0], d: "helloa64 and floata64; the raise is shared with ELF and Mach-O" },
+      { n: "Linux / Android AArch64 (ELF, .so)", s: [4, 4, 4, 4, 3, 4, 2, 0], d: "libmain_a64.so has a golden output; hello_linux_a64. A static program that makes its system calls itself (a64sys) lifts its svc to the runtime, which answers write and exit: it prints what it printed under qemu-aarch64 and ends with the same code" },
+      { n: "macOS / iOS arm64 (Mach-O)", s: [4, 4, 4, 3, 3, 3, 1, 0], d: "hello_macos_arm64; app packages are §441" },
+      { n: "ARM32 Thumb-2 (Linux ELF)", s: [4, 4, 4, 3, 4, 4, 2, 0], d: "The thumb32 fixture has a golden output. A Linux program's svc goes to the runtime by value, a word of its literal pool is the constant it is or the address of what it names, and a switch through a table in the code is a switch on its index, so the raised program stands without the image: thumb32, thumb1, and the arm1 and armthumb_stripped programs of ARM code and of both sets, port through the C backend, compile and print what they printed under qemu-arm. The floating-point program runs lifted in Thumb-2 as well (thumbfp): the VFP unit as Thumb writes it, the constants an instruction holds, and a return inside an IT block, which leaves under the block's condition. A program that passes floating-point arguments in the VFP unit's registers does not port: the raise does not know them" },
+      { n: "Nintendo Switch (NSO / NRO)", s: [3, 4, 4, 3, 3, 3, 2, 1], d: "The machine is lifted already. An NRO file is read by the header in its code's first bytes, its three segments mapped one after another and entered at the first word; the a64.nro fixture, a program that names nothing by address, lifts without a warning and runs, its svc a call of the system's kernel by the instruction's own number: a line for the debugger's log and the end of the process. No emulator of the console is here to hold the run to; an NSO's compressed segments, the relocations of a program that needs them, the system's services and the rest of the Horizon boundary are §441" },
+      { n: "Game Boy Advance (ARM7TDMI)", s: [3, 4, 4, 3, 3, 4, 2, 1], d: "The processor's code raises and ports to C as a Linux program of it does (the ARM32 row above): ARM code and a program of both sets print, compiled, what they printed under qemu-arm; a cartridge's own port, with the console's machine beside it, is not built.The Thumb half of the processor goes through the pipeline: the thumb1 fixture, a program built for ARMv4T in Thumb with its own divisions and wide multiply, lifts without a warning and prints, interpreted, what it printed under qemu-arm, ending with the same code; the return of that processor, a pop into a low register and a bx through it, is told for one, and a switch's jump through the table of bytes after it (add pc, r0) resolves to its cases. The ARM instruction set, which a cartridge starts in and keeps its interrupt handlers in, decodes to the same operations as Thumb (ra-asm-arm64's arm module: every one of the 406 assembled ARM cases reads as the kind its template names) and goes through the same lift: the arm1 fixture, the same program in ARM code with its conditional returns and its switch through a table of words, runs lifted to the same output and exit under qemu-arm. A program of both sets is followed across the change where its file's mapping symbols say which is which: the armthumb fixture, Thumb code entered through ARM code and calling ARM code through the linker's thunks, runs lifted to the same output. Without the symbols the decoder tells the sets apart as it follows the code, by the branches that change the set and the low bit of an address a thunk jumps through: the same program stripped runs lifted to the same output. A function reached only through a pointer in data is taken for the set of the code before it. A cartridge's ROM is read by its header and mapped where the console has it, with the console's two blocks of RAM: the gba.gba fixture, the same program behind a header and a start in ARM code, runs lifted, printing through the log an emulator keeps and ending by the BIOS's Stop; the BIOS's divide and square root are answered. No emulator of the console is here to hold it to, the console's video, sound, timers and interrupts are not modelled, and a program's data is not copied to RAM for it. The 1218 vectors of ARM code recorded under qemu-arm replay through the lift, register for register and flag for flag, all but mrs, which it does not have" },
+      { n: "Nintendo DS (ARM9 + ARM7)", s: [3, 4, 4, 2, 2, 3, 2, 1], d: "A cartridge's ROM is read by its header, which says where each processor's program is, where the console loads it and where it is entered; the image is the ARM9's, in main RAM. The nds.nds fixture, a program of ARM and Thumb code behind such a header, lifts without a warning and runs, printing through an emulator's log and ending by the BIOS's Halt; the BIOS's divide and square root are answered. The ARM and Thumb code are the sets whose vectors replay against qemu-arm. The ARM7's program is named and not lifted (§439), no emulator of the console is here to hold the run to, the secure area's encryption, the file system and the overlays of a retail cartridge are not read, and the console's hardware is not modelled" },
+      { n: "Nintendo 3DS (ARM11)", s: [3, 4, 4, 2, 2, 4, 2, 1], d: "A 3DSX file, a program made for the console's system, is read by its header and mapped where the system loads one; the armfp.3dsx fixture runs lifted, its svc a call of the system's kernel by the instruction's own number (a line for the debugger's log, the end of the process). The file's relocations are counted and not applied, so a program linked for another address is not placed; a retail title's containers (§439) and the system's services are not read, and no emulator of the console is here to hold the run to. The processor's code lifts: ARM and Thumb, whose vectors replay against qemu-arm, and the VFP unit, singles and doubles, the multiply-accumulates, the compares, the conversions and the loads and stores of its registers. The armfp fixture, a program of floating-point arithmetic built for ARMv6 with the unit's registers for arguments, lifts without a warning and prints, interpreted, what it printed under qemu-arm, ending with the same code. The unit's rounding modes and exception bits are not kept, and a multiply-accumulate is not fused (nor is the unit's own before VFPv4)" },
+    ],
+    note: "The ARM lifts were checked against outputs only, not instruction by instruction. Cards 364–366 add assembled cases and qemu vectors, so they get the same per-form proof x86 has." },
+  { id: "mips", name: "MIPS · R3000, R5900, Allegrex, VR4300", tag: "running", color: "var(--debug)",
+    blurb: "The first family built from a machine description instead of hand-written code: one table decodes and lifts the R3000, the R5900 with its MMI and the vector units, the Allegrex with its VFPU and the VR4300, in both byte orders. The PlayStation is the furthest console on the map: its BIOS ROM lifts whole and compiles as a port, and a commercial disc boots through it to its title sequence. The Nintendo 64 and the PSP run homebrew that draws, reads the controller and waits for the blank, on runtimes behind the same platform boundary.",
+    facts: [["{cards}", "cards on the roadmap"], ["{accepted}", "accepted"], ["{mips_lift_lines}", "lines in the MIPS lift"], ["{rt_psx}", "PlayStation runtime lines"], ["{rt_others}", "lines in the other consoles' runtimes"], ["{console_fixtures}", "console fixtures"]],
+    scope: { milestones: [79, 278], exclude: [364, 365, 366], sections: [414, 415, 416, 417, 418, 419, 434] },
+    keyCards: [[288, "A row, and a decoder built from rows", "def"], [297, "The harness and its MIPS trampoline", "def"], [313, "A MIPS program, from image to C (13 cards)", "def"], [335, "A PSX-EXE is an Image, with the memory map", "def"], [339, "The GTE's registers, as a sub-machine", "def"], [348, "The R5900 machine: 128-bit registers", "def"], [417, "The PlayStation 2: vector units", "env"], [434, "The PSP and the Nintendo 64", "env"]],
+    platforms: [
+      { n: "Linux MIPS (mipsel / mips ELF)", s: [5, 5, 5, 4, 4, 4, 3, 0], d: "control and hello in both byte orders on the scoreboard; objdump listings at four optimisation levels; the Linux system calls a freestanding program makes, in the interpreter" },
+      { n: "PlayStation (R3000A + GTE)", s: [5, 5, 5, 4, 3, 4, 5, 4], d: "PS-X EXE, BIOS ROM and disc images; the GPU, SPU, MDEC, CD-ROM, pads and memory cards in software; a ROM lifts whole and compiles as a port; a commercial disc reaches its title sequence and its demo" },
+      { n: "PlayStation 2 (EE R5900 · VU · IOP)", s: [5, 4, 4, 3, 3, 3, 3, 2], d: "EE ELF and IRX modules; MMI and the vector units' microcode lift; the GS in software and the EE kernel answered; the IOP, and with it pads, sound and files, is §418" },
+      { n: "Nintendo 64 (VR4300 + RSP)", s: [5, 4, 4, 3, 2, 3, 3, 1], d: "z64, v64 and n64 dumps; libdragon homebrew draws, takes the video interface's interrupt as the VR4300's exception and reads the controller through the PIF; the RSP and the RDP are cards 152 and §434" },
+      { n: "PSP (Allegrex + VFPU)", s: [5, 4, 4, 3, 2, 3, 3, 1], d: "PRX with its imports named by NID; the VFPU form by form; threads, the display, the controller and the sound channels answered; the graphics engine is §434" },
+    ],
+    note: "The table carried the second, third and fourth MIPS machines. The same holds a level up now: the Nintendo 64 and the PSP reached a drawn, controlled frame on the boundary the PlayStation's runtime fixed. The roadmap's cards for this family trail the code." },
+  { id: "ppc", name: "PowerPC · Gekko, Broadway, Xenon, Cell PPU", tag: "carded", color: "var(--trace)",
+    blurb: "One table is planned for the whole family: Gekko's and Broadway's paired singles, VMX and VMX128, and the Cell's PPU. DOL and REL for the GameCube and Wii have cards. The Xbox 360's XEX is blocked, and XEX and SELF are limited to images you have already decrypted.",
+    facts: [["{cards}", "cards on the roadmap"], ["{blocked}", "blocked"], ["4", "consoles named"], ["BE", "needs big-endian (cards 326–332)"], ["§435", "endgame section"]],
+    scope: { ids: [89, 149, 90, 91], sections: [435] },
+    keyCards: [[89, "The PowerPC decoder", "def"], [149, "The PowerPC lift and the SysV raise", "def"], [90, "GameCube and Wii: DOL and REL", "def"], [91, "Xbox 360: XEX", "blk"], [435, "One table for the family", "env"]],
+    platforms: [
+      { n: "GameCube (Gekko)", s: [3, 3, 3, 2, 3, 3, 2, 1], d: "DOL and REL (card 90); paired singles. A DOL file reads: its header's sections of code and data, what it clears and its entry, known with no mark by its header, and the lift keeps to the bits of an address that name memory, so a program at the console's 0x80000000 runs in the memory at zero; the integer fixture linked there and written as a DOL, lifted and run and ported, prints what it printed under qemu. Its system calls are still Linux's; only the first section of code lifts, and a REL is not read. The processor's integer machine lifts at its own level (ra-asm-ppc): a freestanding program built for the 750 the Gekko is, lifted and run, prints what it printed under qemu and ends with the same code, and so does its port through the C backend, its big-endian memory kept in its own order on this host. Its disassembler writes every instruction of that program as llvm-objdump lists it, and `ras ppc` lists such a program, runs its lift and writes its port. The floating-point unit lifts and decodes as well, doubles and singles, the multiply-adds, the compares and the conversions: a second program of it is held to qemu the same three ways. A multiply-add rounds its product where the processor would not, and fpscr is not kept. The paired singles neither decode nor lift" },
+      { n: "Wii (Broadway)", s: [3, 3, 3, 2, 3, 3, 2, 1], d: "Same containers and core as the GameCube: the same reader of a DOL file, and the same disassembler and lift of the integer machine" },
+      { n: "Xbox 360 (Xenon · VMX128)", s: [2, 3, 3, 1, 3, 3, 2, 1], d: "XEX (card 91, blocked); decrypted images only. The processor's integer machine is the 64-bit PowerPC the PlayStation 3 row describes, lifted and held to qemu by the same fixtures, its floating-point unit with it; the console keeps its addresses in the low half, which the lift does not model, and VMX128 does not lift", blocked: true },
+      { n: "PlayStation 3 (Cell PPU)", s: [1, 3, 3, 1, 3, 3, 2, 1], d: "The processor's integer machine and its floating-point unit lift at their own level (ra-asm-ppc's 64-bit lift): the doubleword loads, stores, rotates under a mask, shifts, multiplies (both halves of a product) and divides, the word instructions with what they leave of the high half, compares of either width, and the unit's arithmetic, compares, loads and stores of singles and doubles and conversions to and from a whole number. Two freestanding big-endian 64-bit programs, of integer and of floating-point code, lifted and run and ported to C, print what they printed under qemu, and the disassembler writes every instruction of them as llvm-objdump does. The programs are Linux ones of the newer calling convention, not the console's with its function descriptors; a multiply-add rounds twice, the status register's rounding modes and the vector unit do not lift, and the container (SELF, decrypted only) and the SPUs are not read" },
+    ],
+    note: "Waits on the big-endian work in MIPS's milestone, which is shared by every big-endian family after it." },
+  { id: "sh", name: "SuperH · SH-4 and SH-2", tag: "decoding", color: "var(--err)",
+    blurb: "The Dreamcast's boot program loads, plain or scrambled, and the SH-4 decodes, checked against objdump. The lift is not written, so no Dreamcast program runs yet; the console's machine is there ahead of it (Holly's interrupts, the Maple bus with its controllers, the video output, the SH-4's timers and serial port), tested at its registers. The lift reuses the delay-slot lifter MIPS built. The Saturn and 32X use SH-2 in the same table.",
+    facts: [["{cards}", "cards on the roadmap"], ["{blocked}", "blocked"], ["{sh_decoder_lines}", "SH-4 decoder lines"], ["{rt_dreamcast}", "Dreamcast runtime lines"], ["delay", "slots shared with MIPS"], ["§436", "endgame section"]],
+    scope: { ids: [143, 93, 153], sections: [436] },
+    keyCards: [[143, "The SH-4 decoder", "blk"], [93, "Dreamcast: 1ST_READ.BIN and the KallistiOS signatures", "blk"], [153, "The SH-4 lift and the KOS raise", "blk"], [436, "SH-4 and SH-2 as one table", "env"]],
+    platforms: [
+      { n: "Dreamcast (SH-4)", s: [4, 4, 4, 2, 3, 4, 3, 1], d: "1ST_READ.BIN and the decoder are in. The floating-point unit lifts: the arithmetic, the compares, the moves in all their addressing, the conversions through fpul and fmac, each of the precision fpscr says when it runs, so the code that switches the unit to double precision round its doubles is followed there (fcnvsd and fcnvds between the two). Two more fixtures of floating-point code, one of singles only and one built as the console's code is with its doubles doubles, lifted and run and ported to C, print what they printed under qemu, number for number. A program that moves pairs is not followed there, the rounding is to the nearest whatever fpscr says, and the second bank, fsqrt and the vector instructions do not lift. The processor's integer machine lifts at its own level, delay slots, the step division and the carries through T among it: a freestanding fixture built with the console's toolchain, lifted and run, prints what it printed under qemu and ends with the same code, and so does its port, the same IR through the C backend compiled with a runtime in C. The C is the machine's, one function over the registers. `ras sh4` lists such a program, runs its lift and writes its port. The privileged instructions do not lift yet, the lift stands beside the pipeline (a console's boot program does not go through it), and the KallistiOS raise is card 153, still marked blocked", blocked: true },
+      { n: "Sega Saturn (2× SH-2)", s: [1, 2, 3, 2, 3, 3, 2, 1], d: "The SH-2's instructions are among those the SH lift has, mac.l and mac.w with them (sums of products by mac.l, written by hand, lifted and ported, are what qemu summed; mac.w is checked against the arithmetic only, since the emulator here faults on it, and the status register's S bit is taken as clear), and its byte order is lifted: the SH-4 fixture built big-endian, lifted and run and ported to C, prints what it printed under qemu's big-endian machine, the lift turning the bytes of what it loads and stores. The toolchain here builds no code for the SH-2 itself, so the program held to the machine is one the later processor runs (its shad and shld are not the SH-2's). Nothing of the console is read: its disc, its two processors and their hardware are §436" },
+      { n: "Sega 32X (SH-2)", s: [1, 2, 3, 2, 3, 3, 2, 1], d: "The same processor as the Saturn's, and the same big-endian lift held to qemu; the cartridge and the 68000 beside the two SH-2s are §436" },
+    ],
+    note: "The MIPS table mechanism has landed, so the SH-4 lift is next for this family: with it the Dreamcast's runtime gets its first program." },
+  { id: "m68k", name: "Motorola 68000", tag: "envisioned", color: "var(--moon-b)",
+    blurb: "The first variable-length machine the table format has to describe, built from extension words. Planned containers: ROM images, Amiga Hunk files and the classic Mac's resource forks.",
+    facts: [["0", "cards"], ["4", "platforms named"], ["v2", "row format needed"], ["§437", "endgame section"]],
+    scope: { sections: [437] }, keyCards: [[437, "68000: the Mega Drive, the Amiga, the classic Mac, the arcade boards", "env"]],
+    platforms: [
+      { n: "Sega Mega Drive / Genesis", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "ROM image" },
+      { n: "Amiga", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "Hunk executables" },
+      { n: "Classic Macintosh", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "Resource forks" },
+      { n: "Arcade boards", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "ROM sets" },
+    ] },
+  { id: "8bit", name: "8- and 16-bit · 6502, 65816, Z80, SM83", tag: "envisioned", color: "var(--warn)",
+    blurb: "Machines where code and data share one bank-switched address space, and programs count their own cycles. Banks become epochs, the mapper becomes a device, and the port's clock is exact because the table carries cycle counts.",
+    facts: [["0", "cards"], ["4", "CPUs named"], ["cycles", "carried in rows"], ["§438", "endgame section"]],
+    scope: { sections: [438] }, keyCards: [[438, "6502, 65816, Z80, the Game Boy's processor", "env"]],
+    platforms: [
+      { n: "NES / Famicom (6502)", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "Mappers as devices" },
+      { n: "SNES (65816)", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "" },
+      { n: "Master System / ZX (Z80)", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "" },
+      { n: "Game Boy / Color (SM83)", s: [1, 1, 1, 1, 1, 1, 1, 1], d: "" },
+    ] },
+  { id: "riscv", name: "RISC-V and microcontrollers", tag: "envisioned", color: "var(--ok)",
+    blurb: "RV32 and RV64 with their extensions, plus Cortex-M, AVR, MSP430 and Xtensa. Firmware is treated as a flat image with a vector table, and the memory map comes from vendor description files. Cortex-M starts ahead because it is Thumb-2, which asm already decodes.",
+    facts: [["0", "cards"], ["6", "ISAs named"], ["Thumb-2", "Cortex-M reuse"], ["§442", "endgame section"]],
+    scope: { sections: [442, 443] }, keyCards: [[442, "RISC-V and the microcontrollers", "env"], [443, "Firmware containers and the blob", "env"]],
+    platforms: [
+      { n: "RISC-V RV32 / RV64", s: [3, 4, 4, 2, 3, 4, 2, 0], d: "ra-asm-riscv decodes the base integer set of both widths, the multiply and divide extension and the compressed instructions, each compressed one as the base instruction it stands for; every instruction of a freestanding fixture reads as llvm-objdump lists it, built with the compressed instructions and without. The floating-point and atomic instructions are not decoded yet. The crate reads the program's ELF and lifts its code at the machine's level, one function over the registers with a dispatcher for the jumps through one, and the lifted fixture prints what it printed under qemu and ends with the same code, a division by zero and the one that overflows among it, on the wide machine and, built for RV32, on the narrow one. The same IR goes through the C backend, and compiled with a runtime in C that keeps the program's memory as a block of its own, the port does the same. The program's functions are found (the entry, every target of a call and every function its symbols name, each the code up to the next) and each is a function of the IR and of the C under its symbol's name, with the calls between them calls; they still work on the machine's registers in memory, with no parameters and no variables of their own. ras riscv lists, lifts, runs and ports a program; the pipeline the other machines share does not know the machine yet" },
+      { n: "Cortex-M (ARMv7-M)", s: [4, 4, 4, 3, 3, 4, 3, 0], d: "The cortexm fixture, firmware with a vector table, flash and RAM, runs lifted from its reset handler to its golden output, printing by semihosting (bkpt 0xab through @ra_svc), as an ELF and as the flat image a chip is flashed with: flash placed by the reset handler's address, RAM to the stack's top, the handlers the vector table names found as functions. The core's system timer counts and its exception is taken between two instructions, on the handler the table names. Its functions raise and emit as the Thumb-2 Linux fixture's do. No board's peripherals are behind the other registers, and the C has no runtime to run on" },
+      { n: "AVR · MSP430 · Xtensa", s: [2, 3, 3, 1, 3, 2, 2, 0], d: "The MSP430 decodes and lifts at its own level (ra-asm-msp430): its operations of two operands and of one, the jumps, the seven addressing modes, the constants two of its registers stand for, and the flags kept as the bits of its status register. A freestanding program built for it with clang and lld, some fourteen hundred instructions, reads instruction for instruction as llvm-objdump lists it; lifted and run, and ported through the C backend and compiled, it prints what its source prints and ends with its code, through a serial port's transmit register and by stopping its processor. No emulator of the machine is here: the run is held to what the same source printed on every other machine under an emulator of its own, not to the machine. dadd, reti and interrupts do not lift, a peripheral reached through a pointer is memory, the larger processors' extended instructions are not decoded, and `ras msp430` lists, runs and ports such a program. AVR and Xtensa are not started" },
+      { n: "Headerless firmware blobs", s: [1, 1, 1, 1, 1, 1, 1, 0], d: "Machine and base guessed from statistics: §443" },
+    ] },
+];
+
+// Java: every release is a target of its own, by the major version of the class files it writes.
+// What each release brought to the class file, and the levels the releases without a compiled
+// fixture stand at (the reader and the decoder hold them to their release, on classes the tests
+// build by hand); a release with a committed class and javap's listing is raised when measured.
+const JAVA_RELEASES = [
+  [1, "Java 1.0 / 1.1", "45", "the first class files; subroutines (jsr, ret) make finally; the code's sizes in fewer bytes before 1.0.2"],
+  [2, "Java 1.2", "46", "strictfp; the collections' era"], [3, "Java 1.3", "47", ""], [4, "Java 1.4", "48", "assert, as a synthetic field"],
+  [5, "Java 5", "49", "generics as signatures, annotations, enums, ldc of a class"], [6, "Java 6", "50", "StackMapTable: verification by type checking"],
+  [7, "Java 7", "51", "invokedynamic, method handles; subroutines are gone"], [8, "Java 8", "52", "lambdas through invokedynamic; default and static interface methods"],
+  [9, "Java 9", "53", "modules; string concatenation through invokedynamic"], [10, "Java 10", "54", ""], [11, "Java 11", "55", "nest mates; constants computed at run time"],
+  [12, "Java 12", "56", ""], [13, "Java 13", "57", ""], [14, "Java 14", "58", ""], [15, "Java 15", "59", "hidden classes"], [16, "Java 16", "60", "records"],
+  [17, "Java 17", "61", "sealed classes"], [18, "Java 18", "62", ""], [19, "Java 19", "63", ""], [20, "Java 20", "64", ""], [21, "Java 21", "65", "pattern switches through invokedynamic"],
+  [22, "Java 22", "66", ""], [23, "Java 23", "67", ""], [24, "Java 24", "68", ""], [25, "Java 25", "69", ""],
+];
+// The fixtures of what the releases brought, by the name of their directory under testdata/java.
+const JAVA_BROUGHT = {
+  features: "enums and a switch over one, boxes, the for-each loop, variable arguments, a class initialized when first used",
+  records: "records and the methods the library's bootstrap gives them, switch expressions, text blocks, a type test that binds",
+  patterns: "a switch over the type of its operand, record patterns, sealed interfaces",
+};
+FAMILIES.push({ id: "java", name: "Java · the JVM's bytecode", tag: "decoding", color: "rgb(240 150 60)",
+  blurb: "A machine of another kind: a stack machine whose instructions name their types, in a container that names every class, field and method it touches. Each release of Java is a target of its own, told by its class files' major version, and a class is held to what its release had: no invokedynamic before Java 7, no subroutine after it, no constant of a kind that came later. The class file reads and every instruction decodes, checked against javap's listing on a class compiled for each release the JDK still targets. The lift turns a method into a function of the IR: the operand stack becomes values, the locals variables, an exception a pending value every call is followed by a look at, a lambda a class of the module, a string concatenation the appends of a builder. A small runtime answers for the machine itself and for the classes of the library a program cannot be without, and under it the lifted fixture of every release prints what java printed. The same IR goes through the C backend the other machines share: ras java --port writes the classes as C beside a runtime in C, and the executable clang makes of them prints the same. The releases no JDK compiles for any more are held to a fixture that uses nothing the first class files had not, its version set back release by release; their subroutines lift too, from code written by hand. What the releases brought has fixtures of its own, compiled for the release that brought it and for the newest: enums and boxes, records, a switch over types. A class is initialized when it is first used, as the machine has it.",
+  facts: [["{jvm_opcodes}", "instructions decoded"], ["{jvm_releases}", "releases with a compiled fixture"], ["{jvm_listings}", "checked against javap"], ["{jvm_runs}", "run lifted, printing what java prints"], ["{jvm_all}", "releases whose class files run"], ["{jvm_library}", "library classes in the runtime"], ["{jvm_lines}", "lines in ra-asm-jvm"], ["{jvm_port_lines}", "lines in the port's C runtime"], ["{jvm_tests}", "tests"]],
+  scope: {}, keyCards: [],
+  platforms: JAVA_RELEASES.map(([release, n, major, d]) => ({ release, n: `${n} (class files ${major})`, s: [4, 4, 0, 0, 0, 0, 0, 0], d })),
+  note: "Next for Java: more of the library in both runtimes (the other collections, streams, text formatting), a collector, threads and monitors that lock, constants computed at run time and method handles, the emit of Java itself, and fixtures written by the compilers of the releases before Java 8." });
+
+const M = {"head":"72d44667","date":"2026-12-25","commits":[["2026-11-10",19],["2026-11-11",42],["2026-11-12",272],["2026-11-13",44],["2026-11-14",73],["2026-11-15",94],["2026-11-16",51],["2026-11-17",87],["2026-11-18",17],["2026-11-19",1],["2026-11-20",10],["2026-11-21",43],["2026-11-22",21],["2026-12-23",18],["2026-12-24",75],["2026-12-25",14]],"total_commits":881,"nodes":{"3":{"state":"accepted","c":1,"title":"Readers","section":true},"4":{"state":"accepted","c":2,"title":"Headers, sections and the flat image","section":true},"5":{"state":"accepted","c":3,"title":"Directories","section":true},"6":{"state":"accepted","c":2,"title":"Fixtures and the oracle","section":true},"8":{"state":"accepted","c":2,"title":"The decoder adapter"},"9":{"state":"accepted","c":1,"title":"`ras disasm`"},"10":{"state":"accepted","c":2,"title":"The objdump oracle"},"12":{"state":"accepted","c":3,"title":"Function discovery"},"13":{"state":"accepted","c":3,"title":"Basic blocks and the graph"},"14":{"state":"accepted","c":3,"title":"Jump tables"},"15":{"state":"accepted","c":2,"title":"Functions that never return"},"17":{"state":"accepted","c":3,"title":"The IR"},"18":{"state":"accepted","c":4,"title":"The machine-state lift"},"19":{"state":"accepted","c":3,"title":"The execution oracle"},"20":{"state":"accepted","c":3,"title":"SSE and the rest of the subset"},"22":{"state":"accepted","c":3,"title":"State promotion and dead flags"},"23":{"state":"accepted","c":4,"title":"Stack frames and locals"},"24":{"state":"accepted","c":4,"title":"Calling conventions and signatures"},"25":{"state":"accepted","c":4,"title":"Conditions, globals and types"},"27":{"state":"accepted","c":4,"title":"Structuring"},"28":{"state":"accepted","c":4,"title":"C"},"30":{"state":"accepted","c":4,"title":"Rust"},"31":{"state":"accepted","c":2,"title":"The function table"},"33":{"state":"accepted","c":3,"title":"The pipeline steps"},"34":{"state":"accepted","c":3,"title":"`ras serve`"},"36":{"state":"accepted","c":3,"title":"The facts of the old pipeline as analyses"},"41":{"state":"accepted","c":4,"title":"The 32-bit lift"},"42":{"state":"accepted","c":3,"title":"The x86 calling conventions"},"29":{"state":"accepted","c":3,"title":"C++"},"54":{"state":"accepted","c":2,"title":"Return blocks duplicated in the structuring"},"35":{"state":"accepted","c":2,"title":"The managed install"},"59":{"state":"accepted","c":1,"title":"`ras doctor`"},"60":{"state":"accepted","c":2,"title":"The coverage report"},"62":{"state":"accepted","c":2,"title":"The reference run beside the port"},"135":{"state":"accepted","c":1,"title":"ras lift reproduces the oracle: --standalone and --level"},"138":{"state":"accepted","c":2,"title":"Tests clean up after themselves: no test leaves its directory under the system temp"},"43":{"state":"accepted","c":4,"title":"The first rhtest program: core"},"55":{"state":"accepted","c":4,"title":"The other rhtest programs"},"56":{"state":"accepted","c":4,"title":"The Visual Studio 2010 builds: a statically linked CRT"},"57":{"state":"accepted","c":2,"title":"The MSVC code shapes in the decoder and function oracles"},"58":{"state":"accepted","c":3,"title":"The x87 unit at 80 bits"},"67":{"state":"accepted","c":3,"title":"Thread-local storage"},"136":{"state":"accepted","c":2,"title":"Partial register writes in the liveness"},"45":{"state":"accepted","c":4,"title":"Width and type recovery"},"46":{"state":"accepted","c":3,"title":"Names from the binary"},"61":{"state":"accepted","c":2,"title":"Names from a link map beside the image"},"47":{"state":"accepted","c":3,"title":"Idioms and loop forms"},"63":{"state":"accepted","c":2,"title":"Imports called through a pointer kept in data"},"64":{"state":"accepted","c":3,"title":"Devirtualization by vtable slot"},"48":{"state":"accepted","c":4,"title":"The hand-port takeover"},"49":{"state":"accepted","c":3,"title":"Exceptions and unwinding"},"50":{"state":"accepted","c":2,"title":"Resources and typed data"},"69":{"state":"accepted","c":3,"title":"Windows GUI programs"},"70":{"state":"accepted","c":3,"title":"DLL images"},"51":{"state":"accepted","c":4,"title":"The trace beside the port"},"134":{"state":"accepted","c":2,"title":"Switch fall-through as fall-through"},"39":{"state":"accepted","c":3,"title":"ELF"},"71":{"state":"accepted","c":2,"title":"Mach-O"},"72":{"state":"accepted","c":2,"title":"`ras` on Linux and macOS"},"73":{"state":"accepted","c":4,"title":"The Win32 port on another host"},"38":{"state":"accepted","c":4,"title":"ARM64 PE"},"75":{"state":"accepted","c":4,"title":"The ARM64 raise"},"76":{"state":"accepted","c":3,"title":"ARM64 ELF and Mach-O: Linux, Android, macOS"},"77":{"state":"accepted","c":3,"title":"NEON and the vector lift"},"78":{"state":"accepted","c":4,"title":"ARM32 and Thumb-2"},"80":{"state":"defined","c":4,"title":"The MIPS decoder and the delay slot"},"141":{"state":"defined","c":3,"title":"A MIPS ELF as an Image"},"81":{"state":"defined","c":4,"title":"The MIPS lift and the o32 raise"},"144":{"state":"defined","c":2,"title":"MIPS through the emit oracle"},"82":{"state":"defined","c":2,"title":"PlayStation: PSX-EXE as an Image and the memory map"},"145":{"state":"defined","c":4,"title":"The R3000 lift: the BIOS calls and the GTE"},"83":{"state":"defined","c":2,"title":"PlayStation 2: the EE ELF as an Image and the memory map"},"146":{"state":"defined","c":5,"title":"The R5900 lift: 128-bit registers, the multimedia instructions and the second hi/lo"},"150":{"state":"defined","c":2,"title":"The EE kernel syscalls named and prototyped"},"84":{"state":"defined","c":3,"title":"The VU micro decoder"},"151":{"state":"defined","c":4,"title":"The VU lift and VU0 macro mode"},"85":{"state":"defined","c":4,"title":"PlayStation 2: the IOP and the modules"},"86":{"state":"defined","c":3,"title":"PSP: PRX as an Image, the module info and the NIDs"},"147":{"state":"defined","c":4,"title":"The Allegrex lift: the bit operations, the VFPU and the syscalls"},"142":{"state":"defined","c":3,"title":"Big-endian images"},"87":{"state":"defined","c":3,"title":"Nintendo 64: the ROM as an Image"},"148":{"state":"defined","c":3,"title":"The VR4300 lift and the libdragon console"},"152":{"state":"defined","c":4,"title":"The RSP microcode"},"89":{"state":"defined","c":4,"title":"The PowerPC decoder"},"149":{"state":"defined","c":4,"title":"The PowerPC lift and the SysV raise"},"90":{"state":"defined","c":3,"title":"GameCube and Wii: DOL and REL"},"91":{"state":"blocked","c":4,"title":"Xbox 360: XEX"},"92":{"state":"accepted","c":2,"title":"The original Xbox: XBE"},"143":{"state":"blocked","c":4,"title":"The SH-4 decoder"},"93":{"state":"blocked","c":2,"title":"Dreamcast: 1ST_READ.BIN as an Image and the KallistiOS signatures"},"153":{"state":"blocked","c":4,"title":"The SH-4 lift and the KOS raise"},"94":{"state":"defined","c":4,"title":"Decoders from a machine description"},"96":{"state":"defined","c":4,"title":"The platform interface and the device accesses"},"97":{"state":"defined","c":5,"title":"Graphics: the command streams rendered"},"98":{"state":"defined","c":3,"title":"Audio, input, storage"},"99":{"state":"defined","c":4,"title":"Threads, interrupts and DMA ordering"},"100":{"state":"defined","c":4,"title":"The game, not the homebrew"},"101":{"state":"defined","c":3,"title":"The browser"},"103":{"state":"accepted","c":4,"title":"Library recognition from the libraries"},"104":{"state":"accepted","c":2,"title":"Toolset fingerprinting"},"105":{"state":"accepted","c":2,"title":"The signature store"},"107":{"state":"accepted","c":4,"title":"The IR interpreter"},"108":{"state":"accepted","c":3,"title":"The instruction oracle"},"109":{"state":"accepted","c":4,"title":"Trace-driven facts"},"53":{"state":"defined","c":3,"title":"Packed and protected binaries"},"110":{"state":"accepted","c":4,"title":"Record and replay"},"111":{"state":"accepted","c":3,"title":"Obfuscation undone"},"113":{"state":"accepted","c":5,"title":"Classes reconstructed"},"114":{"state":"review","c":4,"title":"The STL and the templates"},"115":{"state":"accepted","c":2,"title":"Enumerations, flags and named constants"},"116":{"state":"accepted","c":3,"title":"Inlining and splitting undone"},"117":{"state":"accepted","c":3,"title":"Floating point to the last bit"},"119":{"state":"accepted","c":3,"title":"Module boundaries"},"120":{"state":"accepted","c":4,"title":"Safe Rust where it is provable"},"121":{"state":"accepted","c":2,"title":"Formatting, lint and the readability grade"},"122":{"state":"accepted","c":2,"title":"Build systems and cross builds"},"123":{"state":"accepted","c":3,"title":"The round trip"},"125":{"state":"accepted","c":3,"title":"Annotations as a project"},"126":{"state":"accepted","c":4,"title":"Binary diffing"},"127":{"state":"accepted","c":4,"title":"Plugins over the engine's API"},"128":{"state":"accepted","c":3,"title":"The AI tools over the facts"},"129":{"state":"accepted","c":5,"title":"Live debugging in lockstep"},"52":{"state":"accepted","c":3,"title":"Incremental and parallel"},"131":{"state":"defined","c":3,"title":"Memory for the large"},"132":{"state":"accepted","c":2,"title":"The smoke corpus"},"133":{"state":"accepted","c":2,"title":"Fuzzing the loaders and the decoders"},"137":{"state":"accepted","c":1,"title":"The objdump oracle reads fwait and wait as one mnemonic"},"139":{"state":"accepted","c":3,"title":"Main is green: the seven oracle tests the #111 and #116 checkpoint left failing"},"140":{"state":"review","c":5,"title":"Prune and regenerate the roadmap for the WSL toolchains and the other architectures"},"155":{"state":"defined","c":3,"title":"A check that says where","section":true},"156":{"state":"accepted","c":1,"title":"A comparison fails in one line: the digest of ra-asm-testing"},"157":{"state":"accepted","c":1,"title":"A missing tool fails by name"},"158":{"state":"accepted","c":1,"title":"The lift oracle reports through the digest and requires its tools"},"159":{"state":"accepted","c":1,"title":"The emit oracle reports through the digest and requires its tools"},"160":{"state":"defined","c":3,"title":"The default check is the fast tier","section":true},"161":{"state":"accepted","c":2,"title":"The interpreted runs of the lift oracle get their own target"},"162":{"state":"accepted","c":1,"title":"The emit oracle sits behind the `oracle` feature"},"163":{"state":"accepted","c":1,"title":"The lift's clang oracle sits behind the `oracle` feature"},"164":{"state":"accepted","c":1,"title":"The pipeline and smoke tests of ras sit behind the `oracle` feature"},"165":{"state":"defined","c":1,"title":"The workflows and the context file name the tiers"},"166":{"state":"defined","c":3,"title":"Build time and ownership","section":true},"167":{"state":"blocked","c":2,"title":"The import prototype tables move to ra-asm-protos"},"168":{"state":"defined","c":2,"title":"The interpreter's host moves to ra-asm-host"},"467":{"state":"defined","c":3,"title":"crates/ra-asm-lift/tests/win32_protos.rs, tests/win32_names.rs: the card says th"},"169":{"state":"defined","c":3,"title":"Instruction vectors","section":true},"170":{"state":"defined","c":2,"title":"The instruction vector file: one case a line, read and written"},"171":{"state":"defined","c":2,"title":"The x86-64 instruction oracle writes its samples as vector files"},"172":{"state":"defined","c":2,"title":"The x86-64 vectors replay through the lift and the interpreter on any host"},"173":{"state":"defined","c":1,"title":"A pending list beside each vector directory"},"174":{"state":"defined","c":3,"title":"A 32-bit harness runs cases on the processor"},"175":{"state":"defined","c":3,"title":"The 32-bit integer forms as vectors"},"176":{"state":"defined","c":3,"title":"The x87 forms as vectors"},"177":{"state":"defined","c":3,"title":"Function vectors","section":true},"178":{"state":"accepted","c":2,"title":"The interpreter reports each call's entry and exit to an observer"},"179":{"state":"accepted","c":2,"title":"The memory reports the bytes read before they were written while armed"},"180":{"state":"defined","c":2,"title":"The crate ra-asm-verify and the function vector's file"},"181":{"state":"defined","c":3,"title":"A run records function vectors, chosen by block coverage"},"182":{"state":"defined","c":3,"title":"A vector replays at the machine and promoted levels with its callees answered"},"183":{"state":"defined","c":3,"title":"A vector replays at the ABI level through the function's signature"},"184":{"state":"defined","c":2,"title":"`ras verify` prints one line per function"},"185":{"state":"defined","c":2,"title":"The fixtures' vectors are committed and replayed in the default run"},"186":{"state":"defined","c":3,"title":"Pass cases","section":true},"187":{"state":"accepted","c":2,"title":"The IR text parser: types, globals and declarations"},"188":{"state":"defined","c":3,"title":"The IR text parser: instructions and function bodies"},"189":{"state":"defined","c":1,"title":"Every fixture's module survives the round trip"},"190":{"state":"defined","c":1,"title":"The raise's steps have names"},"191":{"state":"defined","c":2,"title":"A pass case runs: the function before and after agree in the interpreter"},"192":{"state":"defined","c":2,"title":"`ras case` writes a function before a step as a case"},"193":{"state":"defined","c":2,"title":"The first cases: conditions, simplify, dce, widths"},"194":{"state":"defined","c":2,"title":"The first cases: promote, abi, stack, frame"},"195":{"state":"defined","c":3,"title":"`ras bisect` names the first function and step that differ"},"196":{"state":"defined","c":3,"title":"Level checkers","section":true},"197":{"state":"accepted","c":2,"title":"The checker of the machine level"},"198":{"state":"accepted","c":2,"title":"The checkers of the promoted and ABI levels"},"199":{"state":"failed","c":2,"title":"Every fixture's functions pass their level's checker"},"200":{"state":"defined","c":3,"title":"The structured tree runs","section":true},"201":{"state":"accepted","c":2,"title":"The interpreter runs one block and reports its exit"},"202":{"state":"accepted","c":3,"title":"An interpreter for the structured tree"},"203":{"state":"review","c":2,"title":"Every fixture's trees replay their function vectors"},"204":{"state":"defined","c":2,"title":"Snapshots of the C printer"},"205":{"state":"defined","c":2,"title":"Snapshots of the C++ and Rust printers, compiled nightly"},"206":{"state":"defined","c":3,"title":"Programs that check themselves","section":true},"207":{"state":"defined","c":2,"title":"The csmith build script and 32 seeds at both widths"},"208":{"state":"defined","c":2,"title":"The csmith programs run in the interpreter at three levels"},"209":{"state":"defined","c":1,"title":"The csmith programs through the C output, nightly"},"210":{"state":"defined","c":3,"title":"The manifest and the scoreboard","section":true},"211":{"state":"defined","c":2,"title":"The manifest of testdata and its test"},"212":{"state":"defined","c":2,"title":"`ras score` writes the scoreboard"},"213":{"state":"defined","c":1,"title":"The committed scoreboard never gets worse"},"215":{"state":"defined","c":3,"title":"The backlog writes its own cards","section":true},"216":{"state":"accepted","c":2,"title":"`ras cards --pending` writes a card per pending line"},"217":{"state":"accepted","c":2,"title":"The uncovered-instruction census"},"218":{"state":"defined","c":3,"title":"The old pipeline's programs: structures across the width","section":true},"219":{"state":"blocked","c":3,"title":"The prototype tables carry structure layouts at both widths"},"220":{"state":"defined","c":1,"title":"The conformance table of structures, every row pending"},"221":{"state":"defined","c":3,"title":"An adapter is generated from two layouts"},"222":{"state":"defined","c":2,"title":"The window structures pass: WNDCLASSA, CREATESTRUCTA, MSG"},"223":{"state":"defined","c":2,"title":"The system structures pass: OVERLAPPED, MEMORY_BASIC_INFORMATION, SLIST_HEADER, INIT_ONCE, WSADATA, CRITICAL_SECTION"},"224":{"state":"defined","c":3,"title":"The port's import wrappers call generated adapters"},"225":{"state":"defined","c":2,"title":"rhtest's sys and win port as C"},"226":{"state":"defined","c":3,"title":"A host COM interface behind a 32-bit vtable"},"227":{"state":"defined","c":2,"title":"rhtest's misc and com port as C"},"228":{"state":"defined","c":3,"title":"The old pipeline's programs: exceptions on x86","section":true},"229":{"state":"accepted","c":2,"title":"The scope tables of `_except_handler4` are read"},"230":{"state":"blocked","c":3,"title":"A 32-bit `__try` runs in the interpreter"},"231":{"state":"defined","c":2,"title":"rhtest's seh ports as C"},"232":{"state":"defined","c":2,"title":"The x86 C++ frame handler's tables are read"},"233":{"state":"defined","c":3,"title":"A 32-bit throw unwinds and destroys in the interpreter"},"234":{"state":"defined","c":2,"title":"rhtest's eh ports as C"},"235":{"state":"defined","c":3,"title":"The old pipeline's programs: the C++ runtime","section":true},"236":{"state":"failed","c":3,"title":"A port takes a second image: `ras emit --with <dll>`"},"237":{"state":"defined","c":3,"title":"rhtest's stl and stlio port as C with the x86 C++ runtime"},"238":{"state":"defined","c":2,"title":"cpp and engine: the first differing function is a case"},"239":{"state":"defined","c":3,"title":"cpp and engine port as C"},"240":{"state":"defined","c":3,"title":"A shared tail in Rust is a labeled block"},"241":{"state":"defined","c":1,"title":"The Rust ports leave the ignore list"},"242":{"state":"defined","c":3,"title":"Evidence","section":true},"243":{"state":"defined","c":2,"title":"The ledger: evidence per function and step"},"244":{"state":"defined","c":2,"title":"The ledger counts the blocks a function's vectors cover"},"245":{"state":"defined","c":1,"title":"functions.json carries the evidence"},"246":{"state":"defined","c":3,"title":"Generated inputs for functions that touch only their arguments and frame"},"247":{"state":"defined","c":2,"title":"Recorded vectors mutate toward uncovered blocks"},"248":{"state":"defined","c":3,"title":"Vectors replay against the compiled C"},"249":{"state":"defined","c":3,"title":"Assumptions","section":true},"250":{"state":"accepted","c":3,"title":"A raise step lists what it assumed: the record, and the ABI step's"},"251":{"state":"accepted","c":2,"title":"The promote, stack and frame steps list theirs"},"252":{"state":"accepted","c":2,"title":"Jump tables and indirect calls list theirs"},"253":{"state":"accepted","c":2,"title":"Callee-saved registers are discharged where the callee is lifted"},"254":{"state":"accepted","c":3,"title":"The checked build asserts the open assumptions"},"255":{"state":"defined","c":2,"title":"The ledger holds the assumptions and their state"},"256":{"state":"defined","c":3,"title":"The Win32 boundary as a file","section":true},"257":{"state":"blocked","c":2,"title":"A session is the boundary's events, and the fixtures' sessions are committed"},"258":{"state":"defined","c":3,"title":"A session replays with no host"},"259":{"state":"defined","c":3,"title":"A built port replays a session"},"260":{"state":"defined","c":2,"title":"Two sessions compare: the first event that differs"},"261":{"state":"defined","c":3,"title":"Nothing stops the run: the residual engine","section":true},"262":{"state":"accepted","c":2,"title":"A fixture whose call target no analysis finds"},"263":{"state":"blocked","c":3,"title":"ra-asm-residual lifts and interprets one function from memory"},"264":{"state":"defined","c":2,"title":"The interpreter's unknown call falls to the residual engine"},"265":{"state":"defined","c":3,"title":"The port links the residual engine"},"266":{"state":"defined","c":2,"title":"The second build has no residue"},"267":{"state":"defined","c":3,"title":"Packed programs: card 53 in four","section":true},"268":{"state":"accepted","c":1,"title":"The UPX fixtures"},"269":{"state":"blocked","c":2,"title":"The interpreter stops where control enters memory the run wrote"},"270":{"state":"defined","c":3,"title":"The stopped run's memory is an image"},"271":{"state":"defined","c":2,"title":"The pipeline unpacks first"},"272":{"state":"defined","c":3,"title":"The program","section":true},"273":{"state":"accepted","c":2,"title":"`ras pipeline --stats`: time and peak memory per step"},"274":{"state":"defined","c":2,"title":"The grade of any C directory"},"275":{"state":"defined","c":2,"title":"The boundary census: what a program imports that the host cannot answer"},"276":{"state":"defined","c":1,"title":"The real program's line"},"277":{"state":"defined","c":2,"title":"The program's session: recorded once, replayed against every build"},"279":{"state":"defined","c":3,"title":"The ABI and the state are data","section":true},"280":{"state":"defined","c":1,"title":"The answers of `Target`'s methods are a snapshot"},"281":{"state":"defined","c":2,"title":"`Abi` is a value: the record and four constants"},"282":{"state":"defined","c":2,"title":"`Target` answers from its `Abi`"},"283":{"state":"defined","c":1,"title":"The ISA tests of the raise are counted and may only fall"},"284":{"state":"defined","c":2,"title":"promote.rs and abi.rs read results and parameters from the `Abi`"},"285":{"state":"defined","c":2,"title":"stack.rs, frame.rs and liveness.rs read the stack's rules from the `Abi`; the ratchet is zero"},"286":{"state":"defined","c":3,"title":"`StateSpec`: the layout of the machine state is a value"},"287":{"state":"defined","c":3,"title":"The table mechanism","section":true},"288":{"state":"defined","c":3,"title":"A row, and a decoder built from rows"},"289":{"state":"defined","c":2,"title":"A decoded row is an `Instr` with its text"},"290":{"state":"defined","c":3,"title":"A row's semantics build IR"},"291":{"state":"defined","c":2,"title":"A row's semantics say what it reads and writes"},"292":{"state":"defined","c":3,"title":"A function lifts from the table, delay slots included"},"293":{"state":"defined","c":2,"title":"A large row is one function, called where it is used"},"294":{"state":"defined","c":2,"title":"A row assembles, and enumerates its cases"},"295":{"state":"defined","c":1,"title":"A table checks itself"},"296":{"state":"defined","c":3,"title":"The reference: a guest harness under qemu-user","section":true},"297":{"state":"defined","c":3,"title":"The harness and its MIPS trampoline"},"298":{"state":"defined","c":2,"title":"A machine's vectors are generated by one function"},"299":{"state":"defined","c":1,"title":"A machine's vectors replay by one function"},"300":{"state":"defined","c":3,"title":"MIPS: the core, by groups of rows","section":true},"301":{"state":"defined","c":2,"title":"The hand-written decoder's check is hermetic"},"302":{"state":"defined","c":2,"title":"The MIPS machine: the spec, the state and the first five rows"},"303":{"state":"defined","c":2,"title":"Rows: the rest of arithmetic, logic and comparison"},"304":{"state":"defined","c":1,"title":"Rows: shifts"},"305":{"state":"defined","c":2,"title":"Rows: aligned loads and stores"},"306":{"state":"defined","c":2,"title":"Rows: unaligned loads and stores"},"307":{"state":"defined","c":3,"title":"Rows: branches, jumps and links"},"308":{"state":"defined","c":2,"title":"Rows: multiply, divide, hi and lo"},"309":{"state":"defined","c":1,"title":"Rows: syscall, break and the conditional traps"},"310":{"state":"defined","c":2,"title":"Rows: the floating-point unit's registers and moves"},"311":{"state":"defined","c":3,"title":"Rows: floating-point arithmetic, conversions and compares"},"312":{"state":"defined","c":2,"title":"The table's decoder and the hand-written one agree"},"313":{"state":"defined","c":3,"title":"A MIPS program, from image to C","section":true},"314":{"state":"defined","c":2,"title":"The freestanding fixtures: a start, two syscalls, a small printf"},"315":{"state":"defined","c":2,"title":"A static MIPS ELF is an Image"},"316":{"state":"defined","c":2,"title":"ra-asm-mips implements `Arch` over its table"},"317":{"state":"defined","c":3,"title":"The analysis descends through delay slots"},"318":{"state":"defined","c":2,"title":"Jump tables on MIPS"},"319":{"state":"defined","c":2,"title":"ra-asm-lift lifts a MIPS image through the table"},"320":{"state":"defined","c":2,"title":"The Linux syscalls of a freestanding program in the interpreter"},"321":{"state":"defined","c":2,"title":"o32 is an `Abi` constant"},"322":{"state":"defined","c":2,"title":"The global pointer is a constant of the image, as an assumption"},"323":{"state":"defined","c":2,"title":"The MIPS fixtures verify at three levels"},"324":{"state":"defined","c":2,"title":"MIPS through the C output"},"325":{"state":"defined","c":2,"title":"Sixteen csmith programs for mipsel"},"326":{"state":"defined","c":3,"title":"Big-endian","section":true},"327":{"state":"defined","c":1,"title":"The cursor reads in either byte order"},"328":{"state":"defined","c":2,"title":"The ELF loader reads a big-endian image"},"329":{"state":"defined","c":2,"title":"The interpreter's memory and the module carry the byte order"},"330":{"state":"defined","c":2,"title":"Big-endian MIPS vectors"},"331":{"state":"defined","c":1,"title":"A big-endian program runs in the interpreter"},"332":{"state":"defined","c":2,"title":"The C of a big-endian program swaps at its loads and stores"},"333":{"state":"defined","c":3,"title":"The PlayStation","section":true},"334":{"state":"defined","c":2,"title":"The PlayStation fixtures"},"335":{"state":"defined","c":2,"title":"A PSX-EXE is an Image, with the memory map"},"336":{"state":"defined","c":2,"title":"The BIOS's A0, B0 and C0 tables as rows"},"337":{"state":"defined","c":2,"title":"A BIOS stub is an import"},"338":{"state":"defined","c":2,"title":"The BIOS's console in the interpreter"},"339":{"state":"defined","c":3,"title":"The GTE's registers, as a sub-machine"},"340":{"state":"defined","c":3,"title":"A second GTE, written from the documentation"},"341":{"state":"defined","c":3,"title":"GTE rows: the perspective transforms"},"342":{"state":"defined","c":3,"title":"GTE rows: the geometry commands"},"343":{"state":"defined","c":3,"title":"GTE rows: light and colour"},"344":{"state":"defined","c":1,"title":"The GTE program runs in the interpreter"},"345":{"state":"defined","c":1,"title":"The PlayStation programs' vectors"},"346":{"state":"defined","c":2,"title":"The PlayStation programs as C"},"347":{"state":"defined","c":3,"title":"The Emotion Engine","section":true},"348":{"state":"defined","c":2,"title":"The R5900 machine: 128-bit registers, the second hi and lo, the shift amount"},"349":{"state":"defined","c":2,"title":"Rows: the 64-bit instructions of MIPS III"},"350":{"state":"defined","c":2,"title":"Rows: what the R5900 adds to the core"},"351":{"state":"defined","c":2,"title":"MMI rows: parallel add, subtract, compare, minimum and maximum"},"352":{"state":"defined","c":2,"title":"MMI rows: shifts and logic"},"353":{"state":"defined","c":3,"title":"MMI rows: pack, extend, interleave, copy and exchange"},"354":{"state":"defined","c":3,"title":"MMI rows: multiply and divide"},"355":{"state":"defined","c":3,"title":"Rows: the EE's floating point, which is not IEEE"},"356":{"state":"defined","c":2,"title":"An EE ELF is an Image, with the memory map"},"357":{"state":"defined","c":2,"title":"The EE kernel's syscalls as rows"},"358":{"state":"defined","c":1,"title":"An EE syscall stub is an import"},"359":{"state":"defined","c":1,"title":"The EE's calling convention is an `Abi` constant"},"360":{"state":"defined","c":2,"title":"The first device is two registers"},"361":{"state":"defined","c":1,"title":"The EE program's vectors"},"362":{"state":"defined","c":2,"title":"The EE program as C"},"363":{"state":"defined","c":3,"title":"The ARM lifts get their vectors","section":true},"364":{"state":"defined","c":2,"title":"The ARM64 forms the lift covers, as assembled cases"},"365":{"state":"defined","c":3,"title":"ARM64 vectors from `qemu-aarch64-static`"},"366":{"state":"defined","c":3,"title":"ARM32 and Thumb-2 vectors"},"368":{"state":"defined","c":3,"title":"Ground truth: the fixtures' debug information is the answer key","section":true},"369":{"state":"defined","c":3,"title":"The constraint graph","section":true},"370":{"state":"defined","c":3,"title":"Solving, within a function","section":true},"371":{"state":"defined","c":3,"title":"Solving, across the program","section":true},"372":{"state":"defined","c":3,"title":"Structures from access patterns","section":true},"373":{"state":"defined","c":3,"title":"The allocation site names the size","section":true},"374":{"state":"defined","c":3,"title":"Classes: tables, constructors, hierarchy","section":true},"375":{"state":"defined","c":3,"title":"Unions, variants and tagged data","section":true},"376":{"state":"defined","c":3,"title":"Types from the boundary","section":true},"377":{"state":"defined","c":3,"title":"Globals and the data sections","section":true},"378":{"state":"defined","c":3,"title":"Strings, tables and constant data","section":true},"379":{"state":"defined","c":3,"title":"Types are checked, not trusted","section":true},"380":{"state":"defined","c":3,"title":"The person's types","section":true},"382":{"state":"defined","c":3,"title":"The idiom engine: a rewrite is a rule and a proof obligation","section":true},"383":{"state":"defined","c":3,"title":"A solver in the verifier","section":true},"384":{"state":"defined","c":3,"title":"Undoing the compiler: arithmetic","section":true},"385":{"state":"defined","c":3,"title":"Undoing the compiler: loops","section":true},"386":{"state":"defined","c":3,"title":"Undoing the compiler: calls","section":true},"387":{"state":"defined","c":3,"title":"64-bit arithmetic on 32-bit machines, and its cousins","section":true},"388":{"state":"defined","c":3,"title":"Structuring without `goto`","section":true},"389":{"state":"defined","c":3,"title":"Extraction by cost","section":true},"390":{"state":"defined","c":3,"title":"Expressions and variables","section":true},"391":{"state":"defined","c":3,"title":"Names","section":true},"392":{"state":"defined","c":3,"title":"Files and modules","section":true},"393":{"state":"defined","c":3,"title":"Language idiom: C","section":true},"394":{"state":"defined","c":3,"title":"Language idiom: C++","section":true},"395":{"state":"defined","c":3,"title":"Language idiom: Rust","section":true},"396":{"state":"defined","c":3,"title":"Toolchain packs: the original compiler as an oracle","section":true},"397":{"state":"defined","c":3,"title":"Matching search","section":true},"398":{"state":"defined","c":3,"title":"The readability score","section":true},"400":{"state":"defined","c":3,"title":"The query store","section":true},"401":{"state":"defined","c":3,"title":"Function units and summaries","section":true},"402":{"state":"defined","c":3,"title":"Persistence","section":true},"403":{"state":"defined","c":3,"title":"Memory","section":true},"404":{"state":"defined","c":3,"title":"Parallelism","section":true},"405":{"state":"defined","c":3,"title":"Incremental sessions","section":true},"406":{"state":"defined","c":3,"title":"Programs of many images","section":true},"407":{"state":"defined","c":3,"title":"Sibling builds","section":true},"408":{"state":"defined","c":3,"title":"The corpus at scale","section":true},"410":{"state":"defined","c":3,"title":"The platform interface","section":true},"411":{"state":"defined","c":3,"title":"Devices as descriptions","section":true},"412":{"state":"defined","c":3,"title":"The clock, interrupts and DMA","section":true},"413":{"state":"defined","c":3,"title":"Threads and the scheduler","section":true},"414":{"state":"defined","c":3,"title":"Graphics: the PlayStation's GPU","section":true},"415":{"state":"defined","c":3,"title":"Sound: the SPU","section":true},"416":{"state":"defined","c":3,"title":"Input, storage and the disc","section":true},"417":{"state":"defined","c":3,"title":"The PlayStation 2: vector units","section":true},"418":{"state":"defined","c":3,"title":"The PlayStation 2: the IOP and its modules","section":true},"419":{"state":"defined","c":3,"title":"The PlayStation 2: the GS and the rest","section":true},"420":{"state":"defined","c":3,"title":"Windows beyond the console: windows, GDI, Direct3D, DirectSound","section":true},"421":{"state":"defined","c":3,"title":"High-level replacement, proved","section":true},"422":{"state":"defined","c":3,"title":"The game, not the homebrew","section":true},"423":{"state":"defined","c":3,"title":"The browser","section":true},"425":{"state":"defined","c":3,"title":"Epochs","section":true},"426":{"state":"defined","c":3,"title":"Tier one: code revealed once","section":true},"427":{"state":"defined","c":3,"title":"Tier two: a finite set of variants","section":true},"428":{"state":"defined","c":3,"title":"Tier three: code generated at run time","section":true},"429":{"state":"defined","c":3,"title":"Tier four: a machine inside the program","section":true},"430":{"state":"defined","c":3,"title":"The residual engine grows up","section":true},"431":{"state":"defined","c":3,"title":"Coverage-directed discovery","section":true},"432":{"state":"defined","c":3,"title":"Protection, within the line","section":true},"434":{"state":"defined","c":3,"title":"The rest of MIPS: the PSP and the Nintendo 64","section":true},"435":{"state":"defined","c":3,"title":"PowerPC: the GameCube, the Wii, the Xbox 360, the PlayStation 3","section":true},"436":{"state":"defined","c":3,"title":"SH: the Dreamcast, the Saturn, the 32X","section":true},"437":{"state":"defined","c":3,"title":"68000: the Mega Drive, the Amiga, the classic Macintosh, the arcade boards","section":true},"438":{"state":"defined","c":3,"title":"The 8-bit and 16-bit machines: 6502, 65816, Z80, the Game Boy's processor","section":true},"439":{"state":"defined","c":3,"title":"ARM before Thumb-2: the Game Boy Advance, the DS, the 3DS","section":true},"440":{"state":"defined","c":3,"title":"x86 beyond Windows: DOS, the original Xbox, Linux, macOS","section":true},"441":{"state":"defined","c":3,"title":"64-bit ARM and x86 today: the phone, the Switch, the current consoles","section":true},"442":{"state":"defined","c":3,"title":"RISC-V and the microcontrollers","section":true},"443":{"state":"defined","c":3,"title":"Firmware containers and the blob","section":true},"444":{"state":"defined","c":3,"title":"Managed and bytecode programs","section":true},"445":{"state":"defined","c":3,"title":"Importing descriptions","section":true},"446":{"state":"defined","c":3,"title":"Language runtimes","section":true},"448":{"state":"defined","c":3,"title":"Provenance: every pointer has an origin","section":true},"449":{"state":"defined","c":3,"title":"Globals leave the address space","section":true},"450":{"state":"defined","c":3,"title":"The stack leaves the address space","section":true},"451":{"state":"defined","c":3,"title":"The heap leaves the address space","section":true},"452":{"state":"defined","c":3,"title":"Pointer width","section":true},"453":{"state":"defined","c":3,"title":"Byte order and alignment","section":true},"454":{"state":"defined","c":3,"title":"Function pointers and tables","section":true},"455":{"state":"defined","c":3,"title":"The checked build is the safety net","section":true},"456":{"state":"defined","c":3,"title":"The mixed program","section":true},"457":{"state":"defined","c":3,"title":"Off the original's libraries","section":true},"459":{"state":"defined","c":3,"title":"The model is an interface","section":true},"460":{"state":"defined","c":3,"title":"Why: every fact answers for itself","section":true},"461":{"state":"defined","c":3,"title":"The person and the model as authors","section":true},"462":{"state":"defined","c":3,"title":"Agents on the program","section":true},"463":{"state":"defined","c":3,"title":"Changing the program","section":true},"464":{"state":"defined","c":3,"title":"Back to the original","section":true},"465":{"state":"defined","c":3,"title":"Programs in relation","section":true},"466":{"state":"defined","c":3,"title":"The archive","section":true},"469":{"state":"defined","c":2,"title":"`FunctionBuilder::add_incoming` adds a phi incoming after the fact"},"470":{"state":"defined","c":2,"title":"The interpreter exposes a read-only view of a frame's values"},"471":{"state":"defined","c":2,"title":"`Kind` moves to ra-asm-protos with no IR dependency"},"472":{"state":"accepted","c":1,"title":"The UPX fixtures' section names are checked in beside them"}},"milestones":[{"id":2,"title":"A: the image","tasks":[],"sections":[3,4,5,6]},{"id":7,"title":"B: the instructions","tasks":[8,9,10],"sections":[]},{"id":11,"title":"C: functions and control flow","tasks":[12,13,14,15],"sections":[]},{"id":16,"title":"D: the IR and the lift","tasks":[17,18,19,20],"sections":[]},{"id":21,"title":"E: raising","tasks":[22,23,24,25],"sections":[]},{"id":26,"title":"F: the backends","tasks":[27,28,30,31,29,54],"sections":[]},{"id":32,"title":"G: the pipeline and the workbench","tasks":[33,34,36,35,59,60,62,135,138],"sections":[]},{"id":40,"title":"I: 32-bit x86","tasks":[41,42,43,55,56,57,58,67,136],"sections":[]},{"id":44,"title":"J: from a correct port to a readable one","tasks":[45,46,61,47,63,64,48,49,50,69,70,51,134],"sections":[]},{"id":37,"title":"H: containers and hosts","tasks":[39,71,72,73],"sections":[]},{"id":74,"title":"K: ARM","tasks":[38,75,76,77,78],"sections":[]},{"id":79,"title":"L: MIPS and the PlayStation family","tasks":[80,141,81,144,82,145,83,146,150,84,151,85,86,147,142,87,148,152],"sections":[]},{"id":88,"title":"M: PowerPC and the rest","tasks":[89,149,90,91,92,143,93,153,94],"sections":[]},{"id":95,"title":"N: platform runtimes, a console program as a PC program","tasks":[96,97,98,99,100,101],"sections":[]},{"id":102,"title":"O: signatures and libraries","tasks":[103,104,105],"sections":[]},{"id":106,"title":"P: the IR interpreter and dynamic analysis","tasks":[107,108,109,53,110,111],"sections":[]},{"id":112,"title":"Q: decompilation depth","tasks":[113,114,115,116,117],"sections":[]},{"id":118,"title":"R: the port as a codebase","tasks":[119,120,121,122,123],"sections":[]},{"id":124,"title":"S: the workbench end game","tasks":[125,126,127,128,129],"sections":[]},{"id":130,"title":"T: scale and release","tasks":[52,131,132,133,137,139,140],"sections":[]},{"id":154,"title":"The proving ground","tasks":[156,157,158,159,161,162,163,164,165,167,168,467,170,171,172,173,174,175,176,178,179,180,181,182,183,184,185,187,188,189,190,191,192,193,194,195,197,198,199,201,202,203,204,205,207,208,209,211,212,213],"sections":[155,160,166,169,177,186,196,200,206,210]},{"id":214,"title":"The real program, proven","tasks":[216,217,219,220,221,222,223,224,225,226,227,229,230,231,232,233,234,236,237,238,239,240,241,243,244,245,246,247,248,250,251,252,253,254,255,257,258,259,260,262,263,264,265,266,268,269,270,271,273,274,275,276,277],"sections":[215,218,228,235,242,249,256,261,267,272]},{"id":278,"title":"Machines from descriptions: MIPS, the PlayStation and the EE","tasks":[280,281,282,283,284,285,286,288,289,290,291,292,293,294,295,297,298,299,301,302,303,304,305,306,307,308,309,310,311,312,314,315,316,317,318,319,320,321,322,323,324,325,327,328,329,330,331,332,334,335,336,337,338,339,340,341,342,343,344,345,346,348,349,350,351,352,353,354,355,356,357,358,359,360,361,362,364,365,366],"sections":[279,287,296,300,313,326,333,347,363]},{"id":367,"title":"Types and data","tasks":[],"sections":[368,369,370,371,372,373,374,375,376,377,378,379,380]},{"id":381,"title":"The source","tasks":[],"sections":[382,383,384,385,386,387,388,389,390,391,392,393,394,395,396,397,398]},{"id":399,"title":"The store and scale","tasks":[],"sections":[400,401,402,403,404,405,406,407,408]},{"id":409,"title":"Platform runtimes and hardware","tasks":[],"sections":[410,411,412,413,414,415,416,417,418,419,420,421,422,423]},{"id":424,"title":"Dynamic code","tasks":[],"sections":[425,426,427,428,429,430,431,432]},{"id":433,"title":"Every machine, every container","tasks":[],"sections":[434,435,436,437,438,439,440,441,442,443,444,445,446]},{"id":447,"title":"Liberation","tasks":[],"sections":[448,449,450,451,452,453,454,455,456,457]},{"id":458,"title":"The living model","tasks":[],"sections":[459,460,461,462,463,464,465,466]},{"id":468,"title":"Look-back","tasks":[469,470,471,472],"sections":[]}],"states":{"accepted":116,"defined":180,"blocked":10,"review":3,"failed":2},"complexity":[[1,13,23],[2,40,97],[3,36,55],[4,25,17],[5,2,3]],"crates":[["ras (app)",26436,137],["ra-asm-analysis",9923,52],["ra-asm-arch",906,6],["ra-asm-arm64",2825,18],["ra-asm-emit",18177,218],["ra-asm-format",4286,38],["ra-asm-host",3340,37],["ra-asm-ir",8806,91],["ra-asm-jvm",5689,34],["ra-asm-lift",58203,317],["ra-asm-machine",4945,73],["ra-asm-mips",1894,26],["ra-asm-msp430",1224,7],["ra-asm-pe",14484,76],["ra-asm-platform",18029,190],["ra-asm-port",1885,5],["ra-asm-ppc",2910,17],["ra-asm-protos",17337,23],["ra-asm-residual",1120,5],["ra-asm-riscv",1479,10],["ra-asm-sh",2443,15],["ra-asm-testing",1565,30],["ra-asm-verify",5302,49],["ra-asm-vu",1040,4],["ra-asm-wasm",1255,1],["ra-asm-x86",587,8]],"forms":{"x86":349,"x87":74,"a64":147,"a64_adapter":71,"thumb":29,"thumb_decoder_lines":1341,"mips_lift_lines":3306,"sh_decoder_lines":770},"boundary":[["Win32 protos",6601],["Win32 names",3290],["Win32 host (driver.c)",5417],["interp host.rs",2664],["rhipper.rs runtime",2635],["printf / os shim",577]],"runtimes":{"psx":{"lines":7974,"tests":101,"fixtures":3,"golden":3},"ps2":{"lines":2035,"tests":17,"fixtures":5,"golden":1},"n64":{"lines":842,"tests":9,"fixtures":2,"golden":2},"psp":{"lines":453,"tests":5,"fixtures":2,"golden":2},"dreamcast":{"lines":633,"tests":7,"fixtures":1,"golden":1},"shared":{"lines":6092,"tests":51}},"java":{"runs":true,"port":true,"port_lines":2199,"plain":true,"plain_listing":true,"brought":{"8":["features"],"17":["records"],"21":["patterns"],"25":["features","records","patterns"]},"everyday":true,"library":37,"opcodes":202,"releases":{"8":{"listing":true,"output":true},"9":{"listing":true,"output":true},"10":{"listing":true,"output":true},"11":{"listing":true,"output":true},"12":{"listing":true,"output":true},"13":{"listing":true,"output":true},"14":{"listing":true,"output":true},"15":{"listing":true,"output":true},"16":{"listing":true,"output":true},"17":{"listing":true,"output":true},"18":{"listing":true,"output":true},"19":{"listing":true,"output":true},"20":{"listing":true,"output":true},"21":{"listing":true,"output":true},"22":{"listing":true,"output":true},"23":{"listing":true,"output":true},"24":{"listing":true,"output":true},"25":{"listing":true,"output":true}},"lines":5689,"tests":34},"fixtures":{"cols":["x86-32","x86-64","AArch64","ARM32","MIPS"],"rows":[["PE",[22,22,2,0,0]],["ELF",[1,2,3,8,4]],["Mach-O",[0,1,1,0,0]],["XBE",[1,0,0,0,0]],["PS-X EXE",[0,0,0,0,3]],["UPX-packed",[2,1,0,0,0]],["with symbols",[21,21,2,0,3]]]},"golden":31};
+const $ = (s) => document.querySelector(s);
+const h = (tag, attrs = {}, html = "") => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); e.innerHTML = html; return e; };
+const avg = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+const fmt = (v) => Number(v).toLocaleString("en-US");
+const famScore = (f) => Math.max(...f.platforms.map((p) => avg(p.s)));
+const famBest = (f) => STAGES.map((_, i) => Math.max(...f.platforms.map((p) => p.s[i])));
+const STATE = { accepted: "acc", defined: "def", blocked: "blk", review: "rev", failed: "blk", in_progress: "rev" };
+
+if (!M) {
+  document.querySelector(".wrap").prepend(h("p", { class: "panel" }, "This is the page's template. Build the report with <span class=\"mono\">python docs/coverage/build.py</span> and open <span class=\"mono\">site/index.html</span>."));
+  throw new Error("no measurements");
+}
+
+// the measurements the page names
+const crateMap = Object.fromEntries(M.crates.map(([n, loc, t]) => [n, { loc, t }]));
+const fxRow = (name) => (M.fixtures.rows.find((r) => r[0] === name) || [name, [0, 0, 0, 0]])[1];
+const pe = fxRow("PE"), elf = fxRow("ELF"), macho = fxRow("Mach-O");
+const boundary = Object.fromEntries(M.boundary);
+const GLOBAL = { ...M.forms, win32: fmt((boundary["Win32 protos"] || 0) + (boundary["Win32 names"] || 0)),
+  pe_x86: pe[0] + pe[1], arm_fixtures: pe[2] + pe[3] + elf[2] + elf[3] + macho[2] + macho[3], thumb_decoder_lines: fmt(M.forms.thumb_decoder_lines),
+  mips_lift_lines: fmt(M.forms.mips_lift_lines), sh_decoder_lines: fmt(M.forms.sh_decoder_lines) };
+// the consoles' platform runtimes: each console's own lines, and the rest's beside the PlayStation's
+const RUNTIME_NAMES = { psx: "PlayStation", ps2: "PlayStation 2", n64: "Nintendo 64", psp: "PSP", dreamcast: "Dreamcast", shared: "shared by all" };
+const runtime = (id) => M.runtimes[id] || { lines: 0, tests: 0, fixtures: 0, golden: 0 };
+const consoleIds = Object.keys(M.runtimes).filter((id) => id !== "shared");
+consoleIds.forEach((id) => { GLOBAL["rt_" + id] = fmt(runtime(id).lines); });
+GLOBAL.rt_others = fmt(consoleIds.filter((id) => id !== "psx").reduce((a, id) => a + runtime(id).lines, 0));
+GLOBAL.console_fixtures = consoleIds.reduce((a, id) => a + runtime(id).fixtures, 0);
+// Java: a release with a committed class that javap's listing agrees with is verified at the
+// container and the decoder
+const java = M.java || { opcodes: 0, releases: {}, lines: 0, tests: 0, runs: false, library: 0, port: false, port_lines: 0, plain: false };
+const javaRuns = (r) => java.runs && r.output;
+const javaFamily = FAMILIES.find((f) => f.id === "java");
+Object.assign(GLOBAL, { jvm_opcodes: java.opcodes, jvm_releases: Object.keys(java.releases).length, jvm_listings: Object.values(java.releases).filter((r) => r.listing).length,
+  jvm_runs: Object.values(java.releases).filter(javaRuns).length, jvm_all: java.runs && java.plain ? javaFamily.platforms.length : Object.values(java.releases).filter(javaRuns).length,
+  jvm_library: java.library, jvm_lines: fmt(java.lines), jvm_port_lines: fmt(java.port_lines), jvm_tests: java.tests });
+javaFamily.platforms.forEach((p) => {
+  const fixture = java.releases[p.release];
+  const add = (text) => { p.d = (p.d ? p.d + "; " : "") + text; };
+  if (!fixture || !fixture.listing) {
+    // a release no JDK still compiles for: the plain fixture, its class files' version set to the release's,
+    // lifts and runs to what java printed; no compiler of the release has written a class for it
+    if (java.runs && java.plain) {
+      // the lift is verified for a release without subroutines; before Java 7 a compiler wrote them, and
+      // only code written by hand holds the lift of those
+      p.s[2] = p.release >= 7 ? 5 : 4; p.s[3] = 4; p.s[5] = 4; p.s[6] = 3;
+      // as classes of the release, the fixture's port in C prints what java printed
+      if (java.port) { p.s[4] = 4; p.s[5] = 5; }
+      // and they read and decode as javap lists them
+      if (java.plain_listing) { p.s[0] = 5; p.s[1] = 5; }
+      add("a fixture in the release's class file format decodes as javap lists it, lifts and runs to java's output, and ports to C; no class from the release's own compiler yet");
+    }
+    return;
+  }
+  p.s[0] = 5; p.s[1] = 5; p.s[2] = 3;
+  add("a compiled class decodes as javap lists it, and its operand stack walks to the depth javac wrote");
+  // lifted and run under the runtime, the fixture prints what java printed: the lift is verified, its functions
+  // come out with their own parameters, and the runtime is the part of the library the fixtures touch
+  if (javaRuns(fixture)) { p.s[2] = 5; p.s[3] = 4; p.s[5] = 4; p.s[6] = 3; add("lifted and run, it prints what java prints"); }
+  // written as C and compiled with the C runtime, the program prints the same: the oracle agrees with the port
+  if (javaRuns(fixture) && java.port) { p.s[4] = 4; p.s[5] = 5; add("its port in C prints the same"); }
+  // what the releases brought, compiled for this one: each a program that runs lifted and as a port
+  const brought = ((java.brought || {})[p.release] || []).map((name) => JAVA_BROUGHT[name]).filter(Boolean);
+  if (java.runs && brought.length) add("compiled for it, these run too: " + brought.join("; "));
+});
+// the runtime: with the everyday library (strings, numbers, characters, a list, a map) answered by both
+// runtimes and held to a fixture, a release that runs has a working one; no collector and no threads yet
+if (java.runs && java.port && java.everyday) javaFamily.platforms.forEach((p) => { if (p.s[6] === 3) p.s[6] = 4; });
+if (java.runs) javaFamily.tag = java.port ? "porting" : "lifting";
+const milestone = (id) => M.milestones.find((m) => m.id === id) || { tasks: [], sections: [] };
+const sectionTasks = (id) => { // the tasks under a section: the ids that follow it in its milestone up to the next section
+  for (const m of M.milestones) { const i = m.sections.indexOf(id); if (i >= 0) { const next = m.sections[i + 1] ?? Infinity; return m.tasks.filter((t) => t > id && t < next); } }
+  return [];
+};
+function famCards(f) {
+  const s = f.scope || {}, ids = new Set(s.ids || []);
+  (s.milestones || []).forEach((m) => milestone(m).tasks.forEach((t) => ids.add(t)));
+  (s.exclude || []).forEach((t) => ids.delete(t));
+  const c = { acc: 0, def: 0, blk: 0, rev: 0, env: (s.sections || []).length, ids: [...ids] };
+  ids.forEach((id) => { const n = M.nodes[id]; if (n) c[STATE[n.state] || "def"]++; });
+  return c;
+}
+FAMILIES.forEach((f) => { f.cards = famCards(f); });
+const fill = (str, f) => str.replace(/\{(\w+)\}/g, (_, k) => {
+  if (k === "cards") return f.cards.ids.length;
+  if (k === "accepted") return f.cards.acc;
+  if (k === "blocked") return f.cards.blk;
+  if (/^s\d+$/.test(k)) return sectionTasks(+k.slice(1)).length;
+  return k in GLOBAL ? GLOBAL[k] : `{${k}}`;
+});
+
+// header numbers
+const totalTasks = Object.values(M.states).reduce((a, b) => a + b, 0);
+const totalTests = M.crates.reduce((a, r) => a + r[2], 0);
+const totalLoc = M.crates.reduce((a, r) => a + r[1], 0);
+["head", "head2"].forEach((id) => { $("#" + id).textContent = M.head; });
+$("#date").textContent = M.date;
+$("#ntests").textContent = fmt(totalTests);
+$("#ngolden").textContent = M.golden;
+$("#ncards").textContent = fmt(totalTasks);
+$("#ncommits").textContent = fmt(M.total_commits);
+
+// KPIs
+const plats = FAMILIES.flatMap((f) => f.platforms);
+const working = plats.filter((p) => avg(p.s) >= 3).length;
+[[String(FAMILIES.length), "", "CPU families on the map"], [String(plats.length), "", "platforms and consoles"], [String(working), "/" + plats.length, "platforms with a working lift"],
+ [fmt(M.states.accepted || 0), "/" + fmt(totalTasks), "cards accepted"], [fmt(totalTests), "", "tests"], [String(M.golden), "", "golden outputs"], [(totalLoc / 1000).toFixed(1) + "k", "", "lines of Rust"]]
+  .forEach(([b, sm, s]) => $("#kpis").append(h("div", { class: "kpi" }, `<b>${b}<small>${sm}</small></b><span>${s}</span>`)));
+
+// rank
+[...FAMILIES].sort((a, b) => famScore(b) - famScore(a)).forEach((f) => {
+  const sc = famScore(f);
+  $("#rank").append(h("div", { class: "row" }, `<span><a href="#f-${f.id}" style="color:var(--text);text-decoration:none">${f.name.split(" · ")[0]}</a> <span class="dim" style="font-size:.78rem">${f.tag}</span></span><div class="meter"><i style="width:${sc / 5 * 100}%;background:linear-gradient(90deg, var(--l2), ${f.color})"></i></div><span class="num">${sc.toFixed(2)}</span>`));
+});
+
+// legend
+LEVELS.forEach((l, i) => $("#legend").append(h("span", {}, `<i class="L${i}"></i>${i} · ${l}`)));
+$("#legend").append(h("span", {}, `<span class="blk" style="margin:0 6px 0 0">blocked</span>cards waiting on a decision or a tool`));
+
+// matrix
+const mx = $("#mx");
+mx.append(h("thead", {}, `<tr><th>Platform</th>${STAGES.map((s, i) => `<th title="${STAGE_TIPS[i]}">${s}</th>`).join("")}<th>Score</th></tr>`));
+const tb = h("tbody");
+FAMILIES.forEach((f) => {
+  tb.append(h("tr", { class: "fam" }, `<td colspan="10">${f.name}</td>`));
+  f.platforms.forEach((p) => {
+    const sc = avg(p.s);
+    tb.append(h("tr", {}, `<td class="plat"><b>${p.n}</b>${p.blocked ? '<span class="blk">blocked</span>' : ""}${p.d ? `<small>${p.d}</small>` : ""}</td>` +
+      p.s.map((v, i) => `<td class="cell"><div class="L${v}" title="${STAGES[i]}: ${LEVELS[v]}">${v || "·"}</div></td>`).join("") +
+      `<td class="score"><div class="meter"><i style="width:${sc / 5 * 100}%"></i></div><span class="num dim" style="font-size:.75rem">${sc.toFixed(2)} / 5</span></td>`));
+  });
+});
+mx.append(tb);
+
+// the consoles' scoreboard: the parts of a console's machine, the PlayStation's first
+const PARTS = ["Registers", "Video out", "Renderer", "Input", "Sound", "Text", "Interrupts", "Kernel", "Runs"];
+const PART_TIPS = ["the devices behind the console's registers", "the picture the video output shows reaches the host's window", "the graphics processor draws what a program sends it", "the controllers are the host's pad", "what the console plays reaches the host's sound", "the console's text output is captured", "the machine's interrupts reach the program", "the BIOS or kernel a program calls is answered", "a carrier runs a program against the machine"];
+// null: the console has no such part (a user module sees no register; a console without a kernel)
+const CONSOLES = [
+  { id: "psx", s: [5, 5, 5, 5, 4, 5, 5, 5, 5], d: "Every device in software; its kernel answered, or a ROM's own run from reset; homebrew, a BIOS ROM and a commercial disc; the interpreter and a compiled port" },
+  { id: "ps2", s: [3, 4, 4, 0, 0, 5, 4, 4, 3], d: "The EE's side: timers, the GIF and its DMA channel, the GS in software, the EE kernel answered; pads, sound and files wait for the IOP; a program runs from main" },
+  { id: "n64", s: [4, 5, 0, 5, 4, 5, 5, null, 5], d: "The RCP's interfaces and the PIF; the frame buffer the video interface shows; interrupts as the VR4300's exception into the program's own handler; the RSP runs no task and the RDP draws nothing" },
+  { id: "psp", s: [null, 5, 0, 5, 4, 5, null, 3, 5], d: "A user module's calls: the display, the controller, the sound channels, the clock, the threads; the graphics engine runs no display list" },
+  { id: "dreamcast", s: [3, 4, 0, 4, 0, 4, 3, 0, 0], d: "Holly's interrupts, the Maple bus, the video output, the SH-4's timers and serial port, at their registers; no carrier runs an SH-4 program yet; the renderer, the AICA and the drive are not there" },
+];
+(function () {
+  const cs = $("#cs");
+  cs.append(h("thead", {}, `<tr><th>Console</th>${PARTS.map((p, i) => `<th title="${PART_TIPS[i]}">${p}</th>`).join("")}<th title="lines of the console's runtime">Lines</th><th title="tests of the console's runtime">Tests</th><th title="fixtures, and those with a golden output">Fixtures</th></tr>`));
+  const body = h("tbody");
+  CONSOLES.forEach((c) => {
+    const r = runtime(c.id);
+    body.append(h("tr", {}, `<td class="plat"><b>${RUNTIME_NAMES[c.id]}</b><small>${c.d}</small></td>` +
+      c.s.map((v, i) => v === null ? `<td class="cell"><div style="color:var(--dim);border:1px dashed var(--rule)" title="${PARTS[i]}: no such part on this console">n/a</div></td>`
+        : `<td class="cell"><div class="L${v}" title="${PARTS[i]}: ${LEVELS[v]}">${v || "·"}</div></td>`).join("") +
+      `<td class="num">${fmt(r.lines)}</td><td class="num">${r.tests}</td><td class="num">${r.fixtures}<span class="dim"> · ${r.golden}</span></td>`));
+  });
+  const shared = runtime("shared");
+  body.append(h("tr", {}, `<td class="plat"><b>Shared by all</b><small>The boundary and the memory map, the host and its headless form, the window, the clock, the rasterizer, the scan-out, the pad, the disc</small></td><td colspan="${PARTS.length}"></td><td class="num">${fmt(shared.lines)}</td><td class="num">${shared.tests}</td><td></td>`));
+  cs.append(body);
+})();
+
+// radar
+function radar(vals, color) {
+  const cx = 140, cy = 140, R = 96, n = vals.length;
+  const pt = (i, r) => { const a = -Math.PI / 2 + i * 2 * Math.PI / n; return [cx + Math.cos(a) * r, cy + Math.sin(a) * r]; };
+  let s = `<svg class="radar" viewBox="0 0 280 280" role="img" aria-label="Best level per stage">`;
+  for (let k = 1; k <= 5; k++) s += `<polygon points="${vals.map((_, i) => pt(i, R * k / 5).join(",")).join(" ")}" fill="none" stroke="var(--rule)" stroke-width="${k === 5 ? 1.2 : .6}"/>`;
+  vals.forEach((_, i) => { const [x, y] = pt(i, R); s += `<line x1="${cx}" y1="${cy}" x2="${x}" y2="${y}" stroke="var(--rule)" stroke-width=".6"/>`; });
+  s += `<polygon points="${vals.map((v, i) => pt(i, R * v / 5).join(",")).join(" ")}" fill="${color}" fill-opacity=".28" stroke="${color}" stroke-width="2"/>`;
+  vals.forEach((v, i) => { const [x, y] = pt(i, R * v / 5); s += `<circle cx="${x}" cy="${y}" r="3" fill="${color}"/>`; });
+  STAGES.forEach((st, i) => { const [x, y] = pt(i, R + 22); s += `<text x="${x}" y="${y + 4}" text-anchor="middle" class="lbl" style="font-size:10px">${st}</text>`; });
+  return s + "</svg>";
+}
+
+// family panels
+const PILL = { acc: "accepted", def: "defined", blk: "blocked", rev: "review", env: "section" };
+FAMILIES.forEach((f) => {
+  const c = f.cards, tot = Math.max(1, c.acc + c.def + c.blk + c.rev + c.env * 4);
+  const seg = (v, cls) => v ? `<i class="${cls}" style="width:${v / tot * 100}%"></i>` : "";
+  const keyState = (id, s) => s === "env" ? "env" : (STATE[(M.nodes[id] || {}).state] || "def");
+  const el = h("article", { class: "fam", id: `f-${f.id}`, style: `--fc:${f.color}` });
+  el.innerHTML = `
+    <div class="side">
+      <div class="tag">${f.tag}</div>
+      <h3>${f.name}</h3>
+      <div class="big">${famScore(f).toFixed(2)}<small> / 5 best platform</small></div>
+      ${radar(famBest(f), f.color)}
+      <div class="cards">
+        <div class="eyebrow">Cards</div>
+        <div class="stack">${seg(c.acc, "s-acc")}${seg(c.rev, "s-rev")}${seg(c.def, "s-def")}${seg(c.blk, "s-blk")}${seg(c.env * 4, "s-env")}</div>
+        <div class="keys"><span><i class="s-acc"></i>${c.acc} accepted</span>${c.rev ? `<span><i class="s-rev"></i>${c.rev} in review</span>` : ""}<span><i class="s-def"></i>${c.def} defined</span>${c.blk ? `<span><i class="s-blk"></i>${c.blk} blocked or failed</span>` : ""}<span><i class="s-env"></i>${c.env} sections</span></div>
+      </div>
+    </div>
+    <div style="display:grid;gap:16px;align-content:start">
+      <p>${f.blurb}</p>
+      <div class="facts">${f.facts.map(([b, s]) => `<div class="fact"><b>${fill(b, f)}</b><span>${s}</span></div>`).join("")}</div>
+      <div><div class="eyebrow" style="margin-bottom:8px">Platforms</div><div class="plats">${f.platforms.map((p) => `
+        <div class="plat"><span><b>${p.n}</b>${p.blocked ? '<span class="blk">blocked</span>' : ""}</span>
+        <span class="strip" aria-label="levels ${p.s.join(", ")}">${p.s.map((v, i) => `<i class="L${v}" title="${STAGES[i]}: ${v} ${LEVELS[v]}"></i>`).join("")}</span>
+        ${p.d ? `<small>${p.d}</small>` : ""}</div>`).join("")}</div></div>
+      <div><div class="eyebrow" style="margin-bottom:8px">Key cards</div><ul class="list">${f.keyCards.map(([id, t, s]) => { const st = keyState(id, s);
+        return `<li><span class="id">${st === "env" ? "§" : "#"}${id}</span><span>${t}</span><span class="pill p-${st === "rev" ? "def" : st}">${PILL[st]}</span></li>`; }).join("")}</ul></div>
+      ${f.note ? `<p class="note">${f.note}</p>` : ""}
+    </div>`;
+  $("#fams").append(el);
+});
+
+// hbars
+function hbars(sel, rows, show = fmt, color = "linear-gradient(90deg, var(--l3), var(--accent))") {
+  const max = Math.max(1, ...rows.map((r) => r[1]));
+  rows.forEach(([k, v, c]) => $(sel).append(h("div", { class: "r" }, `<span title="${k}">${k}</span><div class="t"><i style="width:${v / max * 100}%;background:${c || color}"></i></div><span>${show(v)}</span>`)));
+}
+hbars("#loc", [...M.crates].sort((a, b) => b[1] - a[1]).map(([n, loc]) => [n, loc]));
+hbars("#tests", [...M.crates].filter((r) => r[2]).sort((a, b) => b[2] - a[2]).map(([n, , t]) => [n, t]));
+hbars("#forms", [["x86 lift", M.forms.x86, "var(--accent)"], ["AArch64 lift", M.forms.a64, "var(--warn-t)"], ["x87 lift", M.forms.x87, "var(--accent)"], ["AArch64 adapter", M.forms.a64_adapter, "var(--warn-t)"], ["Thumb-2 lift", M.forms.thumb, "var(--warn-t)"]].sort((a, b) => b[1] - a[1]));
+hbars("#boundary", M.boundary.map(([k, v]) => [k, v, "var(--accent)"]).sort((a, b) => b[1] - a[1]), (v) => v ? fmt(v) + " ln" : "—");
+hbars("#runtimes", Object.keys(M.runtimes).map((id) => [RUNTIME_NAMES[id] || id, runtime(id).lines, id === "shared" ? "var(--dim)" : "var(--debug)"]).sort((a, b) => b[1] - a[1]), (v) => fmt(v) + " ln");
+
+// fixtures matrix
+$("#fixt").innerHTML = `<thead><tr><th>Container</th>${M.fixtures.cols.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>${M.fixtures.rows.map(([n, v]) => `<tr><td>${n}</td>${v.map((x) => `<td class="${x ? "yes" : "no"} num">${x || "·"}</td>`).join("")}</tr>`).join("")}</tbody>`;
+
+// donut
+(function () {
+  const colors = { accepted: "var(--ok)", defined: "var(--l3)", blocked: "var(--err)", review: "var(--warn)", failed: "var(--trace)", in_progress: "var(--debug)" };
+  const data = Object.entries(M.states).sort((a, b) => b[1] - a[1]).map(([k, v]) => [k || "unset", v, colors[k] || "var(--dim)"]);
+  const tot = Math.max(1, data.reduce((a, d) => a + d[1], 0)), cx = 100, cy = 100, r = 70, w = 26;
+  let a0 = -Math.PI / 2, s = "";
+  data.forEach(([, v, c]) => {
+    const a1 = a0 + v / tot * Math.PI * 2 - 1e-6, big = a1 - a0 > Math.PI ? 1 : 0;
+    s += `<path d="M ${cx + r * Math.cos(a0)} ${cy + r * Math.sin(a0)} A ${r} ${r} 0 ${big} 1 ${cx + r * Math.cos(a1)} ${cy + r * Math.sin(a1)}" fill="none" stroke="${c}" stroke-width="${w}"/>`;
+    a0 = a1 + 1e-6;
+  });
+  s += `<text x="${cx}" y="${cy - 2}" text-anchor="middle" class="lbl" style="font:600 26px var(--f-display)">${Math.round((M.states.accepted || 0) / tot * 100)}%</text><text x="${cx}" y="${cy + 16}" text-anchor="middle">accepted</text>`;
+  data.forEach(([k, v, c], i) => { s += `<rect x="200" y="${30 + i * 24}" width="12" height="12" rx="2" fill="${c}"/><text x="218" y="${40 + i * 24}" class="lbl">${k.replace("_", " ")}</text><text x="315" y="${40 + i * 24}" text-anchor="end">${v}</text>`; });
+  $("#donut").innerHTML = s;
+})();
+
+// a nice axis maximum and its ticks
+function axis(max) {
+  const step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000].find((s) => max / s <= 5) || Math.ceil(max / 5);
+  const top = Math.max(step, Math.ceil(max / step) * step);
+  return { top, ticks: Array.from({ length: top / step + 1 }, (_, i) => i * step) };
+}
+
+// complexity grouped bars
+(function () {
+  const d = M.complexity, { top, ticks } = axis(Math.max(...d.flatMap((r) => [r[1], r[2]]))), x0 = 40, y0 = 180, H = 150, bw = 26;
+  let s = "";
+  ticks.forEach((t) => { const y = y0 - t / top * H; s += `<line x1="${x0}" x2="410" y1="${y}" y2="${y}" stroke="var(--rule)" stroke-width=".6"/><text x="${x0 - 6}" y="${y + 4}" text-anchor="end">${t}</text>`; });
+  d.forEach(([c, acc, open], i) => {
+    const gx = x0 + 20 + i * 74;
+    s += `<rect x="${gx}" y="${y0 - acc / top * H}" width="${bw}" height="${acc / top * H}" fill="var(--ok)" rx="2"/><rect x="${gx + bw + 4}" y="${y0 - open / top * H}" width="${bw}" height="${open / top * H}" fill="var(--l3)" rx="2"/>`;
+    s += `<text x="${gx + bw / 2}" y="${y0 - acc / top * H - 4}" text-anchor="middle" class="lbl">${acc}</text><text x="${gx + bw * 1.5 + 4}" y="${y0 - open / top * H - 4}" text-anchor="middle" class="lbl">${open}</text><text x="${gx + bw + 2}" y="${y0 + 16}" text-anchor="middle">c${c}</text>`;
+  });
+  s += `<rect x="290" y="0" width="10" height="10" fill="var(--ok)" rx="2"/><text x="305" y="9">accepted</text><rect x="350" y="0" width="10" height="10" fill="var(--l3)" rx="2"/><text x="365" y="9">open</text>`;
+  $("#cx").innerHTML = s;
+})();
+
+// family cards
+(function () {
+  const max = Math.max(1, ...FAMILIES.map(({ cards: c }) => c.acc + c.rev + c.def + c.blk + c.env * 4));
+  FAMILIES.forEach(({ name, cards: c }) => {
+    const seg = (v, cls) => v ? `<i class="${cls}" style="display:inline-block;width:${v / max * 100}%;height:100%"></i>` : "";
+    $("#famcards").append(h("div", { class: "r" }, `<span>${name.split(" · ")[0]}</span><div class="t" style="display:flex">${seg(c.acc, "s-acc")}${seg(c.rev, "s-rev")}${seg(c.def, "s-def")}${seg(c.blk, "s-blk")}${seg(c.env * 4, "s-env")}</div><span>${c.ids.length}</span>`));
+  });
+})();
+
+// pace
+(function () {
+  const d = M.commits, { top, ticks } = axis(Math.max(...d.map((r) => r[1]))), x0 = 40, y0 = 180, H = 150, W = 370;
+  const slot = W / Math.max(1, d.length), bw = Math.min(60, slot * .7), peak = Math.max(...d.map((r) => r[1]));
+  let s = "";
+  ticks.forEach((t) => { const y = y0 - t / top * H; s += `<line x1="${x0}" x2="410" y1="${y}" y2="${y}" stroke="var(--rule)" stroke-width=".6"/><text x="${x0 - 6}" y="${y + 4}" text-anchor="end">${t}</text>`; });
+  const every = Math.ceil(d.length / 8);
+  d.forEach(([k, v], i) => {
+    const x = x0 + i * slot + (slot - bw) / 2, hh = v / top * H;
+    s += `<rect x="${x}" y="${y0 - hh}" width="${bw}" height="${hh}" rx="2" fill="${v === peak ? "var(--accent)" : "var(--l3)"}"><title>${k}: ${v}</title></rect>`;
+    if (d.length <= 10) s += `<text x="${x + bw / 2}" y="${y0 - hh - 5}" text-anchor="middle" class="lbl">${v}</text>`;
+    if (i % every === 0 || i === d.length - 1) s += `<text x="${x + bw / 2}" y="${y0 + 16}" text-anchor="middle">${k.slice(5)}</text>`;
+  });
+  $("#pace").innerHTML = s;
+})();
+
+// phases: cards for the first three, sections for the rest
+(function () {
+  const P = [[154, "Phase 1", "Fast tiers, instruction and function vectors, level checkers, the scoreboard. Exists to cut reruns.", ["all"]],
+    [214, "Phase 2", "A real XP-era program, end to end, on x86.", ["x86", "Win32"]],
+    [278, "Phase 3", "The table mechanism, a qemu harness, MIPS, big-endian, the PlayStation, the EE, ARM vectors.", ["MIPS", "PS1", "PS2", "ARM"]],
+    [367, "Phase 4", "Constraint-solved types, classes, unions, globals.", ["all"]],
+    [381, "Phase 5", "Idioms with proofs, structuring without goto, names, toolchain packs.", ["all"]],
+    [399, "Phase 6", "Query store, incremental sessions, programs of many images.", ["all"]],
+    [409, "Phase 7", "Devices as descriptions, GPU, SPU, VU, IOP, GS, Direct3D.", ["PS1", "PS2", "Win32", "web"]],
+    [424, "Phase 8", "Epochs, packers, JITs, bytecode machines inside programs.", ["all"]],
+    [433, "Phase 9", "PSP, N64, PowerPC, SH, 68000, 8-bit, GBA/DS/3DS, Switch, RISC-V, firmware.", ["MIPS", "PPC", "SH", "68k", "6502", "Z80", "ARM", "RISC-V"]],
+    [447, "Phase 10", "Pointers, stack and heap leave the original address space; byte order; width.", ["all"]],
+    [458, "Phase 11", "The model as an interface, agents on the program, the archive.", ["all"]]];
+  P.forEach(([id, p, d, chips]) => {
+    const m = milestone(id), acc = m.tasks.filter((t) => (M.nodes[t] || {}).state === "accepted").length;
+    const n = m.tasks.length ? `${m.tasks.length} cards · ${acc} accepted` : `${m.sections.length} sections`;
+    const pct = m.tasks.length ? acc / m.tasks.length * 100 : 0;
+    $("#phases").append(h("div", { class: "phase" }, `<div class="eyebrow">${p}</div><b>${m.title || ""}</b><span class="mono dim" style="font-size:.74rem">${n}</span><div class="meter"><i style="width:${pct}%"></i></div><p>${d}</p><div class="chips">${chips.map((c) => `<span class="chip">${c}</span>`).join("")}</div>`));
+  });
+})();
+</script>
