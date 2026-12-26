@@ -103,6 +103,10 @@ pub struct Cdvd {
     block: usize,
     /// The sectors read since the start.
     pub sectors: u64,
+    /// A command came while another was at work, which interrupts.
+    refused: bool,
+    /// The last commands with their parameters, and whether the drive was at work.
+    last: std::collections::VecDeque<(u8, Vec<u8>, bool)>,
 }
 
 impl Default for Cdvd {
@@ -132,6 +136,8 @@ impl Cdvd {
             answer: std::collections::VecDeque::new(),
             settings: vec![0; SETTINGS],
             changed: false,
+            refused: false,
+            last: std::collections::VecDeque::new(),
             block: 0,
             sectors: 0,
         }
@@ -252,6 +258,20 @@ impl Cdvd {
         }
     }
 
+    /// What the drive does and was last told, for a look at a boot that stopped.
+    pub fn report(&self) -> String {
+        let reading = self.reading.as_ref().map(|r| (r.at, r.left));
+        format!(
+            "drive {:#x} left {} reading {reading:?} waiting {:?} error {:#x} interrupt {} last {:x?}",
+            self.drive,
+            self.left,
+            self.waiting(),
+            self.error,
+            self.interrupt,
+            self.last
+        )
+    }
+
     fn at_work(&self) -> bool {
         self.left > 0 || self.reading.is_some()
     }
@@ -264,9 +284,15 @@ impl Cdvd {
 
     /// A command of the drive.
     fn start(&mut self, command: u8, parameters: &[u8]) {
+        self.last.push_back((command, parameters.to_vec(), self.at_work()));
+        if self.last.len() > 16 {
+            self.last.pop_front();
+        }
         if self.at_work() {
             self.error = error::AT_WORK;
             self.failed = true;
+            self.interrupt |= 1;
+            self.refused = true;
             return;
         }
         self.drive = command;
@@ -489,12 +515,13 @@ impl Cdvd {
 
     /// Lets `cycles` pass; whether a command ended, which interrupts.
     pub fn tick(&mut self, cycles: u32) -> bool {
+        let refused = std::mem::take(&mut self.refused);
         if self.left == 0 {
-            return false;
+            return refused;
         }
         self.left = self.left.saturating_sub(cycles);
         if self.left > 0 {
-            return false;
+            return refused;
         }
         let Some(&Reading { at, left, size, .. }) = self.reading.as_ref() else {
             self.interrupt |= 1;
@@ -506,7 +533,7 @@ impl Cdvd {
             self.sector = self.sector(at, size);
             if self.sector.is_some() {
                 self.sectors += 1;
-                return false;
+                return refused;
             }
             self.error = error::PAST_THE_END;
             self.failed = true;
@@ -599,6 +626,18 @@ mod tests {
             assert_eq!((bytes.as_slice(), last), (&[n; 2048][..], n == 4));
         }
         assert_eq!((drive.read(0x05), drive.read(0x08)), (READY, 1));
+    }
+
+    #[test]
+    fn a_command_to_a_drive_at_work_interrupts_and_leaves_its_read() {
+        let mut drive = with_disc("busy", 20);
+        ask(&mut drive, 6, &[3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        ask(&mut drive, 0, &[]);
+        assert!(drive.tick(1) && drive.read(0x08) == 1 && drive.at_work());
+        while drive.waiting().is_none() {
+            drive.tick(100_000);
+        }
+        assert!(drive.take().1);
     }
 
     #[test]

@@ -731,7 +731,9 @@ impl Native {
         let heat = self.heat.entry(at).or_default();
         *heat += 1;
         let heat = *heat;
-        if heat != 1 && heat % HOT != 0 {
+        // Ever less often: what was asked for is on its way, and reading the code again costs more
+        // than interpreting it.
+        if heat != 1 && !(heat % HOT == 0 && (heat / HOT).is_power_of_two()) {
             return false;
         }
         if let Some(met) = &mut self.met {

@@ -215,7 +215,9 @@ impl Ipu {
 
     pub(super) fn read(&self, at: u32) -> u64 {
         let busy = u64::from(self.busy()) << 63;
-        let (inside, queued) = self.held();
+        // A command that ran out of bits goes on from an earlier one here, but took all there were:
+        // a program waits to see that before it brings more.
+        let ((inside, queued), at_bit) = if self.short { ((0, 0), 0) } else { (self.held(), self.bits.at & 0x7f) };
         match at & 0xf0 {
             0x00 => {
                 // Outside the two commands that answer here the register shows the next bits.
@@ -226,7 +228,7 @@ impl Ipu {
                 let out = self.out.len().min(FIFO) as u32;
                 u64::from(self.control | queued as u32 | out << 4 | self.pattern << 8 | if self.busy() { BUSY } else { 0 })
             }
-            0x20 => (self.bits.at & 0x7f | queued << 8 | inside << 16) as u64,
+            0x20 => (at_bit | queued << 8 | inside << 16) as u64,
             0x30 => u64::from(self.top) | if matches!(self.command >> 28, 1..=4) { busy } else { 0 },
             _ => 0,
         }
@@ -792,6 +794,24 @@ mod tests {
         ipu.run();
         assert_eq!((ipu.read(0) as u32, ipu.read(0x20) & 0x7f), (0x2233_4455, 8));
         assert!(ipu.calls);
+    }
+
+    /// A block whose coefficients stop in the middle: the unit has taken all it was given.
+    #[test]
+    fn a_command_out_of_bits_has_taken_them_all() {
+        let mut ipu = Ipu::default();
+        ipu.write(0, 0);
+        ipu.weights = [[16; 64]; 2];
+        // The first coefficient, then ones of one until the quadword is full.
+        let bit = |n: usize| if n < 3 { n == 0 } else { n % 3 != 2 };
+        let bytes: [u8; 16] = std::array::from_fn(|k| (0..8).fold(0, |all, n| all << 1 | u8::from(bit(8 * k + n))));
+        ipu.feed(std::array::from_fn(|n| u32::from_le_bytes(std::array::from_fn(|k| bytes[4 * n + k]))));
+        ipu.write(0, 0x2c00_0000 | 1 << 16);
+        while ipu.run() {
+            ipu.resume();
+        }
+        assert!(ipu.short, "the command had bits enough");
+        assert_eq!((ipu.read(0x20), ipu.read(0x10) & 0xf, ipu.read(0x10) >> 31 & 1), (0, 0, 1));
     }
 
     #[test]

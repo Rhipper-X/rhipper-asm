@@ -505,6 +505,7 @@ vu1 {:?}  vu0 {:?}  gs {:?}",
 {}
 dmac control {:#x} enable {:#x}",
             self.ipu.report(),
+            self.drivers.cdvd.report(),
             self.d_control,
             self.d_enable
         );
