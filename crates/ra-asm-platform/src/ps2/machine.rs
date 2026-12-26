@@ -1114,6 +1114,12 @@ iop channel {n}: {:x?}",
             }
             0x1000_8000..=0x1000_dfff => {
                 let Some(n) = channel(at) else { return };
+                // One that has moved all it had and was given more is only here still at work: its end
+                // comes no sooner than the processor's turn is over.
+                if at & 0xf0 == 0 && value & BUSY != 0 && self.dma[n].quadwords != 0 && self.ending(n) {
+                    self.clock.cancel(|event| *event == Event::Dma(n));
+                    self.end(n);
+                }
                 let channel = &mut self.dma[n];
                 match at & 0xf0 {
                     0x00 => {
@@ -1532,6 +1538,25 @@ mod tests {
         hardware.write32(0x1000_b420, 0x80);
         hardware.write32(0x1000_b400, 0x105);
         assert_eq!(hardware.read32(0x1000_b400), 0x105);
+    }
+
+    /// A program that sends two packets in one turn of the processor sends both.
+    #[test]
+    fn a_channel_given_more_before_its_end_is_seen_moves_that_too() {
+        let mut hardware = Machine::new(Vec::new()).hardware;
+        hardware.write32(0x1000_e000, 1);
+        for (from, to, word) in [(0x0, 0x2000, 7), (0x100, 0x3000, 9)] {
+            hardware.set_words(1 << 31 | from, [word, 0, 0, 0]);
+            hardware.write32(0x1000_d080, from);
+            hardware.write32(0x1000_d010, to);
+            hardware.write32(0x1000_d020, 1);
+            hardware.write32(0x1000_d000, 0x100);
+        }
+        assert_eq!([0x2000, 0x3000].map(|at| hardware.read32(at)), [7, 9]);
+        // The second is still to end, once.
+        assert_eq!(hardware.read32(0x1000_d000), 0x100);
+        hardware.advance(TURN);
+        assert_eq!(hardware.read32(0x1000_d000), 0);
     }
 
     #[test]
