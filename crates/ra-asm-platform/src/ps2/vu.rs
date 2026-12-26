@@ -6,6 +6,7 @@
 use super::float;
 
 mod micro;
+pub mod native;
 
 /// The accumulator's place in an operation's target.
 const ACC: usize = 32;
@@ -41,6 +42,9 @@ pub struct Vu {
     /// The byte of the next pair of a program.
     pc: usize,
     pipeline: micro::Pipeline,
+    native: native::Native,
+    /// The program memory may have been written since a program last ran.
+    pub changed: bool,
     /// The data and the program.
     pub memory: Vec<u8>,
     pub program: Vec<u8>,
@@ -87,6 +91,8 @@ impl Vu {
             ran: [0; 3],
             pc: 0,
             pipeline: micro::Pipeline::default(),
+            native: native::Native::default(),
+            changed: true,
             memory: vec![0; size],
             program: vec![0; size],
         }

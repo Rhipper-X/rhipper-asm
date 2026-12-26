@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -18,13 +18,14 @@ use ra_asm_platform::ps2::native::{Code, Compiled, Compiler, Enter, Offsets, Reg
 
 use crate::late::News;
 
+pub mod vectors;
 pub mod whole;
 
 /// The most regions of a DLL, and the compilers beside the run.
 const TOGETHER: usize = 48;
 const WORKERS: usize = 4;
 /// Raised when the code made of a region changes.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// The record a DLL exports, or a part of an executable has, as its C has it.
 #[repr(C)]
@@ -206,17 +207,25 @@ fn build(at: &Path, source: &ra_asm_lift::ee::Source) -> anyhow::Result<()> {
     build.run()
 }
 
-fn load(dll: &PathBuf) -> anyhow::Result<Vec<Compiled>> {
-    let wide: Vec<u16> = dll.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+fn load(dll: &Path) -> anyhow::Result<Vec<Compiled>> {
+    let record = export(dll, c"ra_ee")?.cast::<Record>();
     // SAFETY: the DLL is one `compile` made, whose record is a `Record`; it is never unloaded.
-    let record = unsafe {
+    read(unsafe { &*record })
+}
+
+/// What `dll`, which is never unloaded, has as `name`.
+fn export(dll: &Path, name: &std::ffi::CStr) -> anyhow::Result<*const c_void> {
+    // A path from the root: another would be looked for beside the program too.
+    let dll = std::path::absolute(dll)?;
+    let wide: Vec<u16> = dll.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings end in a zero.
+    let at = unsafe {
         let module = LoadLibraryW(wide.as_ptr());
         anyhow::ensure!(module != 0, "cannot load {}: {}", dll.display(), std::io::Error::last_os_error());
-        let record = GetProcAddress(module, c"ra_ee".as_ptr()).cast::<Record>();
-        anyhow::ensure!(!record.is_null(), "{} is no code of the main processor's", dll.display());
-        &*record
+        GetProcAddress(module, name.as_ptr())
     };
-    read(record)
+    anyhow::ensure!(!at.is_null(), "{} has no {}", dll.display(), name.to_string_lossy());
+    Ok(at)
 }
 
 /// The code a record names.

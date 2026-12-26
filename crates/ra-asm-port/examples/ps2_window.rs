@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
     let [main, drivers] = ra_asm_port::ee::Beside::shown(&kept)?;
     machine.compile_with(Box::new(main));
     machine.compile_drivers_with(Box::new(drivers));
+    machine.compile_programs_with(ra_asm_port::ee::vectors::Programs::both(&kept)?);
     ra_asm_port::ee::whole::play(&mut machine)
 }
 

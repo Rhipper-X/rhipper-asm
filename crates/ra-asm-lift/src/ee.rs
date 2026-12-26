@@ -318,6 +318,10 @@ fn lower(function: &mut ra_asm_ir::Function, region: &Region, offsets: &Offsets)
                 }
                 Inst::Call { callee: Callee::Direct(ref name), .. } if name == "ra_interpret" => {
                     let word = region.word(ip as u32).unwrap_or(0);
+                    // `sync` has nothing to wait for: every access before it is through.
+                    if offsets.of == Processor::Main && word & 0xfc00_003f == 0xf {
+                        continue;
+                    }
                     let args = vec![me(), (Type::I32, Operand::Int(i128::from(ip))), (Type::I32, Operand::Int(i128::from(word)))];
                     instruction.inst = call("ra_interpret", Type::Void, args);
                     new.push(instruction);

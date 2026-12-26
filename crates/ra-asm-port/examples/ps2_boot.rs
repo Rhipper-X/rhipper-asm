@@ -32,6 +32,11 @@ fn main() {
         let [main, drivers] = ra_asm_port::ee::Beside::new(dir.as_ref()).expect("the compiler starts");
         machine.compile_with(Box::new(main));
         machine.compile_drivers_with(Box::new(drivers));
+        machine.compile_programs_with(ra_asm_port::ee::vectors::Programs::both(dir.as_ref()).expect("the compiler starts"));
+        // PS2_SHADOW: the vector units' programs run interpreted as well, and what differs is said.
+        if std::env::var_os("PS2_SHADOW").is_some() {
+            machine.shadow_programs();
+        }
     }
     let mut seen_at = std::collections::HashMap::new();
     // PS2_PRESS: a pad, and what is held on it when: `frame:buttons` and so on, the buttons in

@@ -76,6 +76,8 @@ fn words(numbers: &mut Numbers) -> Vec<u32> {
         for funct in [0, 1, 2, 3, 4, 5, 6, 7, 22, 24, 25, 26, 28, 29, 30, 31, 36, 40, 41, 48, 50, 52, 54] {
             words.push(17 << 26 | 16 << 21 | register(16) | register(11) | register(6) | funct);
         }
+        // `sync`, of loads and stores and of the pipeline.
+        words.extend([0xf, 0x40f]);
         words.push(17 << 26 | 20 << 21 | register(11) | register(6) | 32);
         words.extend([17 << 26 | register(16) | register(11), 17 << 26 | 4 << 21 | register(16) | register(11)]);
         words.extend([17 << 26 | 2 << 21 | register(16) | 31 << 11, 17 << 26 | 6 << 21 | register(16) | 31 << 11]);

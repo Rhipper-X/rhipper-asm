@@ -417,6 +417,7 @@ fn run(rom: Vec<u8>, kept: [Vec<Compiled>; 2], args: &[String]) -> anyhow::Resul
     let [of_main, of_drivers] = kept;
     machine.compile_with(Box::new(Built { kept: of_main, beside: main }));
     machine.compile_drivers_with(Box::new(Built { kept: of_drivers, beside: drivers }));
+    machine.compile_programs_with(super::vectors::Programs::both(&cache)?);
     plug(&mut machine);
     if !headless {
         load(&mut machine, args.first().map(Path::new))?;

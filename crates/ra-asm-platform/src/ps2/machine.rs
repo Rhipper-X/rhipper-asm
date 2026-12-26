@@ -229,6 +229,20 @@ impl Machine {
         self.arrived = true;
     }
 
+    /// Has the vector units' programs compiled as they come. The main processor reads the flags of
+    /// the first unit, so all of them are kept there.
+    pub fn compile_programs_with(&mut self, compilers: [Box<dyn super::vu::native::Compiler>; 2]) {
+        let [first, second] = compilers;
+        self.hardware.vu0.compile_with(first, true);
+        self.hardware.vu1.compile_with(second, false);
+    }
+
+    /// Has the vector units' programs run both compiled and interpreted, and say where they part.
+    pub fn shadow_programs(&mut self) {
+        self.hardware.vu0.shadow();
+        self.hardware.vu1.shadow();
+    }
+
     /// The regions of code the run asked its compiler for, and those it has.
     pub fn compiled(&self) -> (usize, usize) {
         (self.native.wanted, self.native.have)
@@ -502,6 +516,7 @@ vu1 {:?}  vu0 {:?}  gs {:?}",
         let _ = write!(
             out,
             "
+{}
 {}
 dmac control {:#x} enable {:#x}",
             self.ipu.report(),
@@ -1090,9 +1105,15 @@ iop channel {n}: {:x?}",
         match at {
             0..=0x0fff_ffff if u64::from(at) < RAM_SIZE => Some((&mut self.ram, place)),
             0x1100_0000..=0x1100_ffff => Some(match at >> 14 & 3 {
-                0 => (&mut self.vu0.program, place & 0xfff),
+                0 => {
+                    self.vu0.changed = true;
+                    (&mut self.vu0.program, place & 0xfff)
+                }
                 1 => (&mut self.vu0.memory, place & 0xfff),
-                2 => (&mut self.vu1.program, place & 0x3fff),
+                2 => {
+                    self.vu1.changed = true;
+                    (&mut self.vu1.program, place & 0x3fff)
+                }
                 _ => (&mut self.vu1.memory, place & 0x3fff),
             }),
             0x1c00_0000..=0x1c1f_ffff => Some((&mut self.drivers.ram, place & (drivers::RAM - 1))),

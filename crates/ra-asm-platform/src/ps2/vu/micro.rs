@@ -75,6 +75,21 @@ impl Vu {
         if let Some(start) = start {
             self.pc = usize::from(start) * 8 % size;
         }
+        if self.native.shadowed {
+            self.run_shadowed(kick, LIMIT);
+        } else if !self.run_compiled(kick, LIMIT) {
+            self.interpret(kick);
+        }
+        if let Some(began) = began {
+            meter::add(meters::VU_NANOS, began.elapsed().as_nanos() as u64);
+            meter::add(meters::PROGRAMS, 1);
+            meter::add(meters::PAIRS, self.ran[1] - pairs);
+        }
+    }
+
+    /// Runs the program at the unit's place pair by pair.
+    pub(super) fn interpret(&mut self, kick: &mut dyn FnMut(&[u8], usize)) {
+        let size = self.program.len();
         let flags = Flags { mac: self.mac, status: self.status, clip: self.clip };
         self.pipeline = Pipeline { ready: vec![[0; 4]; 33], seen: flags, ..Pipeline::default() };
         let mut branch = None;
@@ -105,11 +120,6 @@ impl Vu {
             kick(&self.memory, packet);
         }
         self.settle(u64::MAX);
-        if let Some(began) = began {
-            meter::add(meters::VU_NANOS, began.elapsed().as_nanos() as u64);
-            meter::add(meters::PROGRAMS, 1);
-            meter::add(meters::PAIRS, self.ran[1] - pairs);
-        }
     }
 
     /// Lets what is through by `cycle` show.
@@ -348,7 +358,7 @@ impl Vu {
             105 => self.set_integer(it, self.itop),
             108 => *kicked = Some(usize::from(self.vi[is]) * 16 % self.memory.len()),
             112..=122 | 124..=126 => {
-                let (result, takes) = self.elementary(code, fs, (word >> 21 & 3) as usize);
+                let (result, takes) = Self::elementary_of(code, self.f[fs], (word >> 21 & 3) as usize);
                 self.pipeline.p = Some((cycle + takes, result));
             }
             _ => {}
@@ -356,9 +366,8 @@ impl Vu {
     }
 
     /// The elementary functions, with the cycles each takes.
-    fn elementary(&self, code: u32, fs: usize, lane: usize) -> (u32, u64) {
+    pub(super) fn elementary_of(code: u32, v: [u32; 4], lane: usize) -> (u32, u64) {
         const ONE: u32 = 0x3f80_0000;
-        let v = self.f[fs];
         let real = |bits: u32| f32::from_bits(bits);
         let add = |a: u32, b: u32| float::add(a, b).value;
         let squares = || (0..3).map(|n| float::mul(v[n], v[n]).value).fold(0, add);

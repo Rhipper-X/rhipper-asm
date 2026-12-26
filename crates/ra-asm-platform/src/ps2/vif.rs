@@ -225,6 +225,7 @@ impl Vif {
             0x31 => self.column = four(data),
             0x4a => {
                 let size = vu.program.len();
+                vu.changed = true;
                 for (n, word) in data.iter().enumerate() {
                     let at = (immediate as usize * 8 + 4 * n) % size;
                     vu.program[at..at + 4].copy_from_slice(&word.to_le_bytes());
