@@ -321,9 +321,14 @@ impl Target {
         self.abi().shared_positions
     }
 
-    /// The size of a pointer and of a stack slot, in bytes.
+    /// The size of a pointer, in bytes.
     pub fn ptr(self) -> i64 {
         i64::from(self.bits / 8)
+    }
+
+    /// The size of a parameter's slot on the stack, in bytes.
+    pub fn stack_slot(self) -> i64 {
+        i64::from(self.abi().stack_slot)
     }
 
     /// The integer type of the address width.

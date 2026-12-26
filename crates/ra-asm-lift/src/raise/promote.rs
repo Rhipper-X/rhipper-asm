@@ -416,7 +416,7 @@ fn run(f: &mut Function, abi: Option<&Abi<'_>>, target: Target) {
                 },
                 address: None,
             });
-            let width = kind.stack_width(target.ptr());
+            let width = kind.stack_width(target.stack_slot());
             let (ty, value) = if width == 8 {
                 (Type::I64, Operand::Local(v))
             } else {
@@ -888,7 +888,7 @@ impl Rewriter<'_> {
         for (k, (kind, offset)) in sig.stack_params.iter().zip(sig.stack_offsets(target)).enumerate() {
             let v = match kind {
                 Kind::Int | Kind::Wide => {
-                    self.stack_word(f, &rsp, stack_base + offset, kind.stack_width(target.ptr()), &format!("sarg{k}"), out)
+                    self.stack_word(f, &rsp, stack_base + offset, kind.stack_width(target.stack_slot()), &format!("sarg{k}"), out)
                 }
                 // A float on the stack (an x86 `cdecl` double) is read as one.
                 Kind::Float | Kind::Double => {

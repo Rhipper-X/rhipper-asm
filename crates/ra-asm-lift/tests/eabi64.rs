@@ -23,6 +23,7 @@ const A0: u32 = 4;
 const A1: u32 = 5;
 const V0: u32 = 2;
 const S0: u32 = 16;
+const GP: u32 = 28;
 const SP: u32 = 29;
 const RA: u32 = 31;
 
@@ -87,7 +88,8 @@ impl Raised {
     }
 }
 
-fn raised(functions: &[(u64, Vec<u32>)]) -> Raised {
+/// The fixture with the functions of a case.
+fn with_functions(functions: &[(u64, Vec<u32>)]) -> Vec<u8> {
     let mut bytes = std::fs::read(root().join("testdata/ps2/hello.elf")).unwrap();
     let offset = |va: u64| (va - TEXT + TEXT_OFFSET) as usize;
     bytes[offset(AT)..offset(AT) + SIZE].fill(0);
@@ -96,10 +98,17 @@ fn raised(functions: &[(u64, Vec<u32>)]) -> Raised {
             bytes[offset(*at) + 4 * k..][..4].copy_from_slice(&word.to_le_bytes());
         }
     }
-    let image = ra_asm_pe::Image::parse(bytes).unwrap();
-    let analysis = ra_asm_analysis::analyze(&image);
-    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
-    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    bytes
+}
+
+fn raised(functions: &[(u64, Vec<u32>)]) -> Raised {
+    raise(&ra_asm_pe::Image::parse(with_functions(functions)).unwrap(), false)
+}
+
+fn raise(image: &ra_asm_pe::Image, standalone: bool) -> Raised {
+    let analysis = ra_asm_analysis::analyze(image);
+    let options = ra_asm_lift::LiftOptions { standalone, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(image, &analysis, options);
     let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Abi);
     let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
     Raised { found: analysis.functions.keys().copied().collect(), module: lifted.module, signatures }
@@ -289,6 +298,29 @@ fn a_callback_begins_where_its_address_says() {
     let answers = vec![addiu(V0, A0, 5), addiu(V0, V0, 2), JR_RA, NOP];
     let raised = raised(&[(AT, hands_over), (SECOND, takes), (THIRD, [dead, answers].concat())]);
     assert!(raised.found.contains(&callback), "{callback:#x} was not found");
+}
+
+/// The parameters past the eighth are a register's size apart on the stack, with none between them.
+#[test]
+fn parameters_on_the_stack_are_a_register_apart() {
+    let lw = |rt: u32, at: u16| i(0x23, SP, rt, at);
+    let takes = vec![lw(V0, 0), lw(3, 8), lw(A0, 16), r(V0, 3, V0, 0, 0x21), JR_RA, r(V0, A0, V0, 0, 0x21)];
+    let raised = raised(&[(AT, takes)]);
+    let signature = &raised.signatures[&raised.function(AT).name];
+    assert_eq!(signature.stack_params.len(), 3, "{signature:?}");
+}
+
+/// Small data past the program's sections is still at its distance from `$gp`, which every function
+/// but the first finds set.
+#[test]
+fn small_data_no_section_has_keeps_its_address() {
+    let bytes = with_functions(&[(AT, vec![JR_RA, i(0x2b, GP, A0, 0x7ff0)])]);
+    let image = ra_asm_pe::Image::parse(bytes).unwrap();
+    let at = image.global_pointer.unwrap() + 0x7ff0;
+    assert!(image.sections.iter().all(|s| at >= image.image_base() + u64::from(s.virtual_address + s.virtual_size)));
+    let raised = raise(&image, true);
+    let body = format!("{:?}", raised.function(AT));
+    assert!(!body.contains("Undef") && body.contains(&at.to_string()), "{at}: {body}");
 }
 
 /// The middle of an interrupt's handler, where it changes to a stack of its own in two halves, is

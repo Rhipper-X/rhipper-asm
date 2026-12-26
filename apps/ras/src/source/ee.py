@@ -68,13 +68,15 @@ register uint8_t *ra_gp __asm__("$28");
 #define RA_ANYF(type) ({ type any; __asm__("# any %1" : "=f"(any) : "i"(__COUNTER__)); any; })
 // The only trap the C has left is the machine code's own `break`.
 #define ra_trap(at, code) __asm__ volatile("break")
+// A whole register is written in none of those a function has to hand back as they were: this
+// compiler would keep only half of one, and the program's own code may have a quadword there.
 __attribute__((always_inline)) static inline ra_u128 ra_lq(void *at) {
-    uint64_t low, high;
+    register uint64_t low __asm__("$2"), high __asm__("$3");
     __asm__ volatile("lq %0, 0(%2)\\n\\tpcpyud %1, %0, $0" : "=&r"(low), "=r"(high) : "r"(at) : "memory");
     return (ra_u128)high << 64 | low;
 }
 __attribute__((always_inline)) static inline void ra_sq(void *at, ra_u128 value) {
-    uint64_t both;
+    register uint64_t both __asm__("$2");
     __asm__ volatile("pcpyld %0, %1, %2\\n\\tsq %0, 0(%3)"
                      : "=&r"(both) : "r"((uint64_t)(value >> 64)), "r"((uint64_t)value), "r"(at) : "memory");
 }
@@ -117,6 +119,7 @@ __attribute__((always_inline)) static inline uint64_t ra_r5900_syscall(uint32_t 
 #define ra_f32_ftz_mul ra_fpu_mul
 #define ra_f32_ftz_div ra_fpu_div
 #define ra_f32_ftz_sqrt ra_fpu_sqrt
+#define ra_f32_ftz_rsqrt ra_fpu_rsqrt
 #define ra_f32_ftz_cvt_s_w ra_fpu_cvt_s_w
 #define ra_f32_ftz_cvt_w_s ra_fpu_cvt_w_s
 #define RA_FLOAT(name, op) __attribute__((always_inline)) static inline uint32_t ra_fpu_##name(uint32_t a, uint32_t b) { \\
@@ -128,6 +131,7 @@ RA_FLOAT(add, "add.s")
 RA_FLOAT(sub, "sub.s")
 RA_FLOAT(mul, "mul.s")
 RA_FLOAT(div, "div.s")
+RA_FLOAT(rsqrt, "rsqrt.s")
 #define RA_FLOAT1(name, op) __attribute__((always_inline)) static inline uint32_t ra_fpu_##name(uint32_t a) { \\
     union { uint32_t w; float f; } x = { .w = a }, z; \\
     __asm__(op " %0, %1" : "=f"(z.f) : "f"(x.f)); \\
@@ -141,6 +145,23 @@ RA_BITCAST(v16u8_u128, ra_v16u8, ra_u128)
 RA_BITCAST(u128_v8u16, ra_u128, ra_v8u16)
 RA_BITCAST(v8u16_u128, ra_v8u16, ra_u128)
 #endif
+'''
+
+# What the compiler calls for a product the processor has no instruction for.
+HELP = '''#include "platform.h"
+uint64_t __muldi3(uint64_t a, uint64_t b) {
+    uint32_t al = (uint32_t)a, ah = (uint32_t)(a >> 32), bl = (uint32_t)b, bh = (uint32_t)(b >> 32);
+    return (uint64_t)al * bl + ((uint64_t)(al * bh + ah * bl) << 32);
+}
+ra_u128 __multi3(ra_u128 a, ra_u128 b) {
+    uint64_t x = (uint64_t)a, y = (uint64_t)b;
+    uint32_t xl = (uint32_t)x, xh = (uint32_t)(x >> 32), yl = (uint32_t)y, yh = (uint32_t)(y >> 32);
+    uint64_t ll = (uint64_t)xl * yl, lh = (uint64_t)xl * yh, hl = (uint64_t)xh * yl, hh = (uint64_t)xh * yh;
+    uint64_t middle = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    uint64_t high = hh + (lh >> 32) + (hl >> 32) + (middle >> 32);
+    high += __muldi3(x, (uint64_t)(b >> 64)) + __muldi3((uint64_t)(a >> 64), y);
+    return (ra_u128)high << 64 | (middle << 32 | (uint32_t)ll);
+}
 '''
 
 
@@ -179,6 +200,10 @@ class Elf:
                         self.sections[name], self.sizes[name] = h[3], h[5]
                     if h[1] == 0x70000006:  # .reginfo, whose last word is $gp
                         self.gp, = struct.unpack_from('<I', data, h[4] + 20)
+            # Memory past a segment's bytes that no section names is `.bss`, as `ras` has it.
+            for _, _, start, _, size, memory, *_ in self.segments:
+                if 'bss' not in self.sections and size and memory - size >= 0x1000:
+                    self.sections['bss'], self.sizes['bss'] = start + size, memory - size
         else:
             # A program without a section table is one section without a name.
             _, _, self.sections[''], _, _, self.sizes[''], *_ = self.segments[0]
@@ -275,14 +300,22 @@ def sources(directory):
 def upper_halves(body, params):
     """A function's body without the reads of the upper halves of registers that nothing gave it:
     `state` + 5 + n is that of `$n`, and only an argument's can hold something. What is there is
-    whatever was, which a program stores beside a value and never looks at. The lines stay as many."""
+    whatever was, which a program stores beside a value and never looks at. The halves of the
+    registers a function hands back as they were are its own to work with in between, and nobody's
+    way to pass a value: they are variables here. The lines stay as many."""
     text = '\n'.join(body)
     if not re.search(r'\bstate\b', text):
         return body
-    at = {m[2]: int(m[3]) for m in re.finditer(r'\b(uint8_t \*)(\w+) = state \+ (\d+);', text)}
-    now = re.sub(r'\buint8_t \*\w+ = state \+ \d+;', ';', text)
+    at = {m[1]: int(m[2]) for m in re.finditer(r'\b(\w+) = state \+ (\d+);', text)}
+    if any(len(re.findall(rf'\b{name} = ', text)) > 1 for name in at):
+        return body
+    now = re.sub(r'(?:\buint8_t \*)?\b\w+ = state \+ \d+;', ';', text)
     for name, n in at.items():
+        now = re.sub(rf'^( *uint8_t \*){name};$', ';', now, flags=re.M)
         now = re.sub(rf'\b{name}\b', f'state + {n}', now)
+    own = {n for n in map(int, re.findall(r'RA_U64\(state \+ (\d+)\)', now)) if n - 5 in (*range(16, 24), 30, 31)}
+    now = re.sub(r'RA_U64\(state \+ (\d+)\)', lambda m: f'upper_{m[1]}' if int(m[1]) in own else m[0], now)
+    now = ''.join(f'uint64_t upper_{n} = RA_ANY(uint64_t); ' for n in sorted(own)) + now
     # The floats have registers of their own.
     arguments = 0 if params == 'void' else sum(not p.lstrip().startswith('float ') for p in params.split(','))
     reads = [int(n) - 5 for n in re.findall(r'RA_U64\(state \+ (\d+)\)', now)]
@@ -559,6 +592,7 @@ def build(directory, path, out, only=None):
         for other in calls[name] | {n for n, c in calls.items() if name in c}:
             kept.setdefault(other, 'it may pass a quadword in a register')
 
+    files['help.c'] = HELP.split('\n')
     platform = ''
     if os.path.exists(os.path.join(directory, 'platform.h')):
         with open(os.path.join(directory, 'platform.h'), encoding='utf-8') as f:

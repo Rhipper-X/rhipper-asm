@@ -56,7 +56,7 @@ programs also build and run as ports.
 | Platform | CPU | Load | Decode | Lift | Source | Runtime | Retail |
 |---|---|:-:|:-:|:-:|:-:|:-:|:-:|
 | PlayStation | MIPS R3000A | ● | ● | ● | ◐ | ● | ● |
-| PlayStation 2 | MIPS R5900 | ● | ● | ● | ◐ | ◐ | ○ |
+| PlayStation 2 | MIPS R5900 | ● | ● | ● | ◐ | ◐ | ◐ |
 | PSP | MIPS Allegrex | ● | ● | ● | ○ | ◐ | ○ |
 | Nintendo 64 | MIPS VR4300 | ● | ● | ● | ○ | ◐ | ○ |
 | Windows | x86, x86-64 | ● | ● | ● | ● | ● | ○ |

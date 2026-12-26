@@ -164,14 +164,14 @@ impl Signature {
         let mut at = 0;
         for kind in &self.stack_params {
             offsets.push(at);
-            at += kind.stack_width(target.ptr());
+            at += kind.stack_width(target.stack_slot());
         }
         offsets
     }
 
     /// The bytes the stack parameters take.
     pub fn stack_bytes(&self, target: Target) -> i64 {
-        self.stack_params.iter().map(|k| k.stack_width(target.ptr())).sum()
+        self.stack_params.iter().map(|k| k.stack_width(target.stack_slot())).sum()
     }
 }
 
@@ -967,14 +967,14 @@ fn infer_from(
             // and a 16-byte copy of the arguments (clang moves two 64-bit ones at once) covers
             // one slot per dword.
             let first = target.first_stack_arg();
-            let slot = Kind::Int.stack_width(target.ptr());
+            let slot = Kind::Int.stack_width(target.stack_slot());
             let mut stack_params = Vec::new();
             if let Some(end) = fact.stack.argument_reads.iter().map(|(&at, &bits)| at + i64::from(bits / 8).max(slot)).max() {
                 let mut at = first;
                 while at < end {
                     let bits = fact.stack.argument_reads.get(&at).copied().unwrap_or(0);
                     let kind = if !target.is_64() && bits == 64 { Kind::Wide } else { Kind::Int };
-                    at += kind.stack_width(target.ptr());
+                    at += kind.stack_width(target.stack_slot());
                     stack_params.push(kind);
                 }
             }
@@ -983,7 +983,7 @@ fn infer_from(
             // reads its later arguments from it, which no read at a known place shows; with four
             // parameters of its six, the last two were words of its frame nothing wrote.
             if !target.is_64() {
-                let mut width: i64 = stack_params.iter().map(|k| k.stack_width(target.ptr())).sum();
+                let mut width: i64 = stack_params.iter().map(|k| k.stack_width(target.stack_slot())).sum();
                 while width < fact.stack.pops {
                     stack_params.push(Kind::Int);
                     width += slot;

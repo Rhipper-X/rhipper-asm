@@ -29,8 +29,11 @@ pub enum ReturnAddress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Abi {
     pub name: &'static str,
-    /// The size of a pointer and of a stack slot, in bytes.
+    /// The size of a pointer, in bytes.
     pub ptr_bytes: u8,
+    /// How far apart the parameters on the stack are, in bytes: a register's size where the
+    /// convention passes all of them as it would in one, else a pointer's.
+    pub stack_slot: u8,
     /// The registers that carry integer and pointer parameters, by position.
     pub int_params: &'static [Reg],
     /// The registers that carry floating-point parameters, by position.
@@ -99,6 +102,7 @@ impl Abi {
 pub const WIN64: Abi = Abi {
     name: "win64",
     ptr_bytes: 8,
+    stack_slot: 8,
     int_params: &[Gpr(1), Gpr(2), Gpr(8), Gpr(9)],
     float_params: &[V(0), V(1), V(2), V(3)],
     shared_positions: true,
@@ -142,6 +146,7 @@ pub const WIN64: Abi = Abi {
 pub const X86: Abi = Abi {
     name: "x86",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(1), Gpr(2)],
     float_params: &[V(0), V(1), V(2)],
     shared_positions: false,
@@ -164,6 +169,7 @@ pub const X86: Abi = Abi {
 pub const AAPCS64: Abi = Abi {
     name: "aapcs64",
     ptr_bytes: 8,
+    stack_slot: 8,
     int_params: &[Gpr(0), Gpr(1), Gpr(2), Gpr(3), Gpr(4), Gpr(5), Gpr(6), Gpr(7)],
     float_params: &[V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7)],
     shared_positions: false,
@@ -207,6 +213,7 @@ pub const AAPCS64: Abi = Abi {
 pub const AAPCS32: Abi = Abi {
     name: "aapcs32",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(0), Gpr(1), Gpr(2), Gpr(3)],
     float_params: &[],
     shared_positions: false,
@@ -231,6 +238,7 @@ pub const AAPCS32: Abi = Abi {
 pub const O32: Abi = Abi {
     name: "o32",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(4), Gpr(5), Gpr(6), Gpr(7)],
     float_params: &[V(12), V(14)],
     shared_positions: false,
@@ -276,6 +284,7 @@ pub const O32: Abi = Abi {
 pub const N32: Abi = Abi {
     name: "n32",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(4), Gpr(5), Gpr(6), Gpr(7), Gpr(8), Gpr(9), Gpr(10), Gpr(11)],
     float_params: &[V(12), V(13), V(14), V(15), V(16), V(17), V(18), V(19)],
     shared_positions: false,
@@ -316,6 +325,7 @@ pub const N32: Abi = Abi {
 pub const EABI64: Abi = Abi {
     name: "eabi64",
     ptr_bytes: 4,
+    stack_slot: 8,
     int_params: N32.int_params,
     float_params: N32.float_params,
     shared_positions: false,

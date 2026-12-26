@@ -628,6 +628,29 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The upper half of a register a function hands back is a variable of its C; that of an
+    /// argument may hold something, and the function stays as it was.
+    #[test]
+    fn the_upper_half_of_a_kept_register_is_a_variable() {
+        let dir = std::env::temp_dir().join(format!("ras-ps2-halves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ee.py"), EE).unwrap();
+        let script = "import ee\n\
+            kept = ['    uint8_t *p = state + 21;', '    RA_U64(p) = 1;', '    f(RA_U64(state + 21), RA_U64(state + 36));']\n\
+            now = ee.upper_halves(kept, 'uint64_t arg0')\n\
+            assert len(now) == len(kept) and 'state' not in ''.join(now), now\n\
+            assert 'upper_21 = 1;' in now[1] and 'f(upper_21, upper_36);' in now[2], now\n\
+            given = ['    f(RA_U64(state + 9), RA_U64(state + 21));']\n\
+            assert ee.upper_halves(given, 'uint64_t arg0') == given\n\
+            assert 'state' not in ee.upper_halves(given, 'void')[0]\n";
+        let ran = Command::new("python").args(["-B", "-c", script]).current_dir(&dir).output();
+        std::fs::remove_dir_all(&dir).unwrap();
+        match ran {
+            Ok(ran) => assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr)),
+            Err(e) => eprintln!("skipped, there is no python: {e}"),
+        }
+    }
+
     #[test]
     fn a_directory_s_entry_is_found_by_its_name() {
         let mut sector = Vec::new();

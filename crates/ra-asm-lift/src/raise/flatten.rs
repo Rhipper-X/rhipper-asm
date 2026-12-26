@@ -705,14 +705,22 @@ fn rebuild(f: &mut Function, d: &Dispatcher) -> bool {
     }
     f.blocks.append(&mut m.blocks);
     // A case block's own phis take on each new edge what they took from the tree block it
-    // replaces; the renaming below gives a variable there the value that reaches the new edge.
+    // replaces: for a variable of the header, what the origin brought there, since the edge goes
+    // past the header. The renaming below gives any other value the one that reaches the edge.
     for (jumper, leaf, via) in &m.edges {
+        let origin = m.arrivals.iter().find(|(j, l, ..)| j == jumper && l == leaf);
         let Some(block) = f.block_mut(*leaf) else { continue };
         for i in &mut block.instrs {
             if let Inst::Phi { incoming, .. } = &mut i.inst
                 && !incoming.iter().any(|(_, from)| from == jumper)
-                && let Some((o, _)) = incoming.iter().find(|(_, from)| from == via).cloned()
+                && let Some((mut o, _)) = incoming.iter().find(|(_, from)| from == via).cloned()
             {
+                if let Some((_, _, origin, subst)) = origin
+                    && let Some((_, _, brought)) = d.phis.iter().find(|(v, ..)| o == Operand::Local(*v))
+                {
+                    o = brought.iter().find(|(_, from)| from == origin).map_or(Operand::Undef, |(o, _)| o.clone());
+                    substitute(&mut o, &substs[*subst]);
+                }
                 incoming.push((o, *jumper));
             }
         }
@@ -934,6 +942,8 @@ fn dominance_frontier(
 
 #[cfg(test)]
 mod tests {
+    use super::{Inst, Operand};
+
     /// A loop that counts down from one of two constants looks like a dispatcher over its count,
     /// but the body brings back the count less one, which the header works out: sent straight to
     /// the body, the first pass had no such value, and the phi in its place was its own input.
@@ -964,5 +974,43 @@ out:
         let before = module.functions[0].clone();
         super::run(&mut module.functions[0]);
         assert_eq!(module.functions[0].blocks, before.blocks);
+    }
+
+    /// The latch joins "go on" and "stop" as constants and goes back to a loop whose own phi
+    /// carries the sum. The next pass takes the sum as it is now, not as it was a pass ago.
+    #[test]
+    fn a_loop_entered_past_the_latch_takes_the_sum_as_it_is() {
+        let text = "define i32 @total(i32 %x) {
+entry:
+  br label %head
+head:
+  %sum = phi i32 [ 0, %entry ], [ %sum.next, %latch ]
+  %got = call i32 @next(i32 %x)
+  %more = icmp eq i32 %got, 33
+  br i1 %more, label %on, label %stop
+on:
+  %sum.on = add i32 %sum, 33
+  br label %latch
+stop:
+  %sum.stop = add i32 %sum, %got
+  br label %latch
+latch:
+  %again = phi i32 [ 1, %on ], [ 0, %stop ]
+  %sum.next = phi i32 [ %sum.on, %on ], [ %sum.stop, %stop ]
+  %c = icmp ne i32 %again, 0
+  br i1 %c, label %head, label %out
+out:
+  ret i32 %sum.next
+}
+declare i32 @next(i32)
+";
+        let mut module = ra_asm_ir::parse::parse(text).unwrap();
+        let f = &mut module.functions[0];
+        super::run(f);
+        let named = |name: &str| f.blocks.iter().flat_map(|b| &b.instrs).find(|i| i.result.is_some_and(|v| f.value_name(v) == name));
+        let (sum, on) = (named("sum").unwrap(), named("sum.on").unwrap().result.unwrap());
+        let Inst::Phi { incoming, .. } = &sum.inst else { panic!("{sum:?}") };
+        assert!(incoming.iter().any(|(o, _)| *o == Operand::Local(on)), "{incoming:?}");
+        assert_eq!(incoming.len(), 2, "{incoming:?}");
     }
 }

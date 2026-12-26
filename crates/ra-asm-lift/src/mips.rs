@@ -1071,6 +1071,15 @@ impl Lifter<'_, '_> {
         if n == 0 {
             return self.m.value_of(block, Type::I64, 0i64);
         }
+        // The small-data pointer a program never changes is its value even where that reaches past
+        // the sections: no caller hands it over, so nothing else would say what it is.
+        if n == GP
+            && self.r5900
+            && self.lifted.standalone
+            && let Some(&gp) = self.uppers.get(&GP)
+        {
+            return self.m.value_of(block, Type::I64, i64::from(gp as i32));
+        }
         let p = self.gpr_ptr(block, n);
         self.m.b.load(block, Type::I64, p, self.m.gpr_name(u32::from(n)))
     }
