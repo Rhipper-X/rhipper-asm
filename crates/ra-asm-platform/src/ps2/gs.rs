@@ -122,6 +122,9 @@ const TOGETHER: usize = 3;
 /// The most texels the decoded textures have among them.
 const DECODED: usize = 32 << 20;
 
+/// The most textures' room kept for the next one that is written to while a draw waits for it.
+const SPARES: usize = 16;
+
 /// A texture as colours, each tile decoded once a primitive reaches it, for as long as nothing is
 /// written to the pages it is in.
 struct Texture {
@@ -143,6 +146,8 @@ pub struct Gs {
     now: u64,
     written: Vec<u64>,
     textures: std::collections::HashMap<Key, Texture>,
+    /// Texels a waiting draw read last.
+    spares: Vec<Arc<Vec<AtomicU32>>>,
     /// The texels of all the textures, and what tells one lookup table from another.
     decoded: usize,
     /// The last two pictures of an interlaced screen, the newer first, and their fields.
@@ -231,6 +236,7 @@ impl Gs {
             now: 1,
             written: vec![0; MEMORY / 8192],
             textures: std::collections::HashMap::new(),
+            spares: Vec::new(),
             decoded: 0,
             fields: [None, None],
             clut_mark: 0,
@@ -471,15 +477,6 @@ impl Gs {
     #[inline]
     fn pixel(&self, base: usize, stride: usize, format: u32, x: usize, y: usize) -> [u8; 4] {
         draw::widened(self.raw(format, base, stride, x, y), format).to_le_bytes()
-    }
-
-    /// Stores `rgba` at (`x`, `y`) of a buffer, under `mask`, whose set bits keep what is there.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn set_pixel(&mut self, base: usize, stride: usize, format: u32, x: usize, y: usize, rgba: [u8; 4], mask: u32) {
-        let value = u32::from_le_bytes(rgba);
-        let (value, keep) = if bits_of(format) == 16 { (draw::narrowed(value), draw::narrowed(mask)) } else { (value, mask) };
-        self.set_raw(format, base, stride, x, y, value, keep);
     }
 
     /// Takes the lookup table `TEX0` names into the table's memory, when it says to.
@@ -756,12 +753,43 @@ impl Gs {
                 let (target, target_width) = (field(self.bitbltbuf, 32, 14) as usize * 256, field(self.bitbltbuf, 48, 6) as usize * 64);
                 let (sx, sy) = (field(self.trxpos, 0, 11) as usize, field(self.trxpos, 16, 11) as usize);
                 let (dx, dy) = (field(self.trxpos, 32, 11) as usize, field(self.trxpos, 48, 11) as usize);
-                let pixels: Vec<[u8; 4]> = (0..rows)
-                    .flat_map(|y| (0..columns).map(move |x| (x, y)))
-                    .map(|(x, y)| self.pixel(source, source_width, format, sx + x, sy + y))
-                    .collect();
-                for (i, rgba) in pixels.into_iter().enumerate() {
-                    self.set_pixel(target, target_width, target_format, dx + i % columns, dy + i / columns, rgba, 0);
+                if columns * rows == 0 {
+                    return;
+                }
+                let memory = &self.memory;
+                let mut pixels = vec![0; columns * rows];
+                draw::share_rows(&mut pixels, columns, &|y, pixels| {
+                    let row = layout::row(format, source, source_width, sy + y);
+                    let mask = u32::MAX >> (32 - bits_of(format));
+                    for (x, pixel) in pixels.iter_mut().enumerate() {
+                        let (at, high) = row.at(sx + x);
+                        *pixel = draw::widened(memory.word(at) >> (8 * (at & 3) + if high { 4 } else { 0 }) & mask, format);
+                    }
+                });
+                let bits = bits_of(target_format);
+                let store = |y: usize| {
+                    let row = layout::row(target_format, target, target_width, dy + y);
+                    for (x, pixel) in pixels[y * columns..][..columns].iter().enumerate() {
+                        let (at, high) = row.at(dx + x);
+                        let shift = 8 * (at & 3) + if high { 4 } else { 0 };
+                        let value = if bits == 16 { draw::narrowed(*pixel) } else { *pixel };
+                        memory.set_word(at, value << shift, u32::MAX >> (32 - bits) << shift);
+                    }
+                };
+                // No two rows share a word where a pixel is two bytes or more, and none goes on in
+                // the next where it fits the buffer.
+                if bits >= 16 && dx + columns <= target_width {
+                    const ROWS: usize = 16;
+                    draw::share(rows.div_ceil(ROWS), &|part| (part * ROWS..rows.min((part + 1) * ROWS)).for_each(store));
+                } else {
+                    (0..rows).for_each(store);
+                }
+                for y in 0..rows {
+                    let row = layout::row(target_format, target, target_width, dy + y);
+                    // No page is less than 64 pixels wide.
+                    for x in (0..columns).step_by(64).chain([columns - 1]) {
+                        self.written[row.at(dx + x).0 % MEMORY / PAGE] = self.now;
+                    }
                 }
             }
             _ => self.transfer = None,
@@ -891,7 +919,16 @@ impl Gs {
             if indexed { self.clut_mark } else { 0 },
             width as u64 | (height as u64) << 32,
         ];
-        let blank = || -> Arc<Vec<AtomicU32>> { Arc::new((0..across * down * TILE.0 * TILE.1).map(|_| AtomicU32::new(0)).collect()) };
+        let size = across * down * TILE.0 * TILE.1;
+        // What was read by nothing but a draw that is done serves again, whatever is in it: a tile
+        // is decoded before it is read.
+        let spares = &mut self.spares;
+        let mut blank = || -> Arc<Vec<AtomicU32>> {
+            match spares.iter().position(|spare| spare.len() == size && Arc::strong_count(spare) == 1) {
+                Some(n) => spares.swap_remove(n),
+                None => Arc::new((0..size).map(|_| AtomicU32::new(0)).collect()),
+            }
+        };
         let mut texture = self.textures.remove(&key).unwrap_or_else(|| {
             let (base, stride) = (field(tex0, 0, 14) as usize * 256, field(tex0, 14, 6) as usize * 64);
             // The corners of every block of the texture's say which pages it is in.
@@ -913,7 +950,11 @@ impl Gs {
             texture.ready.fill(false);
             // What waits still reads the texture as it was.
             if Arc::strong_count(&texture.texels.colours) > 1 {
-                texture.texels.colours = blank();
+                let held = std::mem::replace(&mut texture.texels.colours, blank());
+                if self.spares.len() >= SPARES {
+                    self.spares.remove(0);
+                }
+                self.spares.push(held);
             }
         }
         texture.stamp = self.now;
@@ -1085,6 +1126,35 @@ mod tests {
             [at(&mut gs, 100, 100), at(&mut gs, 103, 100), at(&mut gs, 100, 103), at(&mut gs, 103, 103)],
             [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff]
         );
+    }
+
+    /// A rectangle copied onto a part of itself is what it was before, in any format, and in
+    /// another one has that one's pixels.
+    #[test]
+    fn a_rectangle_is_copied_within_the_memory() {
+        for format in [0, u64::from(PSMCT16), u64::from(PSMT8), u64::from(PSMT4)] {
+            let mut gs = gs();
+            let bits = bits_of(format as u32);
+            let value = |x: usize, y: usize| (x * 7 + y * 31) as u32 & (u32::MAX >> (32 - bits));
+            for (x, y) in (0..40).flat_map(|y| (0..70).map(move |x| (x, y))) {
+                gs.set_raw(format as u32, 0x10_0000, 128, x, y, value(x, y), 0);
+            }
+            gs.register(reg::BITBLTBUF, (0x1000 | 2 << 16 | format << 24) * (1 | 1 << 32));
+            gs.register(reg::TRXPOS, 3 << 32 | 2 << 48);
+            gs.register(reg::TRXREG, 70 | 40 << 32);
+            gs.register(reg::TRXDIR, 2);
+            for (x, y) in (0..40).flat_map(|y| (0..70).map(move |x| (x, y))) {
+                assert_eq!(gs.raw(format as u32, 0x10_0000, 128, x + 3, y + 2), value(x, y), "{format:#x} at {x}, {y}");
+            }
+            assert_eq!(gs.raw(format as u32, 0x10_0000, 128, 1, 1), value(1, 1));
+        }
+        let mut gs = gs();
+        gs.set_raw(0, 0x10_0000, 64, 0, 0, 0x80f8_00f8, 0);
+        gs.register(reg::BITBLTBUF, 0x1000 | 1 << 16 | (0x2000 | 1 << 16 | u64::from(PSMCT16) << 24) << 32);
+        gs.register(reg::TRXPOS, 0);
+        gs.register(reg::TRXREG, 1 | 1 << 32);
+        gs.register(reg::TRXDIR, 2);
+        assert_eq!(gs.raw(PSMCT16, 0x20_0000, 64, 0, 0), 0xfc1f);
     }
 
     #[test]
