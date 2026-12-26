@@ -1014,10 +1014,19 @@ fn infer_from(
                 (returns, _) => (returns, Vec::new()),
             };
             let frame_below = (-fact.stack.min_offset).max(0) as u64;
-            // The PlayStation 2's compilers never count on a call to leave one of them alone. Taken
-            // as kept, an argument register a callee happens not to write came through it from the
-            // function's own caller, and so did fifteen parameters it does not take.
-            let mut preserves = if target.open() { NO_SLOTS } else { caller_saved(target) };
+            // Among functions with callers that are not seen, an argument register a callee happens
+            // not to write is not kept: taken as kept, it came through the callee from the
+            // function's own caller, and so did fifteen parameters it does not take. The
+            // temporaries are: a boot ROM's kernel counts in `$t9` over calls that leave it alone.
+            let mut preserves = caller_saved(target);
+            if target.open() {
+                let results = [target.int_return(), target.high_return()];
+                for slot in target.slots() {
+                    if slot.is_xmm() || results.contains(&slot) || target.int_param_slots().contains(&slot) {
+                        preserves[slot.index()] = false;
+                    }
+                }
+            }
             for (kept, written) in preserves.iter_mut().zip(fact.writes) {
                 *kept &= !written;
             }

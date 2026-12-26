@@ -225,8 +225,10 @@ def upper_halves(body, params):
     return body if re.search(r'\bstate\b', now) else now.split('\n')
 
 
-def machine(platform):
-    """The program's calls on the kernel and on the devices, as the console does them."""
+def machine(platform, window):
+    """The program's calls on the kernel and on the devices, as the console does them. The devices
+    are in `window`: a program of the kernel's space reaches them past the memory map, which it
+    has yet to set up when it first does."""
     out = []
     kept = ', '.join(f'"${n}"' for n in (1, *range(4, 16), 24, 25)), ', '.join(f'"$f{n}"' for n in range(20))
     for m in re.finditer(r'^(\w+) (ra_\w+)\(([^)]*)\);(?: // syscall (-?\d+))?$', platform, re.M):
@@ -245,7 +247,7 @@ def machine(platform):
             body += '' if result == 'void' else 'return answer; '
         else:
             bits = re.search(r'\d+$', name)[0]
-            place = f'*(volatile uint{bits}_t *)(uintptr_t)(uint32_t)a0'
+            place = f'*(volatile uint{bits}_t *)(uintptr_t)({window:#x}u | (uint32_t)a0)'
             body += f'{place} = a1; ' if '_write' in name else f'return {place}; '
         out.append(body + '}')
     return '\n'.join(out) + '\n'
@@ -269,22 +271,40 @@ def strings(line, elf):
     return re.sub(r'(?<![\w"])"((?:[^"\\]|\\.)*)"(?!\s*")', at, line)
 
 
+def of_code(lines, change):
+    """`change` over the lines that are not the program's data, where a literal is an array's bytes."""
+    data = False
+    for line in lines:
+        data = data or re.match(r'\w[^"(]*(?:\([^"]*\))? = ', line) is not None
+        yield line if data else change(line)
+        data = data and not line.rstrip().endswith(';')
+
+
 def waits(text):
     """A loop that does nothing but count is a wait, which the compiler would take out."""
     return re.sub(r'^( *do \{\n)((?: *\w+ = [\w +-]+;\n)+)(?= *\} while )', r'\1__asm__ volatile("");\n\2', text, flags=re.M)
 
 
+class Unknown(Exception):
+    """A frame that is not laid out as the ones this knows."""
+
+
 def frames(assembly):
     """The compiler's assembly with every frame a multiple of 16 bytes, which the program's own
-    functions count on when they keep a quadword on the stack and this compiler does not know of."""
-    out, at = [], 0
+    functions count on when they keep a quadword on the stack and this compiler does not know of,
+    and the functions whose frame is not known: name -> why."""
+    out, at, refused = [], 0, {}
     for m in re.finditer(r'^\t\.ent\t(\w+)$.*?^\t\.end\t\1$', assembly, re.M | re.S):
-        out += [assembly[at:m.start()], frame(m[1], m[0])]
+        try:
+            body = frame(m[0])
+        except Unknown as why:
+            body, refused[m[1]] = m[0], str(why)
+        out += [assembly[at:m.start()], body]
         at = m.end()
-    return ''.join(out) + assembly[at:]
+    return ''.join(out) + assembly[at:], refused
 
 
-def frame(name, body):
+def frame(body):
     """One function's part of it. The program's own frame in the C (`own_frame`) is moved to a
     multiple of 16 as well, which spares the code that would round its address up."""
     m = re.search(r'^\s*\.frame\s+(\$\w+),(\d+),.*\bargs= (\d+)', body, re.M)
@@ -292,7 +312,7 @@ def frame(name, body):
     places = re.findall(r'^\s*# frame (.*)$', body, re.M)
     own = [re.fullmatch(r'(?:(\d+)|%lo\(\w+\))?\(\$sp\)', p) for p in places]
     if register != '$sp' or any(o is None for o in own):
-        raise SystemExit(f'{name}: a frame that is not at the stack pointer: {register} {places}')
+        raise Unknown(f'a frame that is not at the stack pointer: {register} {places}')
     # What the function hands its callees stays at the stack pointer; the rest goes up by `shift`,
     # and what its caller left it, above the frame, by `pad` more.
     shift = 8 if own and int(own[0][1] or 0) % 16 else 0
@@ -304,18 +324,20 @@ def frame(name, body):
     for line in body.split('\n'):
         if m := re.match(r'(\s*d?addiu\s+\$sp,\$sp,)(-?\d+)$', line):
             if abs(int(m[2])) != size:
-                raise SystemExit(f'{name}: a stack pointer that moves by part of its frame: {line.strip()}')
+                raise Unknown(f'a stack pointer that moves by part of its frame: {line.strip()}')
             line = m[1] + str(int(m[2]) + (shift + pad) * (1 if int(m[2]) > 0 else -1))
         elif re.match(r'\s*(?!s[wd]\s)\w+\s+\$sp,', line) or (shift and re.match(r'\s*s[wd]\s+\$sp,', line)):
-            raise SystemExit(f'{name}: a stack pointer that is used another way: {line.strip()}')
+            raise Unknown(f'a stack pointer that is used another way: {line.strip()}')
         elif m := re.match(r'(\s*)move\s+(\$\w+),\$sp$', line):
             if moved(0):
                 line = f'{m[1]}addiu\t{m[2]},$sp,{moved(0)}'
+        elif not moved(0) and re.match(r'\s*d?addu\s+\$\w+,\$\w+,\$sp$', line):
+            pass  # An index into what is at the stack pointer, which stays there.
         elif '$sp' in line and not line.lstrip().startswith(('.', '#')):
             now = re.sub(r'^(\s*\w+\s+\$\w+,)(\d+)(\(\$sp\))', lambda m: m[1] + str(moved(int(m[2]))) + m[3], line)
             now = re.sub(r'^(\s*d?addiu\s+\$\w+,\$sp,)(\d+)$', lambda m: m[1] + str(moved(int(m[2]))), now)
             if now == line and not re.match(r'\s*(\w+\s+\$\w+,(\d+\(\$sp\)|\$sp,\d+)|s[wd]\s+\$sp,.*)$', line):
-                raise SystemExit(f'{name}: a use of the stack that is not known: {line.strip()}')
+                raise Unknown(f'a use of the stack that is not known: {line.strip()}')
             line = now
         out.append(line)
     return '\n'.join(out)
@@ -394,6 +416,18 @@ def targets(elf, at, size):
             yield at + n + 4 + ((w & 0xffff ^ 0x8000) - 0x8000) * 4
 
 
+def stored(elf, at, size):
+    """Where machine code stores registers in its frame: the frame's size, and offset -> registers."""
+    frame, stores = 0, collections.defaultdict(set)
+    for w, in struct.iter_unpack('<I', elf.read(at, size & ~3)):
+        op, base, register, offset = w >> 26, w >> 21 & 31, w >> 16 & 31, (w & 0xffff ^ 0x8000) - 0x8000
+        if w >> 16 == 0x27bd and offset < 0 and not frame:  # addiu $sp, $sp, -frame
+            frame = -offset
+        elif op in (43, 57, 63) and base == 29:  # sw, swc1, sd
+            stores[offset].add(register if op != 57 else -1)
+    return frame, stores
+
+
 def breaks(body):
     """Whether what the lift has no more of a function for is its own `break` instructions."""
     traps = re.findall(r'\bra_(unsupported|trap)\(\w+, (\w+)\)', '\n'.join(body))
@@ -419,9 +453,25 @@ def build(directory, path, out, only=None):
             kept[name] = 'the lift does not cover it'
         elif only is not None and name not in only:
             kept[name] = 'it was not asked for'
+        elif re.search(r'\bargblock\b(?! RA_UNUSED)', found[name][3]):
+            # Nobody passes it one: it reads its caller's stack, or jumps through a register with
+            # its own stack as it came, which may be into a body of its own that is gone.
+            kept[name] = 'it goes on with the stack it was given'
         elif any(w >> 26 in (9, 25) and w >> 16 & 31 == 28 or w >> 26 == 0 and w >> 11 & 31 == 28 and w & 63 > 7
                  for w, in struct.iter_unpack('<I', elf.read(int(f['addr'], 16), f['size'] & ~3))):
             kept[name] = 'it sets $gp'
+    # A function with a list of arguments as long as its caller likes puts the registers' at the top
+    # of its frame, right below those on the stack, and walks from the one to the other. The C has
+    # no more than the registers', so it stays, and so does who puts arguments of its on the stack.
+    stack = {name: stored(elf, int(f['addr'], 16), f['size']) for name, f in functions.items()}
+    lists = {int(functions[name]['addr'], 16) for name, (size, stores) in stack.items()
+             if size and 11 in stores[size - 8] and 10 in stores[size - 16]}
+    for name, f in functions.items():
+        at = int(f['addr'], 16)
+        if at in lists:
+            kept.setdefault(name, 'it takes any number of arguments')
+        elif stack[name][1][0] -{*range(16, 24), 30, 31} and lists & set(targets(elf, at, f['size'])):
+            kept.setdefault(name, 'it passes arguments on the stack to one that takes any number')
     # A function that still names the machine's state takes or leaves something in the upper half of a
     # register, which C has no way to say: it stays, and so does who calls it and whom it calls.
     calls, quad = {}, set()
@@ -445,7 +495,7 @@ def build(directory, path, out, only=None):
         with open(os.path.join(directory, 'platform.h'), encoding='utf-8') as f:
             platform = f.read()
     with open(os.path.join(work, 'platform.h'), 'w', encoding='utf-8', newline='\n') as f:
-        f.write('#pragma once\n#include "console.h"\n' + machine(platform))
+        f.write('#pragma once\n#include "console.h"\n' + machine(platform, 0xa0000000 if elf.segments[0][2] >> 29 == 4 else 0))
     if os.path.exists(os.path.join(directory, 'program.h')):
         with open(os.path.join(directory, 'program.h'), encoding='utf-8') as f:
             text = f.read()
@@ -469,7 +519,7 @@ def build(directory, path, out, only=None):
             if its == file and name in kept:
                 lines[start] = f'{HEAD.match(lines[start])["head"]}; // {kept[name]}'
                 lines[start + 1:end + 1] = [''] * (end - start)
-        text = own_frame(waits(volatile('\n'.join(quadwords(strings(line, elf)) for line in lines))))
+        text = own_frame(waits(volatile('\n'.join(of_code(lines, lambda line: quadwords(strings(line, elf)))))))
         # Its own declarations of what the header above defines go.
         text = re.sub(r'^\w[\w ]*\bra_(?:ee|[a-z0-9]+_(?:read|write)\d+)\w*\(.*\);$', '', text, flags=re.M)
         text = re.sub(r'^extern struct (\w+_t) (sec_\w+);$', small, text, flags=re.M)
@@ -483,7 +533,8 @@ def build(directory, path, out, only=None):
         for file in which:
             if ': error: ' not in errors[file] and os.path.exists(os.path.join(work, file + '.s')):
                 with open(os.path.join(work, file + '.s'), encoding='utf-8') as f:
-                    text = frames(f.read())
+                    text, refused = frames(f.read())
+                errors[file] += ''.join(f'\n{file}:{found[name][1] + 1}:1: error: {why}' for name, why in refused.items())
                 with open(os.path.join(work, file + '.s'), 'w', encoding='utf-8', newline='\n') as f:
                     f.write(text)
         good = [file for file in which if ': error: ' not in errors[file]]

@@ -632,6 +632,30 @@ fn the_ps2_memory_map_folds_the_mirrors_of_ram() {
     assert_eq!(ra_asm_pe::load(&psx_hello()).unwrap().memory_region(0x7000_0000), None, "the PSX has no scratchpad there");
 }
 
+/// A program linked for `kseg0`, as the boot ROM's kernel is, is at the addresses it names itself
+/// by; a low address is another program's.
+#[test]
+fn a_ps2_kernel_is_in_kseg0() {
+    use ra_asm_format::psx::Region;
+    let mut file = std::fs::read(ps2_hello()).unwrap();
+    let word = |file: &[u8], at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    let entry = word(&file, 24) | 0x8000_0000;
+    file[24..28].copy_from_slice(&entry.to_le_bytes());
+    let (heads, sections) = (word(&file, 28) as usize, word(&file, 32) as usize);
+    let count = |at: usize| usize::from(u16::from_le_bytes([file[at], file[at + 1]]));
+    let mut places: Vec<usize> = (0..count(44)).flat_map(|n| [heads + n * 32 + 8, heads + n * 32 + 12]).collect();
+    places.extend((0..count(48)).map(|n| sections + n * 40 + 12).filter(|at| word(&file, *at) != 0));
+    for at in places {
+        let there = word(&file, at) | 0x8000_0000;
+        file[at..at + 4].copy_from_slice(&there.to_le_bytes());
+    }
+    let image = Image::parse(file).unwrap();
+    assert_eq!(image.entry_point(), Some(u64::from(entry)));
+    assert_eq!(image.memory_region(u64::from(entry)), Some((Region::Ram, u64::from(entry))));
+    assert_eq!(image.memory_region(0x10_0000), Some((Region::Ram, 0x10_0000)));
+    assert_eq!(image.memory_region(0xb000_f180), Some((Region::Hardware, 0x1000_f180)));
+}
+
 // endregion
 
 // region The Dreamcast

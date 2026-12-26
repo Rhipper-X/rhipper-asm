@@ -184,6 +184,21 @@ fn floats_go_through_a_pointer_and_do_not_last_over_the_call() {
     assert_eq!(calls, [(ra_asm_ir::Type::I64, false), (ra_asm_ir::Type::Float, true)]);
 }
 
+/// A temporary that the callee leaves alone is kept over the call, as the boot ROM's kernel has it.
+#[test]
+fn a_temporary_lasts_over_a_call_that_leaves_it_alone() {
+    const T9: u32 = 25;
+    let counts =
+        vec![addiu(SP, SP, -16), sd(RA, 0), addiu(T9, 0, 41), jal(THIRD), NOP, addiu(V0, T9, 1), ld(RA, 0), JR_RA, addiu(SP, SP, 16)];
+    let program = raised(&[(AT, calls(SECOND)), (SECOND, counts), (THIRD, vec![JR_RA, addiu(V0, A0, 1)])]);
+    let f = program.function(SECOND);
+    let returned = f.blocks.iter().find_map(|b| match &b.terminator {
+        ra_asm_ir::Terminator::Ret(Some((_, value))) => Some(value.clone()),
+        _ => None,
+    });
+    assert_eq!(returned, Some(ra_asm_ir::Operand::Int(42)));
+}
+
 /// A function that nothing in the program calls, between two that are, is found: another program
 /// of the disc may call it by its address.
 #[test]

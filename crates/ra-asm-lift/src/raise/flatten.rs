@@ -205,17 +205,26 @@ fn dispatcher_at(f: &Function, header: BlockId, state: ValueId, bits: u32, preds
         state_from.entry(*b).or_insert_with(|| o.clone());
     }
 
-    // Where each value is used: by a block's instructions or terminator, or as the state.
-    let mut uses: HashMap<ValueId, Vec<(BlockId, bool)>> = HashMap::new();
+    // Where each value is used: by a block's instructions or terminator, or, for a phi of the
+    // header, by the block that brings it. A case that brings back what the header made of the
+    // state (a loop's count less one) has it from the header's last run, which a predecessor
+    // sent straight to a case passes by.
+    let mut uses: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
     for b in &f.blocks {
         for i in &b.instrs {
-            let as_state = i.result == Some(state);
-            for v in i.inst.uses() {
-                uses.entry(v).or_default().push((b.id, as_state));
+            match &i.inst {
+                Inst::Phi { incoming, .. } if b.id == header => {
+                    for (o, from) in incoming {
+                        if let Operand::Local(v) = o {
+                            uses.entry(*v).or_default().push(*from);
+                        }
+                    }
+                }
+                inst => inst.uses().into_iter().for_each(|v| uses.entry(v).or_default().push(b.id)),
             }
         }
         for v in b.terminator.uses() {
-            uses.entry(v).or_default().push((b.id, false));
+            uses.entry(v).or_default().push(b.id);
         }
     }
     // The header's tests serve the header and its tree alone; a test the function keeps for
@@ -249,7 +258,7 @@ fn dispatcher_at(f: &Function, header: BlockId, state: ValueId, bits: u32, preds
                 .instrs
                 .iter()
                 .filter_map(|i| i.result)
-                .all(|v| uses.get(&v).is_none_or(|us| us.iter().all(|(at, as_state)| *as_state || candidates.contains(at))));
+                .all(|v| uses.get(&v).is_none_or(|us| us.iter().all(|at| candidates.contains(at))));
             let passes_variables = phis
                 .iter()
                 .filter(|(v, ..)| *v != state)
@@ -265,8 +274,7 @@ fn dispatcher_at(f: &Function, header: BlockId, state: ValueId, bits: u32, preds
             candidates.remove(&b);
         }
     }
-    let header_tests_stay =
-        tests.iter().all(|v| uses.get(v).is_none_or(|us| us.iter().all(|(at, as_state)| *as_state || candidates.contains(at))));
+    let header_tests_stay = tests.iter().all(|v| uses.get(v).is_none_or(|us| us.iter().all(|at| candidates.contains(at))));
     if !header_tests_stay {
         return None;
     }
@@ -922,4 +930,39 @@ fn dominance_frontier(
         }
     }
     df
+}
+
+#[cfg(test)]
+mod tests {
+    /// A loop that counts down from one of two constants looks like a dispatcher over its count,
+    /// but the body brings back the count less one, which the header works out: sent straight to
+    /// the body, the first pass had no such value, and the phi in its place was its own input.
+    #[test]
+    fn a_loop_over_a_count_is_no_dispatcher() {
+        let text = "define i32 @sums(i32 %x) {
+entry:
+  %which = icmp eq i32 %x, 0
+  br i1 %which, label %two, label %one
+two:
+  br label %head
+one:
+  br label %head
+head:
+  %n = phi i32 [ 2, %two ], [ 1, %one ], [ %less, %body ]
+  %sum = phi i32 [ 0, %two ], [ 0, %one ], [ %more, %body ]
+  %done = icmp eq i32 %n, 0
+  %less = add i32 %n, -1
+  br i1 %done, label %out, label %body
+body:
+  %more = add i32 %sum, 5
+  br label %head
+out:
+  ret i32 %sum
+}
+";
+        let mut module = ra_asm_ir::parse::parse(text).unwrap();
+        let before = module.functions[0].clone();
+        super::run(&mut module.functions[0]);
+        assert_eq!(module.functions[0].blocks, before.blocks);
+    }
 }
