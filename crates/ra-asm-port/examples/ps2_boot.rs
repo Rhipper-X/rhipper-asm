@@ -19,7 +19,9 @@ fn main() {
     let mut machine = Machine::new(rom);
     #[cfg(windows)]
     if let Some(dir) = std::env::var_os("PS2_CODE") {
-        machine.compile_with(Box::new(ra_asm_port::ee::Beside::new(dir.as_ref()).expect("the compiler starts")));
+        let [main, drivers] = ra_asm_port::ee::Beside::new(dir.as_ref()).expect("the compiler starts");
+        machine.compile_with(Box::new(main));
+        machine.compile_drivers_with(Box::new(drivers));
     }
     let mut seen_at = std::collections::HashMap::new();
     // PS2_PRESS: a pad, and what is held on it when: `frame:buttons` and so on, the buttons in
@@ -84,6 +86,8 @@ fn main() {
     }
     println!("{frames} frames in {:.1} s", start.elapsed().as_secs_f64());
     println!("compiled (asked, had) {:?}, entered {}", machine.compiled(), machine.entered());
+    let (entered, interpreted) = machine.drivers_run();
+    println!("iop entered {entered}, {interpreted} of {} instructions interpreted", machine.iop.steps);
     for (code, at, address) in &machine.ee.faults {
         println!("exception {code} at {at:#010x} for {address:#010x}");
     }

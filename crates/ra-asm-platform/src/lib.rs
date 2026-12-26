@@ -282,10 +282,18 @@ pub mod profile {
     static FRAMES: std::sync::Mutex<Option<Frames>> = std::sync::Mutex::new(None);
     /// The nanoseconds the window waited for a frame's time, which are no work of the run's.
     static WAITED: AtomicU64 = AtomicU64::new(0);
+    /// The same of the whole run.
+    static WAITS: AtomicU64 = AtomicU64::new(0);
 
     /// The window waited this long for a frame's time.
     pub fn waited(time: std::time::Duration) {
         WAITED.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
+        WAITS.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// How long the window waited so far, for what is timed around it.
+    pub fn waits() -> std::time::Duration {
+        std::time::Duration::from_nanos(WAITS.load(Ordering::Relaxed))
     }
 
     /// The processor ran `instructions` more in a run of it that started at `entry`.

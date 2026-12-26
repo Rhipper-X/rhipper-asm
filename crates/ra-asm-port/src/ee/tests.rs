@@ -1,7 +1,7 @@
 //! Each instruction a region compiles, against the interpreter on the same registers and memory.
 
 use ra_asm_platform::ps2::machine::Machine;
-use ra_asm_platform::ps2::native::Region;
+use ra_asm_platform::ps2::native::{Processor, Region};
 
 use super::*;
 
@@ -132,7 +132,7 @@ fn a_compiled_instruction_does_what_the_interpreter_does() {
         let at = (address - CODE) as usize;
         code.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
-    let regions: Vec<Region> = (0..words.len()).filter_map(|n| Region::read(at(n), word)).collect();
+    let regions: Vec<Region> = (0..words.len()).filter_map(|n| Region::read(Processor::Main, at(n), word)).collect();
     let dir = std::env::temp_dir().join(format!("ra-ee-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("the folder is made");
     let mut lifts = Lifts::new(Ee::OFFSETS).expect("the lift starts");
@@ -172,5 +172,90 @@ fn a_compiled_instruction_does_what_the_interpreter_does() {
         }
     }
     assert!(machines[1].entered() > words.len() as u64, "the code ran");
+    assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), words.len(), wrong.join("\n"));
+}
+
+/// The I/O processor's instructions, over registers 8 to 15 with 0 now and then.
+fn words_of_drivers(numbers: &mut Numbers) -> Vec<u32> {
+    let mut register = |shift: u32| {
+        let n = numbers.next();
+        (if n % 9 == 0 { 0 } else { 8 + (n >> 8) as u32 % 8 }) << shift
+    };
+    let mut words = Vec::new();
+    for _ in 0..3 {
+        for op in 8..=15 {
+            words.push(op << 26 | register(21) | register(16) | 0x8ff5);
+        }
+        for op in [32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 46] {
+            words.extend((0..4).map(|at| op << 26 | 24 << 21 | register(16) | at));
+        }
+        for funct in [0, 2, 3, 4, 6, 7, 16, 17, 18, 19, 32, 33, 34, 35, 36, 37, 38, 39, 42, 43] {
+            words.push(register(21) | register(16) | register(11) | 5 << 6 | funct);
+        }
+        words.extend([24, 25, 26, 27].map(|funct| register(21) | register(16) | funct));
+        words.extend([8, 12, 14, 15].map(|n| 16 << 26 | register(16) | n << 11));
+    }
+    words
+}
+
+fn after_drivers(machine: &mut Machine, at: u32, seed: u64) -> (Vec<u32>, u32, Vec<u8>) {
+    let mut numbers = Numbers(seed);
+    let iop = &mut machine.iop;
+    for n in 1..32 {
+        iop.r[n] = numbers.half() as u32;
+    }
+    (iop.hi, iop.lo) = (numbers.half() as u32, numbers.half() as u32);
+    iop.r[24] = RAM + 0x20 + 4 * (seed as u32 % 8);
+    iop.cop0 = [0; 32];
+    iop.cop0[12] = 0x100;
+    let memory: Vec<u8> = (0..16).flat_map(|_| numbers.next().to_le_bytes()).collect();
+    let from = (RAM & 0x1f_ffff) as usize;
+    machine.hardware.drivers.ram[from..from + 128].copy_from_slice(&memory);
+    machine.iop.r[31] = at + 12;
+    machine.run_drivers_alone(at, [at + 12, 0x8000_0080]);
+    let iop = &machine.iop;
+    let registers = [&iop.r[..], &[iop.hi, iop.lo, iop.cop0[8], iop.cop0[13], iop.cop0[14]]].concat();
+    (registers, iop.pc, machine.hardware.drivers.ram[from..from + 128].to_vec())
+}
+
+#[test]
+fn a_compiled_instruction_of_the_io_processor_does_what_its_interpreter_does() {
+    let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
+    let words = words_of_drivers(&mut numbers);
+    // Nothing between the word and the jump reads what it loads.
+    let at = |n: usize| CODE + 16 * n as u32;
+    let code: Vec<u8> = words.iter().flat_map(|w| [*w, 0x03e0_0008, 0, 0]).flat_map(u32::to_le_bytes).collect();
+    let word = |address: u32| {
+        let at = (address - CODE) as usize;
+        code.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let regions: Vec<Region> = (0..words.len()).filter_map(|n| Region::read(Processor::Io, at(n), word)).collect();
+    assert_eq!(regions.len(), words.len());
+    let dir = std::env::temp_dir().join(format!("ra-iop-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("the folder is made");
+    let mut lifts = Lifts::new(Iop::OFFSETS).expect("the lift starts");
+    let compiled = compile(&mut lifts, &dir, &regions).expect("the regions compile");
+    let mut machines = [Machine::new(Vec::new()), Machine::new(Vec::new())];
+    for machine in &mut machines {
+        let from = (CODE & 0x1f_ffff) as usize;
+        machine.hardware.drivers.ram[from..from + code.len()].copy_from_slice(&code);
+    }
+    machines[1].compile_drivers_with(Box::new(Ready(compiled)));
+    let mut wrong = Vec::new();
+    for (n, word) in words.iter().enumerate() {
+        for seed in 1..=24u64 {
+            let seed = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ u64::from(*word);
+            let [one, two] = &mut machines;
+            let (one, two) = (after_drivers(one, at(n), seed), after_drivers(two, at(n), seed));
+            if one != two {
+                let registers: Vec<String> =
+                    (0..one.0.len()).filter(|&r| one.0[r] != two.0[r]).map(|r| format!("r{r} {:x} / {:x}", one.0[r], two.0[r])).collect();
+                wrong.push(format!("{word:#010x}: {} pc {:x}/{:x} memory {}", registers.join(", "), one.1, two.1, one.2 == two.2));
+                break;
+            }
+        }
+    }
+    let (entered, _) = machines[1].drivers_run();
+    assert!(entered > words.len() as u64, "the code ran {entered} times");
     assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), words.len(), wrong.join("\n"));
 }

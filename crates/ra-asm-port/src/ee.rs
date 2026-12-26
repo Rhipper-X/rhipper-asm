@@ -4,6 +4,8 @@
 use std::ffi::{c_char, c_void};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,19 +13,22 @@ use anyhow::Context as _;
 use ra_asm_lift::ee::Lifts;
 use ra_asm_lift::port::Build;
 use ra_asm_platform::ps2::ee::Ee;
-use ra_asm_platform::ps2::native::{Code, Compiled, Compiler, Enter, Region};
+use ra_asm_platform::ps2::iop::Iop;
+use ra_asm_platform::ps2::native::{Code, Compiled, Compiler, Enter, Offsets, Region};
 
 use crate::late::News;
+
+pub mod whole;
 
 /// The most regions of a DLL, and the compilers beside the run.
 const TOGETHER: usize = 48;
 const WORKERS: usize = 4;
 /// Raised when the code made of a region changes.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
-/// The record a DLL exports, as its C has it.
+/// The record a DLL exports, or a part of an executable has, as its C has it.
 #[repr(C)]
-struct Record {
+pub struct Record {
     enter: Enter,
     functions: *const Code,
     count: u64,
@@ -42,29 +47,37 @@ pub struct Beside {
     ask: Sender<Region>,
     done: Receiver<Compiled>,
     kept: Vec<Compiled>,
-    /// The regions there are, and those there will be.
-    compiled: usize,
-    all: usize,
+    count: Count,
     news: Sender<News>,
 }
 
+/// The regions there are, and those there will be, of both processors.
+type Count = Arc<[AtomicUsize; 2]>;
+
 impl Beside {
-    /// [`Self::new`] with the graphs and the bar of what is compiled over the program's window.
-    pub fn shown(dir: &Path) -> anyhow::Result<Self> {
+    /// The compilers of the main processor's code and of the I/O processor's, with the graphs and
+    /// the bar of what is compiled over the program's window.
+    pub fn shown(dir: &Path) -> anyhow::Result<[Self; 2]> {
         let (tell, news) = channel();
         crate::overlay::start(news)?;
-        Self::telling(dir, tell)
+        Self::both(dir, &tell)
     }
 
-    /// Compiles into `dir`, whose DLLs of earlier runs are there from the start.
-    pub fn new(dir: &Path) -> anyhow::Result<Self> {
-        Self::telling(dir, channel().0)
+    /// Both, into `dir`, whose DLLs of earlier runs are there from the start.
+    pub fn new(dir: &Path) -> anyhow::Result<[Self; 2]> {
+        Self::both(dir, &channel().0)
     }
 
-    fn telling(dir: &Path, news: Sender<News>) -> anyhow::Result<Self> {
+    fn both(dir: &Path, news: &Sender<News>) -> anyhow::Result<[Self; 2]> {
+        let count = Count::default();
+        let of = |offsets| Self::telling(dir, offsets, count.clone(), news.clone());
+        Ok([of(Ee::OFFSETS)?, of(Iop::OFFSETS)?])
+    }
+
+    fn telling(dir: &Path, offsets: Offsets, count: Count, news: Sender<News>) -> anyhow::Result<Self> {
         // The code is for one layout of the core and one compiler of it.
         let mut hash = std::hash::DefaultHasher::new();
-        (VERSION, Ee::OFFSETS).hash(&mut hash);
+        (VERSION, offsets).hash(&mut hash);
         let dir = dir.join(format!("{:016x}", hash.finish()));
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
         let mut kept = Vec::new();
@@ -80,8 +93,8 @@ impl Beside {
         let asked = Arc::new(Mutex::new(asked));
         for _ in 0..WORKERS {
             let (asked, tell, dir, news) = (asked.clone(), tell.clone(), dir.clone(), news.clone());
-            let mut lifts = Lifts::new(Ee::OFFSETS)?;
-            std::thread::Builder::new().name("ee compiler".to_owned()).spawn(move || {
+            let mut lifts = Lifts::new(offsets)?;
+            std::thread::Builder::new().name("ps2 compiler".to_owned()).spawn(move || {
                 loop {
                     let regions = {
                         let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
@@ -105,7 +118,7 @@ impl Beside {
                             }
                         }
                         Err(error) => {
-                            eprintln!("code of the main processor stays interpreted: {error:#}");
+                            eprintln!("code stays interpreted: {error:#}");
                             for _ in &regions {
                                 let _ = news.send(News::Failed);
                             }
@@ -114,8 +127,19 @@ impl Beside {
                 }
             })?;
         }
-        let had = kept.len();
-        Ok(Self { ask, done, kept, compiled: had, all: had, news })
+        for number in count.iter() {
+            number.fetch_add(kept.len(), Relaxed);
+        }
+        Ok(Self { ask, done, kept, count, news })
+    }
+
+    /// One more is compiled, or was found.
+    fn tell(&self, compiled: usize, found: usize) {
+        self.count[0].fetch_add(compiled, Relaxed);
+        self.count[1].fetch_add(found, Relaxed);
+        let [compiled, all] = [0, 1].map(|n| self.count[n].load(Relaxed));
+        // Nobody may be there to be told.
+        let _ = self.news.send(News::Program { compiled, all });
     }
 }
 
@@ -123,10 +147,8 @@ impl Compiler for Beside {
     fn ask(&mut self, region: Region) {
         // With no compiler left the code stays the interpreter's.
         if self.ask.send(region).is_ok() {
-            self.all += 1;
-            // Nobody may be there to be told.
             let _ = self.news.send(News::Found);
-            let _ = self.news.send(News::Program { compiled: self.compiled, all: self.all });
+            self.tell(0, 1);
         }
     }
 
@@ -134,8 +156,7 @@ impl Compiler for Beside {
         let mut done = std::mem::take(&mut self.kept);
         for one in self.done.try_iter() {
             done.push(one);
-            self.compiled += 1;
-            let _ = self.news.send(News::Program { compiled: self.compiled, all: self.all });
+            self.tell(1, 0);
             let _ = self.news.send(News::Over);
         }
         done
@@ -188,14 +209,22 @@ fn build(at: &Path, source: &ra_asm_lift::ee::Source) -> anyhow::Result<()> {
 fn load(dll: &PathBuf) -> anyhow::Result<Vec<Compiled>> {
     let wide: Vec<u16> = dll.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: the DLL is one `compile` made, whose record is a `Record`; it is never unloaded.
-    let (enter, functions, words) = unsafe {
+    let record = unsafe {
         let module = LoadLibraryW(wide.as_ptr());
         anyhow::ensure!(module != 0, "cannot load {}: {}", dll.display(), std::io::Error::last_os_error());
         let record = GetProcAddress(module, c"ra_ee".as_ptr()).cast::<Record>();
         anyhow::ensure!(!record.is_null(), "{} is no code of the main processor's", dll.display());
-        let record = &*record;
+        &*record
+    };
+    read(record)
+}
+
+/// The code a record names.
+fn read(record: &Record) -> anyhow::Result<Vec<Compiled>> {
+    let enter = record.enter;
+    // SAFETY: a record is what the C of `ra_asm_lift::ee` has, whose counts are its arrays'.
+    let (functions, words) = unsafe {
         (
-            record.enter,
             std::slice::from_raw_parts(record.functions, record.count as usize),
             std::slice::from_raw_parts(record.words, record.size as usize),
         )
@@ -204,13 +233,14 @@ fn load(dll: &PathBuf) -> anyhow::Result<Vec<Compiled>> {
     let mut next = || words.next().context("the DLL's words end early");
     let mut compiled = Vec::new();
     for &code in functions {
-        let (entry, floats, count) = (next()?, next()? != 0, next()?);
+        let (entries, floats, count) = (next()?, next()? != 0, next()?);
+        let entries = (0..entries).map(|_| next()).collect::<anyhow::Result<Vec<u32>>>()?;
         let mut ranges = Vec::new();
         for _ in 0..count {
             let (start, len) = (next()?, next()?);
             ranges.push((start, (0..len).map(|_| next()).collect::<anyhow::Result<Vec<u32>>>()?));
         }
-        compiled.push(Compiled { entry, floats, ranges, code, enter });
+        compiled.push(Compiled { entries, floats, ranges, code, enter });
     }
     Ok(compiled)
 }

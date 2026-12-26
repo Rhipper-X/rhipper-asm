@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::cdvd::Cdvd;
+use super::native::Watch;
 use super::sio2::Sio2;
 
 pub const RAM: usize = 2 << 20;
@@ -52,6 +53,8 @@ struct Counter {
 
 pub struct Drivers {
     pub ram: Vec<u8>,
+    /// The words of it compiled code was made from, for the writes that change them.
+    pub(super) watch: Watch,
     scratchpad: [u8; 1024],
     pub stat: u32,
     pub mask: u32,
@@ -91,6 +94,7 @@ impl Drivers {
     pub fn new() -> Self {
         Self {
             ram: vec![0; RAM],
+            watch: Watch::of(RAM as u64),
             scratchpad: [0; 1024],
             stat: 0,
             mask: 0,
@@ -109,6 +113,14 @@ impl Drivers {
 
     pub fn line(&self) -> bool {
         self.enabled & 1 != 0 && self.stat & self.mask != 0
+    }
+
+    /// Writes `size` bytes of the RAM.
+    #[inline]
+    pub fn write_ram(&mut self, at: u32, size: u32, value: u32) {
+        let at = at & (RAM as u32 - 1);
+        self.watch.write(at, size);
+        put(&mut self.ram, at as usize, size as usize, value);
     }
 
     #[inline]
@@ -168,7 +180,7 @@ impl Drivers {
     pub fn store(&mut self, at: u32, size: u32, value: u32) {
         let bytes = size as usize;
         match at {
-            0..=0x007f_ffff => put(&mut self.ram, at as usize & (RAM - 1), bytes, value),
+            0..=0x007f_ffff => self.write_ram(at, size, value),
             0x1f80_0000..=0x1f80_03ff => put(&mut self.scratchpad, at as usize & 0x3ff, bytes, value),
             0x1f40_2000..=0x1f40_20ff => self.cdvd.write(at, value as u8),
             0x1f80_380c => self.text.push(value as u8),
@@ -290,7 +302,8 @@ impl Drivers {
         let Channel { blocks, address, .. } = self.dma[SIO2_OUT];
         let words = (blocks >> 16).max(1) * (blocks & 0xffff);
         for at in 0..4 * words {
-            self.ram[(address + at) as usize & (RAM - 1)] = self.sio2.receive();
+            let byte = self.sio2.receive();
+            self.write_ram(address + at, 1, u32::from(byte));
         }
         self.end_after(SIO2_OUT, words);
     }

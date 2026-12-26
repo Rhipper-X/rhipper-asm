@@ -14,7 +14,7 @@ use super::ee::{self, Ee};
 use super::gs::Gs;
 use super::iop::{self, Iop};
 use super::meters;
-use super::native::{Native, Watch};
+use super::native::{Native, Processor, Watch};
 use super::vif::Vif;
 use super::vu::Vu;
 use super::{NTSC, RAM_SIZE, SCRATCHPAD, Timer, intc};
@@ -126,6 +126,22 @@ pub struct Machine {
     arrived: bool,
     /// What compiled code ran past the end of the last turn, as a negative number.
     past: i32,
+    interpreted: u64,
+    drivers: Side,
+}
+
+/// What of the run is the I/O processor's.
+struct Side {
+    native: Native,
+    arrived: bool,
+    past: i32,
+    interpreted: u64,
+}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self { native: Native::default(), arrived: true, past: 0, interpreted: 0 }
+    }
 }
 
 impl Machine {
@@ -143,6 +159,8 @@ impl Machine {
             native: Native::default(),
             arrived: true,
             past: 0,
+            interpreted: 0,
+            drivers: Side::default(),
             hardware: Hardware {
                 ram: vec![0; RAM_SIZE as usize],
                 scratchpad: vec![0; 0x4000],
@@ -235,12 +253,95 @@ impl Machine {
             }
             let from = self.ee.pc;
             self.ee.step(&mut self.hardware);
-            self.arrived = self.ee.pc != from.wrapping_add(4);
+            self.arrived = self.ee.pc != from.wrapping_add(4) || native && self.native.enters(self.ee.pc);
             (left, interpreted) = (left - 1, interpreted + 1);
         }
         // Compiled code ends its turn where a block does.
         self.past = left;
+        self.interpreted += u64::from(interpreted);
         interpreted
+    }
+
+    /// The I/O processor for `left` instructions, as [`Self::run_main`].
+    fn run_drivers(&mut self, mut left: i32) {
+        let side = &mut self.drivers;
+        left += side.past;
+        let native = side.native.on();
+        while left > 0 {
+            if native
+                && side.arrived
+                && self.iop.ready()
+                && !self.iop.interrupted(&self.hardware)
+                && let Some(ran) = side.native.run(&mut self.iop, &mut self.hardware, left)
+            {
+                left -= ran;
+                side.interpreted += u64::from(std::mem::take(&mut self.iop.link.stepped));
+                if self.iop.link.stopped == 0 {
+                    continue;
+                }
+            }
+            let from = self.iop.pc;
+            self.iop.step(&mut self.hardware);
+            side.arrived = self.iop.pc != from.wrapping_add(4) || native && side.native.enters(self.iop.pc);
+            side.interpreted += 1;
+            left -= 1;
+        }
+        side.past = left;
+    }
+
+    /// Has the I/O processor's code compiled as it runs.
+    pub fn compile_drivers_with(&mut self, compiler: Box<dyn super::native::Compiler>) {
+        self.drivers = Side { native: Native::new(compiler), ..Side::default() };
+    }
+
+    /// Notes the addresses the run comes to with no compiled code, for [`Self::met`].
+    pub fn note(&mut self) {
+        self.native.note();
+        self.drivers.native.note();
+    }
+
+    /// The addresses `of` came to since the last call.
+    pub fn met(&mut self, of: Processor) -> Vec<u32> {
+        if of == Processor::Main { self.native.met() } else { self.drivers.native.met() }
+    }
+
+    /// The word of code at `address` as `of` sees it, of the memories code is compiled from.
+    pub fn code(&mut self, of: Processor, address: u32) -> Option<u32> {
+        match of {
+            Processor::Main => self.ee.code(&mut self.hardware, address),
+            Processor::Io => super::native::Core::code(&self.iop, &mut self.hardware, address),
+        }
+    }
+
+    /// The instructions of the main processor the run interpreted.
+    pub fn interpreted(&self) -> u64 {
+        self.interpreted
+    }
+
+    /// [`Self::compiled`] of the I/O processor.
+    pub fn drivers_compiled(&self) -> (usize, usize) {
+        (self.drivers.native.wanted, self.drivers.native.have)
+    }
+
+    /// Of the I/O processor: how often the run entered compiled code, and the instructions it
+    /// interpreted.
+    pub fn drivers_run(&self) -> (u64, u64) {
+        (self.drivers.native.entered, self.drivers.interpreted)
+    }
+
+    /// Runs the I/O processor alone, as [`Self::run_alone`].
+    pub fn run_drivers_alone(&mut self, from: u32, stops: [u32; 2]) {
+        self.iop.stand(from);
+        self.drivers.arrived = true;
+        self.drivers.native.collect();
+        for _ in 0..100 {
+            self.drivers.past = 0;
+            self.run_drivers(1);
+            if stops.contains(&self.iop.pc) {
+                break;
+            }
+        }
+        self.iop.stand(self.iop.pc);
     }
 
     /// Runs both processors for a turn.
@@ -253,6 +354,7 @@ impl Machine {
         let mut interpreted = 0;
         if self.turns % 1024 == 0 {
             self.native.collect();
+            self.drivers.native.collect();
         }
         // A processor that waits for an interrupt in a loop of nothing need not go round it.
         let busy = (!self.idle.0 || self.ee.interrupted(&self.hardware), !self.idle.1 || self.iop.interrupted(&self.hardware));
@@ -272,9 +374,7 @@ impl Machine {
         let begun = sampled.then(Instant::now);
         // What the main processor did may have called the other.
         if busy.1 || self.iop.interrupted(&self.hardware) {
-            for _ in 0..cycles / RATIO {
-                self.iop.step(&mut self.hardware);
-            }
+            self.run_drivers((cycles / RATIO) as i32);
             self.idle.1 = self.iop.idles(&mut self.hardware);
         }
         let between = sampled.then(Instant::now);
@@ -658,7 +758,9 @@ iop channel {n}: {:x?}",
         if way.words > 0 {
             let count = (way.words as usize).min(way.fifo.len());
             for word in way.fifo.drain(..count) {
-                drivers::put(&mut self.drivers.ram, channel.address as usize & (drivers::RAM - 4), 4, word);
+                let at = channel.address & (drivers::RAM as u32 - 4);
+                self.drivers.watch.write(at, 4);
+                drivers::put(&mut self.drivers.ram, at as usize, 4, word);
                 channel.address += 4;
             }
             way.words -= count as u32;
@@ -879,6 +981,18 @@ iop channel {n}: {:x?}",
         }
     }
 
+    /// [`Self::page`] for the I/O processor.
+    pub(super) fn page_of_iop(&mut self, at: u32, store: bool) -> Option<*mut u8> {
+        match at {
+            0..=0x007f_ffff => {
+                let at = at & (drivers::RAM as u32 - 1);
+                (!store || !self.drivers.watch.page(at)).then(|| self.drivers.ram[at as usize & !0xfff..].as_mut_ptr())
+            }
+            ROM_AT..=0x1fff_ffff if !store => Some(self.rom[at as usize & (ROM - 1) & !0xfff..].as_mut_ptr()),
+            _ => None,
+        }
+    }
+
     fn device(&mut self, at: u32, size: u32) -> u64 {
         match at {
             0x1200_0000..=0x1200_1fff => {
@@ -951,6 +1065,8 @@ macro_rules! access {
             }
             if u64::from(at) < RAM_SIZE {
                 self.watch.write(at, $size);
+            } else if at >> 21 == 0x1c00_0000 >> 21 {
+                self.drivers.watch.write(at & (drivers::RAM as u32 - 1), $size);
             }
             if let Some((memory, at)) = self.memory(at) {
                 memory[at..at + $size].copy_from_slice(&value.to_le_bytes());
@@ -982,6 +1098,8 @@ impl ee::Bus for Hardware {
         }
         if u64::from(at) < RAM_SIZE {
             self.watch.write(at, 16);
+        } else if at >> 21 == 0x1c00_0000 >> 21 {
+            self.drivers.watch.write(at & (drivers::RAM as u32 - 1), 16);
         }
         if let Some((memory, at)) = self.memory(at) {
             memory[at..at + 16].copy_from_slice(&value.to_le_bytes());

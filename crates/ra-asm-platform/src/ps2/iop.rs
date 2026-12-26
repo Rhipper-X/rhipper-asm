@@ -4,6 +4,8 @@
 //! It starts at the same reset vector of the same ROM; the code there reads the processor's
 //! revision and goes its own way.
 
+use super::native::{Link, Offsets, Processor};
+
 /// What the core reaches, by physical address. An access is aligned to its size.
 pub trait Bus {
     fn load(&mut self, at: u32, size: u32) -> u32;
@@ -41,6 +43,8 @@ pub struct Iop {
     loaded: (usize, u32),
     pub cop0: [u32; 32],
     pub steps: u64,
+    /// What compiled code goes by.
+    pub link: Link,
 }
 
 impl Default for Iop {
@@ -54,7 +58,63 @@ impl Iop {
         let mut cop0 = [0; 32];
         cop0[STATUS] = BEV;
         cop0[PRID] = 0x1f;
-        Self { r: [0; 32], hi: 0, lo: 0, pc: 0xbfc0_0000, next: 0xbfc0_0004, slot: false, loaded: (0, 0), cop0, steps: 0 }
+        Self {
+            r: [0; 32],
+            hi: 0,
+            lo: 0,
+            pc: 0xbfc0_0000,
+            next: 0xbfc0_0004,
+            slot: false,
+            loaded: (0, 0),
+            cop0,
+            steps: 0,
+            link: Link::new(Processor::Io),
+        }
+    }
+
+    pub const OFFSETS: Offsets = {
+        use std::mem::offset_of;
+        let link = offset_of!(Self, link);
+        let general = offset_of!(Self, r);
+        Offsets {
+            of: Processor::Io,
+            general,
+            hi: offset_of!(Self, hi),
+            lo: offset_of!(Self, lo),
+            // It has no float unit: no code of its reaches one.
+            float: general,
+            accumulator: general,
+            control: general,
+            condition: general,
+            pc: offset_of!(Self, pc),
+            reads: link + offset_of!(Link, reads),
+            writes: link + offset_of!(Link, writes),
+            value: link + offset_of!(Link, value),
+            left: link + offset_of!(Link, left),
+            stopped: link + offset_of!(Link, stopped),
+            load: link + offset_of!(Link, load),
+            store: link + offset_of!(Link, store),
+            step: link + offset_of!(Link, step),
+            chain: link + offset_of!(Link, chain),
+            pending: link + offset_of!(Link, pending),
+            way_out: link + offset_of!(Link, way_out),
+            status: offset_of!(Self, cop0) + 4 * STATUS,
+        }
+    };
+
+    /// Goes on at `address`, which is no branch's slot, with the last load done.
+    pub(super) fn stand(&mut self, address: u32) {
+        let (n, value) = std::mem::take(&mut self.loaded);
+        self.set(n, value);
+        self.pc = address;
+        self.next = address.wrapping_add(4);
+        self.slot = false;
+    }
+
+    /// Whether compiled code may run: the next instruction is no branch's slot and does not come
+    /// right after a load, and stores reach the memory.
+    pub(super) fn ready(&self) -> bool {
+        !self.slot && self.next == self.pc.wrapping_add(4) && self.loaded.0 == 0 && self.cop0[STATUS] & ISOLATED == 0
     }
 
     fn set(&mut self, n: usize, value: u32) {
@@ -73,8 +133,6 @@ impl Iop {
         self.slot = false;
     }
 
-    /// Runs one instruction, or takes the interrupt that is due.
-    #[inline]
     /// Whether the processor is in a loop of nothing, which only an interrupt ends: a jump back over
     /// no more than a few empty instructions, its slot empty too.
     pub fn idles(&mut self, bus: &mut impl Bus) -> bool {
@@ -111,6 +169,8 @@ impl Iop {
         self.cop0[STATUS] & 1 != 0 && self.cop0[STATUS] & cause & 0xff00 != 0
     }
 
+    /// Runs one instruction, or takes the interrupt that is due.
+    #[inline]
     pub fn step(&mut self, bus: &mut impl Bus) {
         let current = self.pc;
         let slot = std::mem::take(&mut self.slot);

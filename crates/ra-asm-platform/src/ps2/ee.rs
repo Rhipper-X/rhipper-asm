@@ -8,7 +8,7 @@
 //! leave the high one, and the multimedia instructions see all of it as lanes.
 
 use super::float;
-use super::native::{Link, Offsets};
+use super::native::{Link, Offsets, Processor};
 use super::vu::Vu;
 
 /// What the core reaches outside itself, by physical address (the scratchpad at
@@ -246,7 +246,7 @@ impl Ee {
             acc: 0,
             fcr31: 0x0100_0001,
             condition: 0,
-            link: Link::default(),
+            link: Link::new(Processor::Main),
             tlb: [Entry::default(); 48],
             pages: vec![0; 1 << 20],
             steps: 0,
@@ -258,6 +258,7 @@ impl Ee {
         use std::mem::offset_of;
         let link = offset_of!(Self, link);
         Offsets {
+            of: Processor::Main,
             general: offset_of!(Self, r),
             hi: offset_of!(Self, hi),
             lo: offset_of!(Self, lo),

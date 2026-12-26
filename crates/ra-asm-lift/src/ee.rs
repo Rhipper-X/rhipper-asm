@@ -15,7 +15,7 @@ use ra_asm_analysis::{Block, Function, Kind, Reach, Terminator as T};
 use ra_asm_arch::{Flow, Instr, Prefixes};
 use ra_asm_ir::{BlockId, CallConv, Callee, Cast, FnType, Inst, Instruction, Module, Operand, Terminator, Type, ValueId};
 use ra_asm_pe::Image;
-use ra_asm_platform::ps2::native::{End, Offsets, Region};
+use ra_asm_platform::ps2::native::{End, Offsets, Processor, Region};
 
 use crate::state::{MIPS_ACC, MIPS_HI, MIPS_LO, MIPS_UPPER, STATE_TYPE};
 use crate::x86::trap;
@@ -59,6 +59,18 @@ impl Lifts {
             let _ = writeln!(ll, "{declaration}");
         }
         Ok(Source { ll, c: source(&self.offsets, regions) })
+    }
+
+    /// [`Self::compile`] for part `n` of one program: each name others would have too is the part's.
+    pub fn compile_part(&mut self, regions: &[Region], n: usize) -> anyhow::Result<Source> {
+        let Source { mut ll, mut c } = self.compile(regions)?;
+        for name in ["go_in", "run", "back", "leave", "f32_ftz", "ee"] {
+            c = c.replace(&format!("ra_{name}"), &format!("ra{n}_{name}"));
+            ll = ll.replace(&format!("@ra_{name}"), &format!("@ra{n}_{name}"));
+        }
+        ll = ll.replace("@F_", &format!("@P{n}_"));
+        c = c.replace("\"F_", &format!("\"P{n}_")).replace("__declspec(dllexport) ", "");
+        Ok(Source { ll, c })
     }
 
     fn region(&mut self, region: &Region) -> anyhow::Result<ra_asm_ir::Function> {
@@ -166,14 +178,17 @@ fn offset(indices: &[(Type, Operand)], offsets: &Offsets) -> Option<usize> {
         _ => None,
     };
     let (field, n) = (number(1)?, number(2)?);
+    let words = offsets.of == Processor::Io;
     let whole = |n: usize| match n {
-        _ if n < 32 => Some(offsets.general + 16 * n),
+        _ if n < 32 => Some(offsets.general + if words { 4 } else { 16 } * n),
         _ if n == usize::from(MIPS_HI) => Some(offsets.hi),
         _ if n == usize::from(MIPS_LO) => Some(offsets.lo),
         _ => None,
     };
     match field {
         0 => whole(n),
+        // The I/O processor has the words of its registers and nothing else.
+        _ if words => None,
         2 if n == 0 => Some(offsets.condition),
         3 => Some(offsets.float + 4 * n),
         _ if field as i64 == MIPS_UPPER => whole(n).map(|at| at + 8),
@@ -200,6 +215,9 @@ fn lower(function: &mut ra_asm_ir::Function, region: &Region, offsets: &Offsets)
         .collect();
     let counts: HashMap<u64, usize> = region.blocks.iter().map(|b| (u64::from(b.start), b.words.len())).collect();
     let me = || (Type::Ptr, Operand::Local(state));
+    // Where the registers of a core of words are: the lift holds each as the 64 bits its sign
+    // makes of it, which the R5900's instructions on words leave.
+    let mut words: HashSet<ValueId> = HashSet::new();
     for at in 0..function.blocks.len() {
         let old = std::mem::take(&mut function.blocks[at].instrs);
         let mut new: Vec<Instruction> = Vec::with_capacity(old.len());
@@ -215,6 +233,23 @@ fn lower(function: &mut ra_asm_ir::Function, region: &Region, offsets: &Offsets)
                         indices: vec![(Type::I64, Operand::Int(to as i128))],
                         inbounds: true,
                     };
+                    if offsets.of == Processor::Io {
+                        words.extend(instruction.result);
+                    }
+                    new.push(instruction);
+                }
+                Inst::Load { ty: Type::I64, ref ptr, align, volatile } if ptr.local().is_some_and(|p| words.contains(&p)) => {
+                    let word = function.new_value("register.w", Type::I32);
+                    push(&mut new, Some(word), Inst::Load { ty: Type::I32, ptr: ptr.clone(), align: align.min(4), volatile });
+                    instruction.inst = Inst::Cast { cast: Cast::SExt, from: Type::I32, value: Operand::Local(word), to: Type::I64 };
+                    new.push(instruction);
+                }
+                Inst::Store { ty: Type::I64, ref value, ref ptr, align, volatile } if ptr.local().is_some_and(|p| words.contains(&p)) => {
+                    let word = function.new_value("register.w", Type::I32);
+                    let cast = Inst::Cast { cast: Cast::Trunc, from: Type::I64, value: value.clone(), to: Type::I32 };
+                    push(&mut new, Some(word), cast);
+                    let (value, ptr) = (Operand::Local(word), ptr.clone());
+                    instruction.inst = Inst::Store { ty: Type::I32, value, ptr, align: align.min(4), volatile };
                     new.push(instruction);
                 }
                 Inst::Load { ref ty, ref ptr, .. } if ptr.local().is_some_and(|p| addresses.contains_key(&p)) => {
@@ -321,8 +356,42 @@ fn lower(function: &mut ra_asm_ir::Function, region: &Region, offsets: &Offsets)
             function.blocks[at].instrs = new;
         }
     }
+    if region.entries != [region.entry] {
+        enter_anywhere(function, region, offsets);
+    }
     function.conv = CallConv::C;
     Ok(())
+}
+
+/// Has the function start at the block the core stands at, of those it may be entered at.
+fn enter_anywhere(function: &mut ra_asm_ir::Function, region: &Region, offsets: &Offsets) {
+    let state = function.params[0];
+    // Nothing goes back to the first block, so what is in it can move.
+    let moved = BlockId(function.blocks.len() as u32);
+    let (name, address) = (function.blocks[0].name.clone(), function.blocks[0].address);
+    let (instrs, going) =
+        (std::mem::take(&mut function.blocks[0].instrs), std::mem::replace(&mut function.blocks[0].terminator, Terminator::Unreachable));
+    function.blocks.push(ra_asm_ir::Block { id: moved, name, instrs, terminator: going, address });
+    let at: HashMap<&str, BlockId> = function.blocks[1..].iter().map(|b| (b.name.as_str(), b.id)).collect();
+    let cases = region.entries.iter().filter_map(|&entry| Some((i128::from(entry), *at.get(format!("b_{entry:x}").as_str())?))).collect();
+    let (place, pc) = (function.new_value("place", Type::Ptr), function.new_value("at", Type::I32));
+    let offset = vec![(Type::I64, Operand::Int(offsets.pc as i128))];
+    let first = &mut function.blocks[0];
+    "way".clone_into(&mut first.name);
+    first.address = None;
+    first.instrs = vec![
+        Instruction {
+            result: Some(place),
+            inst: Inst::Gep { base_ty: Type::I8, ptr: Operand::Local(state), indices: offset, inbounds: true },
+            address: None,
+        },
+        Instruction {
+            result: Some(pc),
+            inst: Inst::Load { ty: Type::I32, ptr: Operand::Local(place), align: 4, volatile: false },
+            address: None,
+        },
+    ];
+    first.terminator = Terminator::Switch { ty: Type::I32, value: Operand::Local(pc), default: moved, cases };
 }
 
 /// The declarations of the intrinsics a function calls.
@@ -517,7 +586,8 @@ fn source(offsets: &Offsets, regions: &[Region]) -> String {
     let mut words: Vec<u32> = Vec::new();
     for region in regions {
         let ranges = region.ranges();
-        words.extend([region.entry, u32::from(region.floats()), ranges.len() as u32]);
+        words.extend([region.entries.len() as u32, u32::from(region.floats()), ranges.len() as u32]);
+        words.extend(&region.entries);
         for (start, code) in ranges {
             words.extend([start, code.len() as u32]);
             words.extend(code);

@@ -16,10 +16,13 @@ use super::RAM_SIZE;
 use super::ee::{Bus as _, Ee};
 use super::machine::Hardware;
 
+mod io;
+
 /// How often the interpreter comes to an address before the code there is compiled.
 const HOT: u32 = 24;
 /// The most instructions of a region, and how far from its entry they lie.
 const LARGEST: usize = 700;
+const LARGEST_FUNCTION: usize = 6000;
 const NEAR: u32 = 0x1_0000;
 /// The places of the table in front of the installed code, by the address's words.
 const FAST: usize = 1 << 16;
@@ -39,9 +42,9 @@ pub struct Link {
     /// The code stopped at an instruction the interpreter must run.
     pub stopped: u32,
     pub hardware: *mut c_void,
-    pub load: extern "C" fn(*mut Ee, u32, u32, u32) -> u32,
-    pub store: extern "C" fn(*mut Ee, u32, u32, u32, u64, u64) -> u32,
-    pub step: extern "C" fn(*mut Ee, u32, u32) -> u32,
+    pub load: extern "C" fn(*mut c_void, u32, u32, u32) -> u32,
+    pub store: extern "C" fn(*mut c_void, u32, u32, u32, u64, u64) -> u32,
+    pub step: extern "C" fn(*mut c_void, u32, u32) -> u32,
     /// The code by address, for one function to go on in the next.
     pub chain: *const Slot,
     /// The machine has to look before other code runs.
@@ -57,8 +60,9 @@ pub struct Link {
     filled: Vec<u32>,
 }
 
-impl Default for Link {
-    fn default() -> Self {
+impl Link {
+    pub fn new(of: Processor) -> Self {
+        let main = of == Processor::Main;
         let mut tables = [vec![0; 1 << 20], vec![0; 1 << 20]];
         Self {
             reads: tables[0].as_mut_ptr(),
@@ -67,9 +71,9 @@ impl Default for Link {
             left: 0,
             stopped: 0,
             hardware: std::ptr::null_mut(),
-            load,
-            store,
-            step,
+            load: if main { load } else { io::load },
+            store: if main { store } else { io::store },
+            step: if main { step } else { io::step },
             chain: std::ptr::null(),
             pending: 0,
             way_out: 0,
@@ -79,9 +83,7 @@ impl Default for Link {
             filled: Vec::new(),
         }
     }
-}
 
-impl Link {
     /// Forgets where the pages are.
     pub fn forget(&mut self) {
         for page in self.filled.drain(..) {
@@ -98,9 +100,11 @@ impl Link {
     }
 }
 
-/// Where each thing compiled code reaches is in an [`Ee`], in bytes.
+/// Where each thing compiled code reaches is in a core, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Offsets {
+    /// Whose core it is: the I/O processor's registers are words, one after another.
+    pub of: Processor,
     pub general: usize,
     pub hi: usize,
     pub lo: usize,
@@ -138,9 +142,46 @@ pub struct Slot {
 impl Slot {
     const NONE: Self = Self { entry: 1, needs: 0, code: None, enter: None };
 
-    fn of(compiled: &Compiled) -> Self {
+    fn of(compiled: &Compiled, entry: u32) -> Self {
         let needs = u32::from(compiled.floats) << 29;
-        Self { entry: compiled.entry, needs, code: Some(compiled.code), enter: Some(compiled.enter) }
+        Self { entry, needs, code: Some(compiled.code), enter: Some(compiled.enter) }
+    }
+}
+
+impl Core for Ee {
+    const KIND: Processor = Processor::Main;
+    const RAM: u64 = RAM_SIZE;
+
+    fn link(&mut self) -> &mut Link {
+        &mut self.link
+    }
+
+    fn pc(&self) -> u32 {
+        self.pc
+    }
+
+    fn stand(&mut self, address: u32) {
+        Self::stand(self, address);
+    }
+
+    fn floats(&self) -> bool {
+        Self::floats(self)
+    }
+
+    fn ran(&mut self, instructions: u64) {
+        self.steps += instructions;
+    }
+
+    fn place(&self, address: u32) -> Option<u32> {
+        Self::place(self, address)
+    }
+
+    fn code(&self, hardware: &mut Hardware, address: u32) -> Option<u32> {
+        Self::code(self, hardware, address)
+    }
+
+    fn watch(hardware: &mut Hardware) -> &mut Watch {
+        &mut hardware.watch
     }
 }
 
@@ -148,10 +189,10 @@ impl Slot {
 ///
 /// # Safety
 /// `ee` is the one [`Native::run`] entered the code with, whose link names the hardware.
-unsafe fn both<'a>(ee: *mut Ee) -> (&'a mut Ee, &'a mut Hardware) {
+unsafe fn both<'a>(ee: *mut c_void) -> (&'a mut Ee, &'a mut Hardware) {
     // SAFETY: the machine lent both to the code for the time it runs and touches neither.
     unsafe {
-        let ee = &mut *ee;
+        let ee = &mut *ee.cast::<Ee>();
         let hardware = &mut *ee.link.hardware.cast::<Hardware>();
         (ee, hardware)
     }
@@ -159,7 +200,7 @@ unsafe fn both<'a>(ee: *mut Ee) -> (&'a mut Ee, &'a mut Hardware) {
 
 /// A load no table answers. Zero when it raises an exception: the core then stands at `site`, for
 /// the interpreter to run into it.
-extern "C" fn load(ee: *mut Ee, address: u32, size: u32, site: u32) -> u32 {
+extern "C" fn load(ee: *mut c_void, address: u32, size: u32, site: u32) -> u32 {
     // SAFETY: called by the code `Native::run` entered.
     let (ee, hardware) = unsafe { both(ee) };
     let Some(at) = ee.reach(address, size, false) else {
@@ -184,7 +225,7 @@ extern "C" fn load(ee: *mut Ee, address: u32, size: u32, site: u32) -> u32 {
 }
 
 /// A store no table answers, as [`load`].
-extern "C" fn store(ee: *mut Ee, address: u32, size: u32, site: u32, low: u64, high: u64) -> u32 {
+extern "C" fn store(ee: *mut c_void, address: u32, size: u32, site: u32, low: u64, high: u64) -> u32 {
     // SAFETY: called by the code `Native::run` entered.
     let (ee, hardware) = unsafe { both(ee) };
     let Some(at) = ee.reach(address, size, true) else {
@@ -206,7 +247,7 @@ extern "C" fn store(ee: *mut Ee, address: u32, size: u32, site: u32, low: u64, h
 }
 
 /// One instruction by the interpreter. Zero when the core does not go on at the next one.
-extern "C" fn step(ee: *mut Ee, at: u32, word: u32) -> u32 {
+extern "C" fn step(ee: *mut c_void, at: u32, word: u32) -> u32 {
     // SAFETY: called by the code `Native::run` entered.
     let (ee, hardware) = unsafe { both(ee) };
     // The vector unit's need nothing of what is around an instruction.
@@ -258,6 +299,8 @@ pub struct Block {
 pub struct Region {
     pub entry: u32,
     pub blocks: Vec<Block>,
+    /// The blocks the code may be entered at: the first alone, or every one of a whole function.
+    pub entries: Vec<u32>,
 }
 
 impl Region {
@@ -283,7 +326,45 @@ impl Region {
     }
 
     /// Reads the region at `entry`; `None` where the first instruction is already the interpreter's.
-    pub fn read(entry: u32, mut word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
+    pub fn read(of: Processor, entry: u32, word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
+        Self::follow(of, entry, None, word)
+    }
+
+    /// Reads the whole function at `entry`: past its calls and past what the interpreter runs in it,
+    /// and not into the functions at `others` it ends in a jump to.
+    pub fn function(of: Processor, entry: u32, others: &HashSet<u32>, word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
+        Self::follow(of, entry, Some(others), word)
+    }
+
+    /// Where the calls that name their function go, and the jumps out of the region.
+    pub fn calls(&self) -> Vec<u32> {
+        let starts: HashSet<u32> = self.blocks.iter().map(|b| b.start).collect();
+        let mut calls = Vec::new();
+        for block in &self.blocks {
+            let at = block.start.wrapping_add(4 * (block.words.len() as u32).saturating_sub(2));
+            let target = |word: u32| at.wrapping_add(4) & 0xf000_0000 | (word & 0x03ff_ffff) << 2;
+            match block.end {
+                End::Call => {
+                    let word = block.words[block.words.len() - 2];
+                    match word >> 26 {
+                        3 => calls.push(target(word)),
+                        1 => calls.push(at.wrapping_add(4).wrapping_add((i32::from(word as u16 as i16) << 2).cast_unsigned())),
+                        _ => {}
+                    }
+                }
+                End::Jump(to) => calls.push(to),
+                End::Branch { taken, after } => calls.extend([taken, after]),
+                _ => {}
+            }
+        }
+        calls.retain(|at| !starts.contains(at));
+        calls
+    }
+
+    fn follow(of: Processor, entry: u32, whole: Option<&HashSet<u32>>, mut word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
+        let largest = if whole.is_some() { LARGEST_FUNCTION } else { LARGEST };
+        let main = of == Processor::Main;
+        let class = |word, at| if main { Class::of(word, at) } else { io::class(word, at) };
         let mut starts = vec![entry];
         let mut leaders = HashSet::from([entry]);
         let mut slots = HashSet::new();
@@ -292,8 +373,9 @@ impl Region {
         while let Some(start) = starts.pop() {
             let (mut at, mut words) = (start, Vec::new());
             let end = loop {
-                let Some(now) = word(at).filter(|_| count < LARGEST) else { break End::Leaves(at) };
-                match Class::of(now, at) {
+                let Some(now) = word(at).filter(|_| count < largest) else { break End::Leaves(at) };
+                match class(now, at) {
+                    Class::Plain if !main && io::overtakes(now, [word(at.wrapping_add(4))]) => break End::Leaves(at),
                     Class::Plain => {
                         words.push(now);
                         count += 1;
@@ -301,14 +383,22 @@ impl Region {
                     }
                     Class::Leaves => break End::Leaves(at),
                     Class::Ends(end) => {
-                        let slot = word(at.wrapping_add(4)).filter(|&slot| Class::of(slot, at) == Class::Plain && !steps(slot));
+                        let slot = word(at.wrapping_add(4)).filter(|&slot| class(slot, at) == Class::Plain && !steps(slot));
                         let Some(slot) = slot else { break End::Leaves(at) };
+                        if !main && io::overtakes(slot, io::after(end).map(|at| at.and_then(&mut word))) {
+                            break End::Leaves(at);
+                        }
                         words.extend([now, slot]);
                         count += 2;
                         slots.insert(at.wrapping_add(4));
                         for next in match end {
+                            // A whole function may end in a jump to another, which is not its code.
+                            End::Jump(to) if whole.is_some_and(|others| now >> 26 == 2 && (to < entry || others.contains(&to))) => {
+                                Vec::new()
+                            }
                             End::Jump(to) => vec![to],
                             End::Branch { taken, after } => vec![taken, after],
+                            End::Call if whole.is_some() => vec![at.wrapping_add(8)],
                             _ => Vec::new(),
                         } {
                             if next.abs_diff(entry) < NEAR && leaders.insert(next) {
@@ -319,6 +409,31 @@ impl Region {
                     }
                 }
             };
+            if let (Some(_), End::Leaves(at)) = (whole, end)
+                && count < largest
+                && let Some(now) = word(at)
+            {
+                let mut nexts = beyond(now, at);
+                // The I/O processor's interpreter also runs what follows a load, which may read
+                // the register before the load has written it.
+                let loads = |word: Option<u32>| word.is_some_and(|word| matches!(word >> 26, 32..=38));
+                if !main && loads(Some(now)) {
+                    let after = at.wrapping_add(4);
+                    match word(after).map(|next| (Class::of(next, after), next)) {
+                        Some((Class::Plain, _)) => nexts.push(at.wrapping_add(8)),
+                        Some((_, next)) => nexts.extend(beyond(next, after)),
+                        None => {}
+                    }
+                } else if !main && matches!(class(now, at), Class::Ends(_)) && loads(word(at.wrapping_add(4))) {
+                    let past: Vec<u32> = nexts.iter().map(|at| at.wrapping_add(4)).collect();
+                    nexts.extend(past);
+                }
+                for next in nexts {
+                    if next.abs_diff(entry) < NEAR && leaders.insert(next) {
+                        starts.push(next);
+                    }
+                }
+            }
             runs.insert(start, (words, end));
         }
         // An address a branch goes to in another's slot is no block: the instruction would have two
@@ -341,9 +456,44 @@ impl Region {
             blocks.push(Block { start, words, end });
         }
         let first = blocks.iter().find(|b| b.start == entry)?;
-        let kept = !first.words.is_empty() && !slots.contains(&entry);
-        kept.then_some(Self { entry, blocks })
+        // A whole function may start with an instruction of the interpreter's.
+        let has = |b: &Block| !b.words.is_empty();
+        let kept = (has(first) || whole.is_some() && blocks.iter().any(has)) && !slots.contains(&entry);
+        let entries = match whole {
+            Some(_) => blocks.iter().filter(|b| has(b)).map(|b| b.start).collect(),
+            None => vec![entry],
+        };
+        kept.then_some(Self { entry, blocks, entries })
     }
+}
+
+/// Where a function goes on after the instruction `word` at `at`, which the interpreter runs.
+pub fn beyond(word: u32, at: u32) -> Vec<u32> {
+    let next = at.wrapping_add(4);
+    let taken = next.wrapping_add((i32::from(word as u16 as i16) << 2).cast_unsigned());
+    match word >> 26 {
+        0 => match word & 63 {
+            8 | 1 | 5 | 14 | 21 | 28..=31 | 53 | 55 | 57 | 61 => Vec::new(),
+            9 => vec![at.wrapping_add(8)],
+            _ => vec![next],
+        },
+        2 => Vec::new(),
+        3 => vec![at.wrapping_add(8)],
+        1 | 4..=7 | 20..=23 => vec![taken, at.wrapping_add(8)],
+        16..=18 if word >> 21 & 31 == 8 => vec![taken, at.wrapping_add(8)],
+        16 if word >> 25 & 1 == 1 && word & 63 == 24 => Vec::new(),
+        16 | 18 | 32..=39 => vec![next],
+        _ => Vec::new(),
+    }
+}
+
+/// Whose code it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Processor {
+    /// The Emotion Engine.
+    Main,
+    /// The R3000 of the drivers.
+    Io,
 }
 
 /// What a region does with an instruction.
@@ -405,7 +555,8 @@ pub type Enter = unsafe extern "C" fn(*mut c_void, Code);
 
 /// A region compiled.
 pub struct Compiled {
-    pub entry: u32,
+    /// The addresses it may be entered at.
+    pub entries: Vec<u32>,
     pub floats: bool,
     pub ranges: Vec<(u32, Vec<u32>)>,
     pub code: Code,
@@ -419,6 +570,28 @@ pub trait Compiler {
     fn done(&mut self) -> Vec<Compiled>;
 }
 
+/// A processor of the console, as what runs compiled code on it sees it.
+pub(super) trait Core {
+    const KIND: Processor;
+    /// The size of the RAM its programs are in.
+    const RAM: u64;
+
+    fn link(&mut self) -> &mut Link;
+    fn pc(&self) -> u32;
+    /// Goes on at `address`, which is no branch's slot.
+    fn stand(&mut self, address: u32);
+    /// Whether code of the float unit's instructions may run.
+    fn floats(&self) -> bool;
+    /// Counts instructions that ran.
+    fn ran(&mut self, instructions: u64);
+    /// Where the instruction at `address` is in memory.
+    fn place(&self, address: u32) -> Option<u32>;
+    /// The word of code at `address`, of the memories code is compiled from.
+    fn code(&self, hardware: &mut Hardware, address: u32) -> Option<u32>;
+    /// What is known of the code in its RAM.
+    fn watch(hardware: &mut Hardware) -> &mut Watch;
+}
+
 /// The words of the RAM that compiled code was made from.
 pub struct Watch {
     /// By page, whether it has any.
@@ -430,11 +603,16 @@ pub struct Watch {
 
 impl Default for Watch {
     fn default() -> Self {
-        Self { pages: vec![false; RAM_SIZE as usize >> 12], words: vec![0; RAM_SIZE as usize / 256], written: Vec::new() }
+        Self::of(RAM_SIZE)
     }
 }
 
 impl Watch {
+    /// For a RAM of `size` bytes.
+    pub fn of(size: u64) -> Self {
+        Self { pages: vec![false; size as usize >> 12], words: vec![0; size as usize / 256], written: Vec::new() }
+    }
+
     /// Notes a write of `size` bytes at `at` in the RAM.
     #[inline]
     pub fn write(&mut self, at: u32, size: u32) {
@@ -472,6 +650,7 @@ pub struct Native {
     /// How often the interpreter came to an address with no code.
     heat: HashMap<u32, u32>,
     asked: HashSet<(u32, u64)>,
+    met: Option<Vec<u32>>,
     /// The regions asked for and those there are.
     pub wanted: usize,
     pub have: usize,
@@ -481,7 +660,14 @@ pub struct Native {
 
 impl Native {
     pub fn new(compiler: Box<dyn Compiler>) -> Self {
-        Self { compiler: Some(compiler), slots: vec![Slot::NONE; FAST], ..Self::default() }
+        let mut native = Self { compiler: Some(compiler), slots: vec![Slot::NONE; FAST], ..Self::default() };
+        native.collect();
+        native
+    }
+
+    /// Whether there is code to enter at `at`, as far as the table in front of it says.
+    pub(super) fn enters(&self, at: u32) -> bool {
+        self.slots[at as usize / 4 % FAST].entry == at
     }
 
     pub fn on(&self) -> bool {
@@ -493,49 +679,53 @@ impl Native {
         let Some(compiler) = &mut self.compiler else { return };
         for compiled in compiler.done() {
             self.have += 1;
-            self.heat.remove(&compiled.entry);
-            self.known.entry(compiled.entry).or_default().push(Rc::new(compiled));
+            let compiled = Rc::new(compiled);
+            for &entry in &compiled.entries {
+                self.heat.remove(&entry);
+                self.known.entry(entry).or_default().push(compiled.clone());
+            }
         }
     }
 
     /// Runs the code at the core's place, if there is any, for up to `left` instructions: how many
     /// it ran.
-    pub fn run(&mut self, ee: &mut Ee, hardware: &mut Hardware, left: i32) -> Option<i32> {
-        if !hardware.watch.written.is_empty() {
-            self.written(ee, hardware);
+    pub(super) fn run<C: Core>(&mut self, core: &mut C, hardware: &mut Hardware, left: i32) -> Option<i32> {
+        if !C::watch(hardware).written.is_empty() {
+            self.written::<C>(hardware);
         }
-        if std::mem::take(&mut ee.link.remapped) {
+        if std::mem::take(&mut core.link().remapped) {
             self.remapped();
         }
-        let at = ee.pc;
+        let at = core.pc();
         let place = at as usize / 4 % FAST;
-        if self.slots[place].entry != at && !self.find(ee, hardware, at) {
+        if self.slots[place].entry != at && !self.find(core, hardware, at) {
             return None;
         }
         let Slot { needs, code: Some(code), enter: Some(enter), .. } = self.slots[place] else { return None };
-        if needs != 0 && !ee.floats() {
+        if needs != 0 && !core.floats() {
             return None;
         }
-        ee.link.chain = self.slots.as_ptr();
-        ee.link.pending = 0;
-        ee.link.left = left;
-        ee.link.stopped = 0;
-        ee.link.hardware = std::ptr::from_mut(hardware).cast();
+        let link = core.link();
+        link.chain = self.slots.as_ptr();
+        link.pending = 0;
+        link.left = left;
+        link.stopped = 0;
+        link.hardware = std::ptr::from_mut(hardware).cast();
         // SAFETY: the code was made for the layout of this core, which with the hardware is its
         // alone until it returns.
-        unsafe { enter(std::ptr::from_mut(ee).cast(), code) };
-        let ran = (left - ee.link.left).max(1);
-        ee.stand(ee.pc);
-        ee.steps += ran as u64;
+        unsafe { enter(std::ptr::from_mut(core).cast(), code) };
+        let ran = (left - core.link().left).max(1);
+        core.stand(core.pc());
+        core.ran(ran as u64);
         self.entered += 1;
         Some(ran)
     }
 
     /// Puts the code at `at` in the table, from what is installed, or known and still in memory,
     /// or asks for it once the interpreter has come there often.
-    fn find(&mut self, ee: &mut Ee, hardware: &mut Hardware, at: u32) -> bool {
+    fn find<C: Core>(&mut self, core: &mut C, hardware: &mut Hardware, at: u32) -> bool {
         if let Some(installed) = self.installed.get(&at) {
-            self.slots[at as usize / 4 % FAST] = Slot::of(&installed.compiled);
+            self.slots[at as usize / 4 % FAST] = Slot::of(&installed.compiled, at);
             return true;
         }
         let heat = self.heat.entry(at).or_default();
@@ -544,17 +734,20 @@ impl Native {
         if heat != 1 && heat % HOT != 0 {
             return false;
         }
-        let same = |c: &Compiled, ee: &mut Ee, hardware: &mut Hardware| {
-            c.ranges.iter().all(|(start, words)| words.iter().zip((*start..).step_by(4)).all(|(&w, at)| ee.code(hardware, at) == Some(w)))
+        if let Some(met) = &mut self.met {
+            met.push(at);
+        }
+        let mut same = |c: &Compiled| {
+            c.ranges.iter().all(|(start, words)| words.iter().zip((*start..).step_by(4)).all(|(&w, at)| core.code(hardware, at) == Some(w)))
         };
-        let found = self.known.get(&at).into_iter().flatten().find(|c| same(c, ee, hardware)).cloned();
+        let found = self.known.get(&at).into_iter().flatten().find(|c| same(c)).cloned();
         if let Some(compiled) = found {
-            self.install(ee, hardware, compiled);
+            self.install(core, hardware, &compiled, at);
             return true;
         }
         if heat % HOT == 0
             && let Some(compiler) = &mut self.compiler
-            && let Some(region) = Region::read(at, |at| ee.code(hardware, at))
+            && let Some(region) = Region::read(C::KIND, at, |at| core.code(hardware, at))
         {
             let mut hash = 0xcbf2_9ce4_8422_2325u64;
             for (start, words) in region.ranges() {
@@ -570,13 +763,14 @@ impl Native {
         false
     }
 
-    fn install(&mut self, ee: &mut Ee, hardware: &mut Hardware, compiled: Rc<Compiled>) {
+    fn install<C: Core>(&mut self, core: &mut C, hardware: &mut Hardware, compiled: &Rc<Compiled>, at: u32) {
+        let watch = C::watch(hardware);
         let mut pages = Vec::new();
         for (start, words) in &compiled.ranges {
             for at in (*start..).step_by(4).take(words.len()) {
-                let Some(at) = ee.place(at).filter(|&at| u64::from(at) < RAM_SIZE) else { continue };
+                let Some(at) = core.place(at).filter(|&at| u64::from(at) < C::RAM) else { continue };
                 let (page, word) = (at >> 12, at as usize / 4);
-                hardware.watch.words[word / 64] |= 1 << (word % 64);
+                watch.words[word / 64] |= 1 << (word % 64);
                 if !pages.contains(&page) {
                     pages.push(page);
                 }
@@ -584,20 +778,34 @@ impl Native {
         }
         for &page in &pages {
             // A store to the page is the machine's from now on.
-            if !std::mem::replace(&mut hardware.watch.pages[page as usize], true) {
-                ee.link.forget();
+            if !std::mem::replace(&mut watch.pages[page as usize], true) {
+                core.link().forget();
             }
         }
-        let at = compiled.entry;
-        self.heat.remove(&at);
-        self.slots[at as usize / 4 % FAST] = Slot::of(&compiled);
-        self.installed.insert(at, Installed { compiled, pages });
+        for &entry in &compiled.entries {
+            // Another function may have come to be entered there first.
+            if entry == at || !self.installed.contains_key(&entry) {
+                self.heat.remove(&entry);
+                self.slots[entry as usize / 4 % FAST] = Slot::of(compiled, entry);
+                self.installed.insert(entry, Installed { compiled: compiled.clone(), pages: pages.clone() });
+            }
+        }
+    }
+
+    /// Notes the addresses the run comes to that no code is installed for, from now on.
+    pub fn note(&mut self) {
+        self.met = Some(Vec::new());
+    }
+
+    /// The addresses noted since the last call.
+    pub fn met(&mut self) -> Vec<u32> {
+        self.met.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Takes out the code with words on the pages that were written: what is still in memory comes
     /// back where the run next comes to it.
-    fn written(&mut self, _ee: &mut Ee, hardware: &mut Hardware) {
-        let written = std::mem::take(&mut hardware.watch.written);
+    fn written<C: Core>(&mut self, hardware: &mut Hardware) {
+        let written = std::mem::take(&mut C::watch(hardware).written);
         let gone: Vec<u32> =
             self.installed.iter().filter(|(_, i)| i.pages.iter().any(|page| written.contains(page))).map(|(at, _)| *at).collect();
         self.remove(&gone);
@@ -633,7 +841,7 @@ mod tests {
     const SYSCALL: u32 = 0x0000_000c;
 
     fn region(words: &[u32]) -> Option<Region> {
-        Region::read(0x8000_1000, |at| words.get((at.wrapping_sub(0x8000_1000) / 4) as usize).copied())
+        Region::read(Processor::Main, 0x8000_1000, |at| words.get((at.wrapping_sub(0x8000_1000) / 4) as usize).copied())
     }
 
     #[test]

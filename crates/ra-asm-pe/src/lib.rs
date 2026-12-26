@@ -21,6 +21,7 @@ pub mod linkmap;
 pub mod macho;
 pub mod object;
 pub mod pdb;
+pub mod ps2_rom;
 mod psp_nids;
 pub mod psx;
 pub mod relocs;

@@ -1310,14 +1310,16 @@ impl Platform for Psx {
                     // A person turns the lid between two frames.
                     let open = self.host.storage.shell_open();
                     self.cdrom.lid(open);
-                    let started = crate::profile::start();
+                    let (started, waits) = (crate::profile::start(), crate::profile::waits());
                     let samples = std::mem::take(&mut self.spu.out);
                     self.host.audio.play(&samples, spu::RATE);
                     self.host.video.video_memory(&self.gpu.vram);
                     if !self.host.video.present(&self.gpu.frame()) {
                         self.closed = true;
                     }
-                    crate::profile::end(crate::profile::Part::Show, started);
+                    // The wait for the frame's time in it is no work.
+                    let waited = crate::profile::waits() - waits;
+                    crate::profile::end(crate::profile::Part::Show, started.map(|started| started + waited));
                     // With `RA_VRAM_DUMP` naming a directory, the video memory every hundredth frame.
                     if self.frames % 100 == 0
                         && let Some(dir) = std::env::var_os("RA_VRAM_DUMP")
