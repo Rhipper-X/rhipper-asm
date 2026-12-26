@@ -30,7 +30,8 @@ pub use x87::X87Unit;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use ra_asm_analysis::{Analysis, Kind, Origin};
+pub use ra_asm_analysis::Analysis;
+use ra_asm_analysis::{Kind, Origin};
 use ra_asm_ir::{CallConv, Const, Declaration, Global, Linkage, Module, Type};
 use ra_asm_pe::Image;
 
@@ -104,13 +105,20 @@ pub struct Lifted {
     /// The code the program copies into RAM and runs there: the programs a console's ROM keeps
     /// for RAM ([`Image::psx_bios_parts`]).
     pub resident: Vec<Resident>,
+    /// The `PlayStation`'s loads the instructions after them run beside, by the load's address,
+    /// with how many do, up to the first that uses the register loaded or accesses memory: the
+    /// run's clock hides as many of each load's cycles.
+    pub windows: HashMap<u64, u8>,
     pub warnings: Vec<String>,
 }
 
 /// Code a program copies into RAM, lifted from where the program keeps it: a function of it is
 /// the code at its address only while the RAM there holds the bytes it was lifted from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resident {
+    /// What the addresses of its functions carry in [`Lifted::functions`]: zero, or a multiple of
+    /// [`DISPLACED`] of a program another one runs at the place of.
+    pub tag: u64,
     /// Where the code runs, and the bytes it is there.
     pub start: u64,
     pub bytes: Vec<u8>,
@@ -124,7 +132,12 @@ pub struct Resident {
 impl Resident {
     fn of(image: &Image, analysis: &Analysis<'_>) -> Self {
         let functions = analysis.ported().map(|f| (f.entry, f.blocks.iter().map(|b| (b.start, b.end)).collect())).collect();
-        Self { start: image.image_base(), bytes: image.mapped().to_vec(), functions, continuations: BTreeSet::new() }
+        Self { tag: 0, start: image.image_base(), bytes: image.mapped().to_vec(), functions, continuations: BTreeSet::new() }
+    }
+
+    /// Whether `at` is in the program.
+    pub fn covers(&self, at: u64) -> bool {
+        at.wrapping_sub(self.start) < self.bytes.len() as u64
     }
 
     /// The range its lifted functions' instructions lie in, as a start and a length: a write
@@ -135,7 +148,33 @@ impl Resident {
         let end = ranges().map(|r| r.1).max().unwrap_or(self.start);
         (start, end.saturating_sub(start))
     }
+
+    /// Whether the RAM holds the bytes the function at `at` was lifted from, `read` giving its
+    /// bytes at an address and of a length: a read the RAM does not answer changes nothing.
+    pub fn holds(&self, at: u64, mut read: impl FnMut(u64, u64) -> Option<Vec<u8>>) -> bool {
+        self.functions.get(&at).map_or(&[][..], Vec::as_slice).iter().all(|&(start, end)| {
+            let from = (start - self.start) as usize;
+            let expected = self.bytes.get(from..from + (end - start) as usize);
+            expected.is_some_and(|bytes| read(start, end - start).is_none_or(|now| now == bytes))
+        })
+    }
+
+    /// Whether a write of the bytes from `from` to `to` lands in the instructions of the function
+    /// at `at`: a write elsewhere leaves the bytes [`Resident::holds`] compares as they were.
+    pub fn touches(&self, at: u64, from: u64, to: u64) -> bool {
+        self.functions.get(&at).is_some_and(|ranges| ranges.iter().any(|&(start, end)| from < end && start < to))
+    }
 }
+
+/// What the addresses of a program's functions carry in [`Lifted::functions`] where another
+/// program is loaded over it: programs have functions at one address, each while it is the one
+/// in RAM. The first program over another carries it, the second twice it, and so on; all lie
+/// above every address of a 32-bit console.
+pub const DISPLACED: u64 = 1 << 32;
+
+/// The region marker of the `PS-X EXE` [`Loaded::recorded()`] makes of code a run wrote down: what
+/// tells the program apart when the port reads its file back.
+const RECORDED: &str = "ras: code a run loaded";
 
 /// A program a console loads into RAM and runs over its kernel, lifted beside the console's ROM
 /// as the programs the ROM keeps for RAM are: its image, and the entries of its functions a run
@@ -146,6 +185,10 @@ pub struct Loaded {
     /// Those of the entries a run saw a jump through a register come to in the middle of a
     /// function: where a context the program switched away from goes on.
     pub continuations: Vec<u64>,
+    /// The program is code a run found in RAM ([`Loaded::recorded()`]): one of the many a program
+    /// loads at the same addresses, so its functions are always under a [`DISPLACED`] tag of
+    /// their own and run only when the RAM holds their bytes.
+    pub recorded: bool,
 }
 
 impl Loaded {
@@ -156,21 +199,45 @@ impl Loaded {
         anyhow::ensure!(image.psx.is_some(), "{name} is no program a PlayStation loads");
         image.path = Some(name.into());
         image.loaded = true;
+        let recorded = image.psx.as_ref().is_some_and(|exe| exe.marker == RECORDED);
         let inside = |addresses: &[u64]| -> Vec<u64> { addresses.iter().copied().filter(|a| a % 4 == 0 && image.is_code(*a)).collect() };
         let continuations = inside(continuations);
         let mut entries = inside(entries);
         entries.extend(&continuations);
         entries.sort_unstable();
         entries.dedup();
-        Ok(Self { image, entries, continuations })
+        Ok(Self { image, entries, continuations, recorded })
+    }
+
+    /// The code a run found in RAM at `start` (a `kseg0` address) and wrote down, as a program of
+    /// its own: `bytes` as a `PS-X EXE` entered at its first entry, whose file says it is one.
+    pub fn recorded(start: u32, bytes: &[u8], name: &str, entries: &[u64], continuations: &[u64]) -> anyhow::Result<Self> {
+        let len = u32::try_from(bytes.len())?;
+        let entry = entries.iter().chain(continuations).copied().filter(|&at| at.wrapping_sub(u64::from(start)) < u64::from(len)).min();
+        let entry = entry.and_then(|at| u32::try_from(at).ok()).unwrap_or(start);
+        let mut exe = vec![0u8; ra_asm_format::psx::HEADER_SIZE];
+        exe[..8].copy_from_slice(ra_asm_format::psx::MAGIC);
+        exe[0x10..0x14].copy_from_slice(&entry.to_le_bytes());
+        exe[0x18..0x1c].copy_from_slice(&start.to_le_bytes());
+        exe[0x1c..0x20].copy_from_slice(&len.to_le_bytes());
+        exe[0x4c..0x4c + RECORDED.len()].copy_from_slice(RECORDED.as_bytes());
+        exe.extend_from_slice(bytes);
+        let program = Self::new(exe, name, entries, continuations)?;
+        anyhow::ensure!(program.recorded, "{name}: the program does not read back as code a run loaded");
+        Ok(program)
     }
 
     fn facts(&self) -> ra_asm_analysis::Facts {
-        ra_asm_analysis::Facts {
-            input: ra_asm_analysis::facts::Input::of(&self.image, &[]),
-            residual: self.entries.clone(),
-            ..ra_asm_analysis::Facts::default()
-        }
+        entered(&self.image, &self.entries)
+    }
+}
+
+/// The facts of an image that has functions at those of `entries` that are in its code.
+fn entered(image: &Image, entries: &[u64]) -> ra_asm_analysis::Facts {
+    ra_asm_analysis::Facts {
+        input: ra_asm_analysis::facts::Input::of(image, &[]),
+        residual: entries.iter().copied().filter(|at| at % 4 == 0 && image.is_code(*at)).collect(),
+        ..ra_asm_analysis::Facts::default()
     }
 }
 
@@ -188,10 +255,15 @@ pub struct Companion<'a> {
 /// the other images': a name two images share (`entry`, a thunk's) takes its image's stem, so the
 /// one module defines each once.
 pub fn analyze_companions<'a>(analysis: &Analysis<'_>, with: &'a [Image]) -> Vec<Analysis<'a>> {
+    analyze_companions_at(analysis, with, &[])
+}
+
+/// [`analyze_companions`] of images that have functions at `entries`.
+fn analyze_companions_at<'a>(analysis: &Analysis<'_>, with: &'a [Image], entries: &[u64]) -> Vec<Analysis<'a>> {
     let mut taken: HashSet<String> = analysis.functions.values().map(|f| f.name.clone()).collect();
     let mut analyses = Vec::with_capacity(with.len());
     for image in with {
-        let mut analysis = ra_asm_analysis::analyze(image);
+        let mut analysis = ra_asm_analysis::analyze_with(image, &entered(image, entries));
         let stem = image.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "with".to_owned(), |s| s.to_string_lossy().into_owned());
         for f in analysis.functions.values_mut() {
             if !taken.insert(f.name.clone()) {
@@ -222,18 +294,88 @@ impl Whole {
         Self::lift_with(image, &[], options, level)
     }
 
-    /// Lifts `image` whole with the programs `loaded` its console loads into RAM. A program
-    /// the ROM keeps for RAM where one of them is loaded later (the shell, where a game goes)
-    /// is left out: an address is one function's, and that program runs once, as the processor's.
+    /// The analysis of the ROM `image` for [`Self::lift_program`], which lifts nothing of it.
+    pub fn rom_alone(image: &Image) -> Analysis<'_> {
+        let mut rom = ra_asm_analysis::analyze_with(image, &ra_asm_analysis::Facts::default());
+        rom.functions.clear();
+        rom.program_entry = None;
+        rom
+    }
+
+    /// Lifts the functions of `program` that `have` has not, for the console of the ROM `image`,
+    /// which is not lifted (`rom`, from [`Self::rom_alone`]): what they call outside themselves,
+    /// a function of `have` too, they call through the run.
+    pub fn lift_program(
+        image: &Image,
+        rom: &Analysis<'_>,
+        program: &Loaded,
+        have: &BTreeSet<u64>,
+        options: LiftOptions,
+        level: RaiseLevel,
+    ) -> Self {
+        let mut analysis = ra_asm_analysis::analyze_with(&program.image, &program.facts());
+        analysis.functions.retain(|at, _| !have.contains(at));
+        let own = Companion { image: &program.image, analysis: &analysis };
+        let mut lifted = lift_on(image, rom, &[], &[(DISPLACED, own)], options, None, true);
+        for resident in &mut lifted.resident {
+            resident.continuations = program.continuations.iter().copied().collect();
+        }
+        let raise_options = lifted.raise_options(level);
+        let signatures = raise(&mut lifted.module, &lifted.roots, raise_options);
+        let images = vec![(program.image.image_base(), program.image.size_of_image(), analysis.ported().count())];
+        let warnings = analysis.warnings.iter().chain(&lifted.warnings).cloned().collect();
+        Self { lifted, signatures, images, warnings }
+    }
+
+    /// Lifts `image` whole with the programs `loaded` its console loads into RAM. The functions
+    /// of a program the ROM keeps for RAM where one of them is loaded later (the shell, where a
+    /// game goes), of a loaded program another loaded before it lies over, and of every program
+    /// a run recorded are each under a [`DISPLACED`] tag of their own, beside the others' at the
+    /// same addresses.
     pub fn lift_with(image: &Image, loaded: &[Loaded], options: LiftOptions, level: RaiseLevel) -> anyhow::Result<Self> {
-        let analysis = ra_asm_analysis::analyze(image);
+        Self::lift_rom_with(image, &[], loaded, options, level)
+    }
+
+    /// [`Self::lift_with`] of a ROM that is known to have functions at `entries`, in itself or in
+    /// the programs it keeps for RAM: what built it can say so where nothing in it does.
+    pub fn lift_rom_with(
+        image: &Image,
+        entries: &[u64],
+        loaded: &[Loaded],
+        options: LiftOptions,
+        level: RaiseLevel,
+    ) -> anyhow::Result<Self> {
+        let analysis = ra_asm_analysis::analyze_with(image, &entered(image, entries));
         let range = |i: &Image| i.image_base()..i.image_base() + u64::from(i.size_of_image());
-        let mut parts = image.psx_bios_parts()?;
-        parts.retain(|part| !loaded.iter().any(|l| range(&l.image).start < range(part).end && range(part).start < range(&l.image).end));
-        let mut part_analyses = analyze_companions(&analysis, &parts);
+        let overlap = |a: &Image, b: &Image| range(a).start < range(b).end && range(b).start < range(a).end;
+        let parts = image.psx_bios_parts()?;
+        let (displaced, kept): (Vec<Image>, Vec<Image>) =
+            parts.into_iter().partition(|part| loaded.iter().any(|l| overlap(&l.image, part)));
+        let parts = kept;
+        let (mut first, mut over): (Vec<&Loaded>, Vec<&Loaded>) = (Vec::new(), Vec::new());
+        for program in loaded {
+            if program.recorded || first.iter().any(|f| overlap(&f.image, &program.image)) {
+                over.push(program);
+            } else {
+                first.push(program);
+            }
+        }
+        let loaded = first;
+        // The ROM's displaced programs first, so the shell keeps `DISPLACED` itself.
+        let under: Vec<(&Image, Option<&Loaded>)> =
+            displaced.iter().map(|part| (part, None)).chain(over.iter().map(|program| (&program.image, Some(*program)))).collect();
+        let displaced_analyses: Vec<Analysis<'_>> = under
+            .iter()
+            .map(|&(image, program)| match program {
+                Some(program) => ra_asm_analysis::analyze_with(image, &program.facts()),
+                None => ra_asm_analysis::analyze_with(image, &entered(image, entries)),
+            })
+            .collect();
+        let tags: Vec<u64> = (1..=under.len() as u64).map(|n| DISPLACED * n).collect();
+        let mut part_analyses = analyze_companions_at(&analysis, &parts, entries);
         let mut taken: HashSet<String> =
             analysis.functions.values().chain(part_analyses.iter().flat_map(|a| a.functions.values())).map(|f| f.name.clone()).collect();
-        for program in loaded {
+        for program in &loaded {
             let mut analysis = ra_asm_analysis::analyze_with(&program.image, &program.facts());
             for f in analysis.functions.values_mut() {
                 if !taken.insert(f.name.clone()) {
@@ -246,9 +388,17 @@ impl Whole {
         let parts: Vec<&Image> = parts.iter().chain(loaded.iter().map(|l| &l.image)).collect();
         let companions: Vec<Companion<'_>> =
             parts.iter().zip(&part_analyses).map(|(image, analysis)| Companion { image, analysis }).collect();
-        let mut lifted = lift_frozen_with(image, &analysis, &companions, options);
-        for program in loaded {
-            if let Some(resident) = lifted.resident.iter_mut().find(|r| r.start == program.image.image_base()) {
+        let tagged: Vec<(u64, Companion<'_>)> = tags
+            .iter()
+            .zip(&under)
+            .zip(&displaced_analyses)
+            .map(|((&tag, &(image, _)), analysis)| (tag, Companion { image, analysis }))
+            .collect();
+        let mut lifted = lift_on(image, &analysis, &companions, &tagged, options, None, true);
+        let programs = loaded.iter().map(|program| (0, *program));
+        let programs = programs.chain(tags.iter().zip(&under).filter_map(|(&tag, &(_, program))| program.map(|program| (tag, program))));
+        for (tag, program) in programs {
+            if let Some(resident) = lifted.resident.iter_mut().find(|r| r.tag == tag && r.start == program.image.image_base()) {
                 resident.continuations = program.continuations.iter().copied().collect();
             }
         }
@@ -260,10 +410,16 @@ impl Whole {
         }
         let images = std::iter::once((image, &analysis))
             .chain(parts.iter().copied().zip(&part_analyses))
+            .chain(under.iter().map(|&(image, _)| image).zip(&displaced_analyses))
             .map(|(image, analysis)| (image.image_base(), image.size_of_image(), analysis.ported().count()))
             .collect();
-        let warnings =
-            analysis.warnings.iter().chain(part_analyses.iter().flat_map(|a| &a.warnings)).chain(&lifted.warnings).cloned().collect();
+        let warnings = analysis
+            .warnings
+            .iter()
+            .chain(part_analyses.iter().chain(&displaced_analyses).flat_map(|a| &a.warnings))
+            .chain(&lifted.warnings)
+            .cloned()
+            .collect();
         Ok(Self { lifted, signatures, images, warnings })
     }
 }
@@ -489,42 +645,37 @@ impl Lifted {
         }
     }
 
+    /// The function the code in RAM at `at` (a `kseg0` address) is, by its address in
+    /// [`Lifted::functions`]. Two programs may have a function there, one loaded over the other:
+    /// of the [`Lifted::resident`] programs that lie there, the first that `holds` says has its
+    /// function in RAM (given the program's index and the function's tagged address), and `None`
+    /// when none has, the code being no function the lift saw. `at` itself where none lies there.
+    pub fn resident_function<E>(&self, at: u64, mut holds: impl FnMut(usize, u64) -> Result<bool, E>) -> Result<Option<u64>, E> {
+        let mut covered = false;
+        for (index, part) in self.resident.iter().enumerate().filter(|(_, part)| part.covers(at)) {
+            covered = true;
+            if holds(index, part.tag | at)? {
+                return Ok(Some(part.tag | at));
+            }
+        }
+        Ok((!covered).then_some(at))
+    }
+
     /// Gives every lifted function the analysis's name for it (`main_`, `Shape_vf1`, `fib`) in
     /// place of `F_<address>`, at its definition, its calls and wherever its address is taken; a
     /// function nothing names keeps `F_<address>`. Runs after the raise, whose passes know a
     /// lifted function by the `F_` prefix; `signatures`, keyed by the old names, follow. A frozen
     /// function ([`raise::raise_frozen`]) is thawed while it is renamed and frozen again.
     pub fn apply_names(&mut self, analysis: &Analysis<'_>, signatures: Option<&mut HashMap<String, raise::abi::Signature>>) {
-        use ra_asm_ir::{Callee, Inst};
         let renamed: HashMap<String, String> =
             analysis.ported().filter(|f| f.name != function_name(f.entry)).map(|f| (function_name(f.entry), f.name.clone())).collect();
         if renamed.is_empty() {
             return;
         }
-        let rename = |f: &mut ra_asm_ir::Function| {
-            if let Some(name) = renamed.get(&f.name) {
-                f.name = name.clone();
-            }
-            for b in &mut f.blocks {
-                for i in &mut b.instrs {
-                    if let Inst::Call { callee: Callee::Direct(callee), .. } = &mut i.inst
-                        && let Some(name) = renamed.get(callee)
-                    {
-                        *callee = name.clone();
-                    }
-                    for o in i.inst.operands_mut() {
-                        raise::stubs::rename_operand(o, &renamed);
-                    }
-                }
-                for o in b.terminator.operands_mut() {
-                    raise::stubs::rename_operand(o, &renamed);
-                }
-            }
-        };
         for f in &mut self.module.functions {
-            rename(f);
+            rename_functions(f, &renamed);
         }
-        raise::held::each_mut(&mut self.module.frozen, |_, f| rename(f));
+        raise::held::each_mut(&mut self.module.frozen, |_, f| rename_functions(f, &renamed));
         for g in &mut self.module.globals {
             if let Some(init) = &mut g.init {
                 raise::stubs::rename_const(init, &renamed);
@@ -570,8 +721,59 @@ impl Lifted {
             attach: Vec::new(),
             devices: self.devices,
             resident: Vec::new(),
+            windows: HashMap::new(),
             warnings: Vec::new(),
         }
+    }
+
+    /// Takes in what `worker` lifted, whose data sections start as the lift's first `data_before`.
+    fn join(&mut self, worker: Lifted, data_before: usize) {
+        // Every field by name, so a field the lift comes to write cannot be left behind here.
+        let Lifted {
+            module,
+            imports,
+            functions: _,
+            runtime: _,
+            thunks: _,
+            eh: _,
+            entry: _,
+            roots,
+            wrappers,
+            fastcall,
+            sysv: _,
+            data,
+            vtables,
+            host_objects: _,
+            standalone: _,
+            bits: _,
+            isa: _,
+            x87: _,
+            relocated: _,
+            traced_calls: _,
+            initializer_tables: _,
+            bound: _,
+            attach: _,
+            devices: _,
+            resident: _,
+            windows,
+            warnings,
+        } = worker;
+        let Module { name: _, triple: _, data_layout: _, types, globals, declarations, functions: built, frozen, variables } = module;
+        self.module.variables.extend(variables);
+        self.module.types.extend(types);
+        self.module.globals.extend(globals);
+        self.module.declarations.extend(declarations);
+        self.module.functions.extend(built);
+        self.module.frozen.extend(frozen);
+        self.imports.extend(imports);
+        self.roots.extend(roots);
+        self.wrappers.extend(wrappers);
+        self.fastcall.extend(fastcall);
+        // A worker's sections start as a copy of the lift's: only the ones it added are new.
+        self.data.extend(data.into_iter().skip(data_before));
+        self.vtables.extend(vtables);
+        self.windows.extend(windows);
+        self.warnings.extend(warnings);
     }
 
     /// The address operand of `address` in standalone mode: a byte of a data section, or a function.
@@ -698,14 +900,14 @@ pub fn lift(image: &Image, analysis: &Analysis<'_>) -> Lifted {
 
 /// Lifts every function of `analysis` with `options`.
 pub fn lift_with(image: &Image, analysis: &Analysis<'_>, options: LiftOptions) -> Lifted {
-    lift_on(image, analysis, &[], options, None, false)
+    lift_on(image, analysis, &[], &[], options, None, false)
 }
 
 /// [`lift_with`], each function frozen as it is lifted ([`ra_asm_ir::freeze`]) into the module's
 /// `frozen`: the machine IR of a large program is never all in memory, and [`raise`] thaws one
 /// function at a time. The module prints only once raised.
 pub fn lift_frozen(image: &Image, analysis: &Analysis<'_>, options: LiftOptions) -> Lifted {
-    lift_on(image, analysis, &[], options, None, true)
+    lift_on(image, analysis, &[], &[], options, None, true)
 }
 
 /// [`lift_frozen`] of the program and the second images `with` as one module: the functions and
@@ -714,19 +916,24 @@ pub fn lift_frozen(image: &Image, analysis: &Analysis<'_>, options: LiftOptions)
 /// runs first ([`Lifted::attach`]). The images are of one machine and one address width, and
 /// their ranges do not overlap: the caller checks.
 pub fn lift_frozen_with(image: &Image, analysis: &Analysis<'_>, with: &[Companion<'_>], options: LiftOptions) -> Lifted {
-    lift_on(image, analysis, with, options, None, true)
+    lift_on(image, analysis, with, &[], options, None, true)
 }
 
 /// [`lift_with`] on `threads` threads, or on as many as the host and the program's size call for,
-/// each function frozen with `freeze`.
+/// each function frozen with `freeze`. The programs of `displaced` run where another program
+/// runs at other times: their functions join under the addresses their tag ([`DISPLACED`] or a
+/// multiple) gives them.
 fn lift_on(
     image: &Image,
     analysis: &Analysis<'_>,
     with: &[Companion<'_>],
+    displaced: &[(u64, Companion<'_>)],
     options: LiftOptions,
     threads: Option<usize>,
     freeze: bool,
 ) -> Lifted {
+    #[cfg(test)]
+    LIFTS.with(|lifts| lifts.set(lifts.get() + 1));
     // The program first: its tables lead, and a second image's join them.
     let images: Vec<(&Image, &Analysis<'_>)> =
         std::iter::once((image, analysis)).chain(with.iter().map(|c| (c.image, c.analysis))).collect();
@@ -833,7 +1040,13 @@ fn lift_on(
         bound: HashMap::new(),
         attach: Vec::new(),
         devices: data::Devices::of(image),
-        resident: with.iter().filter(|c| c.image.is_resident()).map(|c| Resident::of(c.image, c.analysis)).collect(),
+        resident: with
+            .iter()
+            .filter(|c| c.image.is_resident())
+            .map(|c| Resident::of(c.image, c.analysis))
+            .chain(displaced.iter().map(|&(tag, c)| Resident { tag, ..Resident::of(c.image, c.analysis) }))
+            .collect(),
+        windows: HashMap::new(),
         warnings: Vec::new(),
     };
     for (image, analysis) in &images {
@@ -841,18 +1054,7 @@ fn lift_on(
             let name = function_name(f.entry);
             // The program entry is a root too: `main`'s caller is the runtime's startup, which is
             // not lifted; a second image's entry is its `DllMain`, which the attach calls.
-            let root = f.origins.iter().any(|o| {
-                matches!(
-                    o,
-                    Origin::Entry
-                        | Origin::Export(_)
-                        | Origin::TlsCallback
-                        | Origin::Symbol
-                        | Origin::Pointer(_)
-                        | Origin::Vtable(_)
-                        | Origin::Residual
-                )
-            });
+            let root = is_root(f);
             // The `jmp [slot]` of an import the prototype tables do not know hands on the universal
             // arguments; one they know takes the import's own, which its body says.
             let unknown_thunk = matches!(&f.kind, Kind::ImportThunk(import) if raise::prototypes::arity(import).is_none());
@@ -907,6 +1109,9 @@ fn lift_on(
     for (image, analysis) in &images {
         lift_functions(image, analysis, &mut lifted, threads, freeze);
     }
+    for &(tag, program) in displaced {
+        lift_displaced(tag, &program, &mut lifted, threads, freeze);
+    }
     // A function whose address the code or the data holds is a root as well: a window procedure
     // or a thread's start the system calls back, whose callers the raise never sees, so it keeps
     // the result it writes.
@@ -925,7 +1130,11 @@ fn lift_on(
     named.extend(lifted.roots.iter().cloned());
     let started: HashSet<u64> = lifted.entry.into_iter().chain(lifted.attach.iter().map(|(va, _)| *va)).collect();
     let taken = |va: u64, name: &String| {
-        started.contains(&va) || named.contains(name) || images.iter().any(|(_, a)| a.functions.contains_key(&va) && a.is_address_taken(va))
+        let of = |a: &Analysis<'_>, va: u64| a.functions.contains_key(&va) && a.is_address_taken(va);
+        started.contains(&va)
+            || named.contains(name)
+            || images.iter().any(|(_, a)| of(a, va))
+            || displaced.iter().any(|(tag, c)| va & !u64::from(u32::MAX) == *tag && of(c.analysis, va & u64::from(u32::MAX)))
     };
     let entries: Vec<Const> = lifted
         .functions
@@ -1003,6 +1212,78 @@ fn lift_on(
     lifted
 }
 
+/// Whether a function's callers are not all in the code: the entry, an export, a callback, one a
+/// symbol or a pointer names, one a run found.
+fn is_root(f: &ra_asm_analysis::Function) -> bool {
+    f.origins.iter().any(|o| {
+        matches!(
+            o,
+            Origin::Entry
+                | Origin::Export(_)
+                | Origin::TlsCallback
+                | Origin::Symbol
+                | Origin::Pointer(_)
+                | Origin::Vtable(_)
+                | Origin::Residual
+        )
+    })
+}
+
+/// Lifts `program`, which runs where another program runs at other times, into `lifted`: against
+/// its own functions and those of the other programs that lie outside it, which are there with
+/// it; its own then take the names and the addresses `tag` gives them.
+fn lift_displaced(tag: u64, program: &Companion<'_>, lifted: &mut Lifted, threads: Option<usize>, freeze: bool) {
+    let mut own = lifted.worker();
+    let start = program.image.image_base();
+    let len = u64::from(program.image.size_of_image());
+    own.functions.retain(|&at, _| at.wrapping_sub(start) >= len);
+    let mut renamed = HashMap::new();
+    for f in program.analysis.ported() {
+        let name = function_name(f.entry);
+        let apart = function_name(tag | f.entry);
+        if is_root(f) {
+            own.roots.insert(name.clone());
+        }
+        own.functions.insert(f.entry, name.clone());
+        lifted.functions.insert(tag | f.entry, apart.clone());
+        renamed.insert(name, apart);
+    }
+    let data_before = own.data.len();
+    lift_functions(program.image, program.analysis, &mut own, threads, freeze);
+    for f in &mut own.module.functions {
+        rename_functions(f, &renamed);
+    }
+    raise::held::each_mut(&mut own.module.frozen, |_, f| rename_functions(f, &renamed));
+    own.roots = own.roots.iter().map(|r| renamed.get(r).unwrap_or(r).clone()).collect();
+    // A load's window is by its address alone: the loaded program's, which runs on, are kept.
+    own.windows.retain(|at, _| !lifted.windows.contains_key(at));
+    lifted.join(own, data_before);
+}
+
+/// Gives the functions `renamed` names their new names in `f`: its own, its calls and wherever
+/// it takes an address.
+fn rename_functions(f: &mut ra_asm_ir::Function, renamed: &HashMap<String, String>) {
+    use ra_asm_ir::{Callee, Inst};
+    if let Some(name) = renamed.get(&f.name) {
+        f.name = name.clone();
+    }
+    for b in &mut f.blocks {
+        for i in &mut b.instrs {
+            if let Inst::Call { callee: Callee::Direct(callee), .. } = &mut i.inst
+                && let Some(name) = renamed.get(callee)
+            {
+                *callee = name.clone();
+            }
+            for o in i.inst.operands_mut() {
+                raise::stubs::rename_operand(o, renamed);
+            }
+        }
+        for o in b.terminator.operands_mut() {
+            raise::stubs::rename_operand(o, renamed);
+        }
+    }
+}
+
 /// The file name of `image`, `image` for one with no path.
 fn image_name(image: &Image) -> String {
     image.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| "image".to_owned(), |n| n.to_string_lossy().into_owned())
@@ -1026,6 +1307,12 @@ fn bind_imports(images: &[(&Image, &Analysis<'_>)], with: &[Companion<'_>]) -> H
         }
     }
     bound
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lifts this thread ran: what a test of a path that lifts nothing reads.
+    static LIFTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The fewest functions a lift spreads over threads: below it a thread costs more than it saves.
@@ -1081,57 +1368,14 @@ fn lift_functions(image: &Image, analysis: &Analysis<'_>, lifted: &mut Lifted, t
     });
     let data_before = lifted.data.len();
     for worker in workers {
-        // Every field by name, so a field the lift comes to write cannot be left behind here.
-        let Lifted {
-            module,
-            imports,
-            functions,
-            runtime,
-            thunks,
-            eh: _,
-            entry: _,
-            roots,
-            wrappers,
-            fastcall,
-            sysv: _,
-            data,
-            vtables,
-            host_objects: _,
-            standalone: _,
-            bits: _,
-            isa: _,
-            x87: _,
-            relocated,
-            traced_calls,
-            initializer_tables: _,
-            bound,
-            attach: _,
-            devices: _,
-            resident: _,
-            warnings,
-        } = worker;
-        let Module { name: _, triple: _, data_layout: _, types, globals, declarations, functions: built, frozen, variables } = module;
-        lifted.module.variables.extend(variables);
-        lifted.module.types.extend(types);
-        lifted.module.globals.extend(globals);
-        lifted.module.declarations.extend(declarations);
-        lifted.module.functions.extend(built);
-        lifted.module.frozen.extend(frozen);
-        lifted.imports.extend(imports);
-        lifted.roots.extend(roots);
-        lifted.wrappers.extend(wrappers);
-        lifted.fastcall.extend(fastcall);
-        // A worker's sections start as a copy of the lift's: only the ones it added are new.
-        lifted.data.extend(data.into_iter().skip(data_before));
-        lifted.vtables.extend(vtables);
-        lifted.warnings.extend(warnings);
         // The tables a function's lift reads and never writes.
-        debug_assert_eq!(functions.len(), lifted.functions.len());
-        debug_assert_eq!(runtime.len(), lifted.runtime.len());
-        debug_assert_eq!(thunks.len(), lifted.thunks.len());
-        debug_assert_eq!(relocated.len(), lifted.relocated.len());
-        debug_assert_eq!(traced_calls.len(), lifted.traced_calls.len());
-        debug_assert_eq!(bound.len(), lifted.bound.len());
+        debug_assert_eq!(worker.functions.len(), lifted.functions.len());
+        debug_assert_eq!(worker.runtime.len(), lifted.runtime.len());
+        debug_assert_eq!(worker.thunks.len(), lifted.thunks.len());
+        debug_assert_eq!(worker.relocated.len(), lifted.relocated.len());
+        debug_assert_eq!(worker.traced_calls.len(), lifted.traced_calls.len());
+        debug_assert_eq!(worker.bound.len(), lifted.bound.len());
+        lifted.join(worker, data_before);
     }
 }
 
@@ -1449,8 +1693,8 @@ mod parallel_tests {
             let image = ra_asm_pe::load(&bin.join(fixture)).unwrap();
             let analysis = ra_asm_analysis::analyze(&image);
             let options = || LiftOptions { standalone, x87: X87Unit::Double };
-            let one = lift_on(&image, &analysis, &[], options(), Some(1), false);
-            let many = lift_on(&image, &analysis, &[], options(), Some(5), false);
+            let one = lift_on(&image, &analysis, &[], &[], options(), Some(1), false);
+            let many = lift_on(&image, &analysis, &[], &[], options(), Some(5), false);
             assert!(analysis.ported().count() >= 5, "{fixture}: too few functions to spread over the threads");
             assert_eq!(one.module.to_ll(), many.module.to_ll(), "{fixture}: the IR differs");
             assert_eq!(one.warnings, many.warnings, "{fixture}");
@@ -1472,8 +1716,8 @@ mod parallel_tests {
             let analysis = ra_asm_analysis::analyze(&image);
             for level in [RaiseLevel::Machine, RaiseLevel::Promoted, RaiseLevel::Abi] {
                 let options = LiftOptions { standalone: level == RaiseLevel::Abi, x87: X87Unit::Double };
-                let mut kept = lift_on(&image, &analysis, &[], options, None, false);
-                let mut frozen = lift_on(&image, &analysis, &[], options, None, true);
+                let mut kept = lift_on(&image, &analysis, &[], &[], options, None, false);
+                let mut frozen = lift_on(&image, &analysis, &[], &[], options, None, true);
                 assert!(frozen.module.functions.len() < kept.module.functions.len(), "{fixture}: the lift froze nothing");
                 assert_eq!(kept.roots, frozen.roots, "{fixture}");
                 let (kept_options, frozen_options) = (kept.raise_options(level), frozen.raise_options(level));
@@ -1495,8 +1739,8 @@ mod parallel_tests {
             let image = ra_asm_pe::load(&bin.join(fixture)).unwrap();
             let analysis = ra_asm_analysis::analyze(&image);
             let options = LiftOptions { standalone: true, x87: X87Unit::Double };
-            let mut thawed = lift_on(&image, &analysis, &[], options, None, true);
-            let mut frozen = lift_on(&image, &analysis, &[], options, None, true);
+            let mut thawed = lift_on(&image, &analysis, &[], &[], options, None, true);
+            let mut frozen = lift_on(&image, &analysis, &[], &[], options, None, true);
             let (thawed_options, frozen_options) = (thawed.raise_options(RaiseLevel::Abi), frozen.raise_options(RaiseLevel::Abi));
             let mut thawed_signatures = raise(&mut thawed.module, &thawed.roots, thawed_options);
             let mut frozen_signatures = raise::raise_frozen(&mut frozen.module, &frozen.roots, frozen_options);
@@ -1509,3 +1753,6 @@ mod parallel_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

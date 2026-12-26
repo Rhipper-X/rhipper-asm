@@ -848,7 +848,7 @@ fn dispatch32_runs_interpreted() {
 
 /// Where the PSP hello's `module_start` loads, and its length in words: a form's program stays
 /// inside it, so no other function's start splits it.
-const PSP_START: u64 = 0x0880_40ec;
+const PSP_START: u64 = 0x0880_4150;
 const PSP_START_WORDS: usize = 59;
 
 /// `$11` holds the word a case checks, `$12` the word its definition gives, `$13` their difference.
@@ -1531,4 +1531,486 @@ fn vfpu_vmone() {
 fn vfpu_nop_sync_flush() {
     let cases = [("vnop, vsync, vflush", vec![0xffff_0000, 0xffff_0320, 0xffff_040d, mfv(C010)], bits(10.0))];
     run_vfpu("vnop, vsync and vflush", &[viim(C010, 10)], &cases);
+}
+
+/// The R3000's address error over a kernel: a lifted `sw` or `sh` to an address that is no
+/// multiple of its width, or an `lw`, `lh` or `lhu` from one, raises `AdES` or `AdEL` with the
+/// address in `BadVaddr` and makes no access, and the code goes on after it where the handler
+/// returns. Each access is a function of its own, as a program's own `asm_write_32` is, so each
+/// is the lift's and not the processor's; the program's handler at the RAM's vector counts them.
+/// An access on a constant address the lift sees is aligned is lifted with no check.
+#[test]
+fn psx_unaligned_access_raises_the_address_error() {
+    use ra_asm_lift::run::{Console, Options};
+    const A0: u32 = 4;
+    const A1: u32 = 5;
+    const T0: u32 = 8;
+    const S0: u32 = 16;
+    const S5: u32 = 21;
+    const K0: u32 = 26;
+    let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
+    image.loaded = true;
+    assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
+    let base = image.image_base();
+    // The accesses at `a0`, each with `jr $ra` and its slot: `sw a1`, `sh a1`, `lw $11`, `lh $11`, `lhu $11`.
+    let access = |op: u32, rt: u32| [i_type(op, A0, rt, 0), r_type(31, 0, 0, 0, 8), 0];
+    let helpers = [access(0x2b, A1), access(0x29, A1), access(0x23, GOT), access(0x21, GOT), access(0x25, GOT)];
+    let [store_w, store_h, load_w, load_h, load_hu] = std::array::from_fn(|k| base + 12 * k as u64);
+    let main = base + 12 * helpers.len() as u64;
+    // `ori a0, s0, offset`, then `jal` and its slot.
+    let call = |target: u64, offset: u16| vec![i_type(0x0d, S0, A0, offset), 0x0c00_0000 | ((target as u32 >> 2) & 0x03ff_ffff), 0];
+    let mfc0 = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
+    // The cause's code, as the case's word.
+    let code = || vec![mfc0(GOT, 13), i_type(0x0c, GOT, GOT, 0x7c)];
+    let preset = i_type(0x0d, 0, GOT, 0x77);
+
+    // The handler at the RAM's vector: one more in `s5`, and back after the instruction.
+    let handler = [mfc0(K0, 14), i_type(9, S5, S5, 1), i_type(9, K0, K0, 4), r_type(K0, 0, 0, 0, 8), 0x4200_0010];
+    let mut setup = vec![r_type(0, 0, S5, 0, 0x25), i_type(0x0f, 0, T0, 0x8000)];
+    for (k, word) in (0u16..).zip(handler) {
+        setup.extend(want(word));
+        setup.push(i_type(0x2b, T0, WANT, 0x80 + 4 * k));
+    }
+    // `s0` the word the accesses fall in, cleared; `a1` the word a store writes.
+    setup.extend([i_type(0x0f, 0, S0, 0x8010), i_type(0x2b, S0, 0, 0), i_type(0x0f, 0, A1, 0x1234), i_type(0x0d, A1, A1, 0x5678)]);
+    let checked = setup.len() + 1;
+    let cases: Vec<Case> = vec![
+        ("sw to a word's middle stores nothing", [call(store_w, 2), vec![i_type(0x23, S0, GOT, 0)]].concat(), 0),
+        ("sw's BadVaddr", vec![mfc0(GOT, 8)], 0x8010_0002),
+        ("sw's code is AdES", code(), 5 << 2),
+        ("sh to an odd address", [call(store_h, 1), code()].concat(), 5 << 2),
+        ("lw from a word's middle leaves its register", [vec![preset], call(load_w, 2)].concat(), 0x77),
+        ("lw's code is AdEL", code(), 4 << 2),
+        ("lh from an odd address", [vec![preset], call(load_h, 3)].concat(), 0x77),
+        ("lhu from an odd address", [vec![preset], call(load_hu, 1)].concat(), 0x77),
+        ("lhu's BadVaddr", vec![mfc0(GOT, 8)], 0x8010_0001),
+        ("an aligned sh stores", [call(store_h, 2), vec![i_type(0x23, S0, GOT, 0)]].concat(), 0x5678_0000),
+        ("an aligned lw loads", call(load_w, 0), 0x5678_0000),
+        ("the exceptions taken", vec![r_type(S5, 0, GOT, 0, 0x25)], 5),
+    ];
+    let program = vfpu_program(&setup, &cases);
+    let bytes: Vec<u8> = helpers.iter().flatten().chain(&program).flat_map(|w| w.to_le_bytes()).collect();
+    image.write(base, &bytes).unwrap();
+    image.headers.optional.entry_point = (main - base) as u32;
+    assert_eq!(image.entry_point(), Some(main), "the program is entered past its accesses");
+
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let ll = lifted.module.to_ll();
+    for at in [store_w, store_h, load_w, load_h, load_hu] {
+        assert!(ll.contains(&format!("unaligned_{at:x}")), "the access at {at:#x} is lifted with no check of its address");
+    }
+    let unchecked = (0..checked as u64).map(|k| main + 4 * k).filter(|at| ll.contains(&format!("unaligned_{at:x}"))).collect::<Vec<_>>();
+    assert!(unchecked.is_empty(), "accesses on constant addresses the lift sees are aligned are checked: {unchecked:x?}");
+
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    lifted.entry = Some(main);
+    let options = Options { console: Some(Console::default()), ..Options::default() };
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options).unwrap();
+    assert_eq!(outcome.stop, None, "the run stopped ({} steps)", outcome.steps);
+    let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
+    assert!(wrong.is_empty(), "the unaligned accesses differ from the R3000's on {wrong:?}");
+}
+
+/// A compiler reads a word at an address it knows is no multiple of four with `lwl` and `lwr`,
+/// which raise no address error, so a word read of the serial port's control at `0x1f80105a`
+/// is no faulting load: its upper half is the low half of the word after it, the port's
+/// internal register, which reads back what was written with its bytes swapped, five bits of
+/// each kept and the top two set (with characters shorter than eight bits).
+#[test]
+fn psx_lwl_lwr_of_sio_ctrl_is_no_faulting_load() {
+    use ra_asm_lift::run::{Console, Options};
+    const A1: u32 = 5;
+    const T0: u32 = 8;
+    const S1: u32 = 17;
+    const S5: u32 = 21;
+    const K0: u32 = 26;
+    let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
+    image.loaded = true;
+    assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
+    let main = image.image_base();
+    let mfc0 = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
+
+    // The handler at the RAM's vector: one more in `s5`, and back after the instruction.
+    let handler = [mfc0(K0, 14), i_type(9, S5, S5, 1), i_type(9, K0, K0, 4), r_type(K0, 0, 0, 0, 8), 0x4200_0010];
+    let mut setup = vec![r_type(0, 0, S5, 0, 0x25), i_type(0x0f, 0, T0, 0x8000)];
+    for (k, word) in (0u16..).zip(handler) {
+        setup.extend(want(word));
+        setup.push(i_type(0x2b, T0, WANT, 0x80 + 4 * k));
+    }
+    // `s1` the ports; the serial port's mode, control and internal register cleared.
+    setup.extend([i_type(0x0f, 0, S1, 0x1f80), i_type(0x29, S1, 0, 0x1058), i_type(0x29, S1, 0, 0x105a), i_type(0x29, S1, 0, 0x105c)]);
+    let cases: Vec<Case> = vec![
+        ("the internal register after a zero", vec![i_type(0x25, S1, GOT, 0x105c)], 0xc0c0),
+        // `lwl $11, 3(..)`, `lwr $11, 0(..)` of `0x1f80105a`, as the compiler writes a word's read there.
+        ("lwl and lwr of SIO_CTRL", vec![i_type(0x22, S1, GOT, 0x105d), i_type(0x26, S1, GOT, 0x105a)], 0xc0c0_0000),
+        (
+            "the internal register after 0x1234",
+            vec![i_type(0x0d, 0, A1, 0x1234), i_type(0x29, S1, A1, 0x105c), i_type(0x25, S1, GOT, 0x105c)],
+            0xd4d2,
+        ),
+        ("the exceptions taken", vec![r_type(S5, 0, GOT, 0, 0x25)], 0),
+    ];
+    let program = vfpu_program(&setup, &cases);
+    let bytes: Vec<u8> = program.iter().flat_map(|w| w.to_le_bytes()).collect();
+    image.write(main, &bytes).unwrap();
+    image.headers.optional.entry_point = 0;
+    assert_eq!(image.entry_point(), Some(main), "the program is entered at its start");
+
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    lifted.entry = Some(main);
+    let options = Options { console: Some(Console::default()), ..Options::default() };
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options).unwrap();
+    assert_eq!(outcome.stop, None, "the run stopped ({} steps)", outcome.steps);
+    let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
+    assert!(wrong.is_empty(), "the serial port's reads differ from the console's on {wrong:?}");
+}
+
+/// What [`reader`] does after its read of the register.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// Copies `a0` three times: nothing that waits for the read.
+    Hidden,
+    /// Copies the register read first, which waits for it.
+    Used,
+    /// Stores `a0` to the RAM word before the sampler's copy at `t0`, loads it back and copies
+    /// what it loaded at once.
+    Stored,
+}
+
+/// The function [`sampler`] calls: it reads the halfword register at `a0` into `t1`, does what
+/// `reading` says, and returns.
+fn reader(reading: Reading) -> Vec<u32> {
+    const A0: u32 = 4;
+    const T0: u32 = 8;
+    const T1: u32 = 9;
+    const T6: u32 = 14;
+    const T7: u32 = 15;
+    const T8: u32 = 24;
+    let after = match reading {
+        Reading::Hidden | Reading::Used => [
+            r_type(if matches!(reading, Reading::Used) { T1 } else { A0 }, 0, T6, 0, 0x25),
+            r_type(A0, 0, T7, 0, 0x25),
+            r_type(A0, 0, T8, 0, 0x25),
+        ],
+        Reading::Stored => [i_type(0x2b, T0, A0, 0xfffc), i_type(0x23, T0, T6, 0xfffc), r_type(T6, 0, T7, 0, 0x25)],
+    };
+    let mut words = vec![i_type(0x25, A0, T1, 0)];
+    words.extend(after);
+    words.extend([r_type(31, 0, 0, 0, 8), 0]);
+    words
+}
+
+/// The sampling loop of a program that times itself, as `timers` does, at `at`: the [`reader`]
+/// function, then after it the sampler, which reads the register once and then `SAMPLES` times
+/// more, a call each, and leaves in `$11` the last read less the first.
+fn sampler(at: u64, reading: Reading) -> Vec<u32> {
+    const T1: u32 = 9;
+    const S2: u32 = 18;
+    const S3: u32 = 19;
+    const S4: u32 = 20;
+    let jal = 0x0c00_0000 | ((at as u32 >> 2) & 0x03ff_ffff);
+    let mut words = reader(reading);
+    words.extend([
+        r_type(31, 0, S4, 0, 0x25),
+        i_type(0x0d, 0, S2, SAMPLES),
+        jal,
+        0,
+        r_type(T1, 0, S3, 0, 0x25),
+        // The loop: the call and its slot, the count and the branch back with its slot.
+        jal,
+        0,
+        i_type(9, S2, S2, 0xffff),
+        i_type(5, S2, 0, 0xfffc),
+        0,
+        r_type(T1, S3, GOT, 0, 0x23),
+        r_type(S4, 0, 31, 0, 0x25),
+        r_type(31, 0, 0, 0, 8),
+        0,
+    ]);
+    words
+}
+
+/// The reads of [`sampler`]'s loop.
+const SAMPLES: u16 = 8;
+
+/// The cycles between [`sampler`]'s first read and its last in its instructions alone: six after
+/// the first read (the reader's five and the copy of it), then each of its reads the call, the
+/// slot and the load, and each read but the last the reader's five and the loop's three. A `jal`
+/// is one instruction though its delay slot runs before its call.
+fn sampled() -> u32 {
+    6 + 3 * u32::from(SAMPLES) + 8 * u32::from(SAMPLES - 1)
+}
+
+/// A loop that reads a timer costs the console its instructions, a cycle each from the cache, and
+/// each read of the timer the two cycles more its bus takes (`cpu/access-time`), but for what the
+/// instructions after the read's delay slot run beside: here the two after the slot, which
+/// neither use the register read nor access memory, hide its two cycles, and the timer counts the
+/// instructions alone. The lifted sampler and its copy in the RAM, which no lifted function is and
+/// the processor runs, count the same.
+#[test]
+fn psx_loop_cost_of_a_timer_read_loop_is_its_instructions_and_reads() {
+    loop_cost(Reading::Hidden, sampled());
+}
+
+/// A timer read whose register the very next instruction reads hides none of its time: the
+/// processor waits there for the load, and each read but the last adds its two cycles.
+#[test]
+fn psx_loop_cost_of_a_read_used_at_once_is_its_whole_time() {
+    loop_cost(Reading::Used, sampled() + 2 * u32::from(SAMPLES));
+}
+
+/// A store to the RAM leaves the processor at once for its write queue, and a load of the RAM
+/// right after it waits until the queue is written: the write takes the bus from the cycle after
+/// the store for the five cycles of an access of the RAM, and the load starts one more after it
+/// (`DRAM_CTRL`'s consecutive-access waitstate), six past its own instruction, and then takes its
+/// own four. The timer read before the store, which a memory access follows, hides none of its
+/// two. Each read but the last is followed by all of it.
+#[test]
+fn psx_loop_cost_of_a_load_after_a_store_waits_for_the_store() {
+    loop_cost(Reading::Stored, sampled() + (2 + 6 + 4) * u32::from(SAMPLES));
+}
+
+/// A program over the answered kernel that writes its own code at the RAM's vector takes the
+/// processor's exceptions there, as over the console's kernel: a jump at the vector to its
+/// handler, which counts a vertical blank's interrupt in the RAM and acknowledges it, and counts
+/// a `break` in `s5` and returns past it. The `break` is in code the program copies to the RAM,
+/// which the processor runs; the handler keeps the last exception's code beside the count. A
+/// function whose first instruction is its loop's too waits for a blank as any other code does.
+/// The handler steps over a GTE command an interrupt came at, as the console's kernel does, and
+/// counts it in `s6`: the run takes none there, since a kernel that goes on in another thread
+/// comes back past the command, which nothing would run.
+#[test]
+fn psx_own_vector_takes_a_vertical_blank_and_a_break() {
+    use ra_asm_lift::run::{Console, Options};
+    const T0: u32 = 8;
+    const T1: u32 = 9;
+    const T2: u32 = 10;
+    const S1: u32 = 17;
+    const S2: u32 = 18;
+    const S5: u32 = 21;
+    const S6: u32 = 22;
+    const K0: u32 = 26;
+    const K1: u32 = 27;
+    const RFE: u32 = 0x4200_0010;
+    let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
+    assert!(!image.psx_kernel(), "a PS-X EXE alone runs over the answered kernel");
+    let base = image.image_base();
+    // `lw $11, 0(s1)` until it is no longer `t0`, from the function's entry on.
+    let waits = [i_type(0x23, S1, GOT, 0), 0, i_type(4, GOT, T0, 0xfffd), 0, r_type(31, 0, 0, 0, 8), 0];
+    let call = 0x0c00_0000 | ((base as u32 >> 2) & 0x03ff_ffff);
+    let main = base + 4 * waits.len() as u64;
+    let mfc0 = |rt: u32, rd: u32| 0x4000_0000 | (rt << 16) | (rd << 11);
+    let mtc0 = |rt: u32, rd: u32| 0x4080_0000 | (rt << 16) | (rd << 11);
+
+    let mtc2 = |rt: u32, rd: u32| 0x4880_0000 | (rt << 16) | (rd << 11);
+
+    // At the vector: `lui k0, 0x8018; jr k0`, to the handler at 0x80180000.
+    let vector = [i_type(0x0f, 0, K0, 0x8018), r_type(K0, 0, 0, 0, 8), 0, 0];
+    // The handler: the cause's code to 4(k1); an interrupt one more at 0(k1), acknowledged in
+    // `I_STAT`, and back to the instruction; else one more in `s5`, and back after it.
+    let handler = [
+        i_type(0x0f, 0, K1, 0x8019),
+        mfc0(K0, 13),
+        0,
+        i_type(0x0c, K0, K0, 0x7c),
+        i_type(5, K0, 0, 21),
+        i_type(0x2b, K1, K0, 4),
+        i_type(0x23, K1, K0, 0),
+        0,
+        i_type(9, K0, K0, 1),
+        i_type(0x2b, K1, K0, 0),
+        i_type(0x0f, 0, K0, 0x1f80),
+        i_type(0x2b, K0, 0, 0x1070),
+        // Past the word at the instruction when its top seven bits are a command's.
+        mfc0(K0, 14),
+        0,
+        i_type(0x23, K0, K0, 0),
+        0,
+        r_type(0, K0, K0, 25, 2),
+        i_type(0x0e, K0, K0, 0x25),
+        i_type(0x0b, K0, K0, 1),
+        r_type(S6, K0, S6, 0, 0x21),
+        r_type(0, K0, K0, 2, 0),
+        mfc0(K1, 14),
+        0,
+        r_type(K0, K1, K0, 0, 0x21),
+        r_type(K0, 0, 0, 0, 8),
+        RFE,
+        i_type(9, S5, S5, 1),
+        mfc0(K0, 14),
+        0,
+        i_type(9, K0, K0, 4),
+        r_type(K0, 0, 0, 0, 8),
+        RFE,
+    ];
+    // At 0x80180100: `break; jr ra; nop`.
+    let breaks = [0x0000_000d, r_type(31, 0, 0, 0, 8), 0];
+
+    // Interrupts off while the vector is written.
+    let mut setup =
+        vec![mtc0(0, 12), r_type(0, 0, S5, 0, 0x25), r_type(0, 0, S6, 0, 0x25), i_type(0x0f, 0, T0, 0x8000), i_type(0x0f, 0, T1, 0x8018)];
+    for (base, offset, words) in [(T0, 0x80u16, &vector[..]), (T1, 0, &handler[..]), (T1, 0x100, &breaks[..])] {
+        for (k, &word) in (0u16..).zip(words) {
+            setup.extend(want(word));
+            setup.push(i_type(0x2b, base, WANT, offset + 4 * k));
+        }
+    }
+    // `s1` the handler's count and code, the code preset; `s2` the ports: the vertical blank's
+    // interrupt alone let through, and the processor's line on.
+    setup.extend([
+        i_type(0x0f, 0, S1, 0x8019),
+        i_type(0x2b, S1, 0, 0),
+        i_type(0x0d, 0, T2, 0x77),
+        i_type(0x2b, S1, T2, 4),
+        i_type(0x0f, 0, S2, 0x1f80),
+        i_type(0x2b, S2, 0, 0x1070),
+        i_type(0x0d, 0, T2, 1),
+        i_type(0x2b, S2, T2, 0x1074),
+        i_type(0x0d, 0, T2, 0x401),
+        mtc0(T2, 12),
+    ]);
+    let cases: Vec<Case> = vec![
+        // `lw $11, 0(s1)` until it is no longer zero.
+        ("a vertical blank enters the handler", vec![i_type(0x23, S1, GOT, 0), 0, i_type(4, GOT, 0, 0xfffd), 0], 1),
+        (
+            "a vertical blank enters it from a function that loops to its entry",
+            vec![i_type(0x23, S1, T0, 0), 0, call, 0, r_type(GOT, T0, GOT, 0, 0x23)],
+            1,
+        ),
+        // Fourteen commands that each double a sum, over and over until forty more blanks came:
+        // one of them lost halves it.
+        (
+            "a command an interrupt came at has run",
+            [
+                i_type(0x0f, 0, T2, 0x4000),
+                i_type(0x0d, T2, T2, 0x401),
+                mtc0(T2, 12),
+                i_type(0x0d, 0, T0, 0x1000),
+                mtc2(T0, 8),
+                i_type(0x23, S1, T0, 0),
+                r_type(0, 0, T1, 0, 0x25),
+                i_type(9, T0, T0, 40),
+                i_type(0x0d, 0, T2, 1),
+                mtc2(T2, 9),
+                mtc2(T2, 25),
+            ]
+            .into_iter()
+            .chain([0x4a08_003e; 14])
+            .chain([
+                0x4800_0000 | (T2 << 16) | (25 << 11),
+                i_type(0x23, S1, GOT, 0),
+                i_type(0x0e, T2, T2, 1 << 14),
+                r_type(T1, T2, T1, 0, 0x25),
+                i_type(5, GOT, T0, 0xffea),
+                0,
+                r_type(T1, 0, GOT, 0, 0x25),
+            ])
+            .collect(),
+            0,
+        ),
+        // A loop back to a command, with another block after it, until forty more blanks came.
+        (
+            "no interrupt is taken at a command a loop goes back to",
+            vec![
+                i_type(0x23, S1, T0, 0),
+                0,
+                i_type(9, T0, T0, 40),
+                0x4a08_003e,
+                i_type(5, T0, 0, 1),
+                0,
+                i_type(0x23, S1, GOT, 0),
+                0,
+                i_type(5, GOT, T0, 0xfffa),
+                0,
+                r_type(S6, 0, GOT, 0, 0x25),
+            ],
+            0,
+        ),
+        ("the interrupt's code", vec![mtc0(0, 12), i_type(0x23, S1, GOT, 4)], 0),
+        (
+            "a break returns past it",
+            vec![i_type(0x0f, 0, T2, 0x8018), i_type(0x0d, T2, T2, 0x100), r_type(T2, 0, 31, 0, 9), 0, r_type(S5, 0, GOT, 0, 0x25)],
+            1,
+        ),
+        ("the break's code", vec![i_type(0x23, S1, GOT, 4)], 9 << 2),
+        ("the vertical blanks taken", vec![i_type(0x23, S1, GOT, 0)], 82),
+    ];
+    let program = vfpu_program(&setup, &cases);
+    let bytes: Vec<u8> = waits.iter().chain(&program).flat_map(|w| w.to_le_bytes()).collect();
+    image.write(base, &bytes).unwrap();
+    image.headers.optional.entry_point = (main - base) as u32;
+    assert_eq!(image.entry_point(), Some(main), "the program is entered at its start");
+
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    lifted.entry = Some(main);
+    let options = Options { console: Some(Console::default()), ..Options::default() };
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options).unwrap();
+    assert_eq!(outcome.stop, None, "the run stopped ({} steps)", outcome.steps);
+    let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
+    assert!(wrong.is_empty(), "the program's own handler differs from the console's on {wrong:?}");
+}
+
+/// Runs [`sampler`] (as `reading` says) lifted and by the processor from its copy in the RAM,
+/// each to count the `expected` cycles between its first read and its last.
+fn loop_cost(reading: Reading, expected: u32) {
+    use ra_asm_lift::run::{Console, Options};
+    const T0: u32 = 8;
+    const T2: u32 = 10;
+    const S1: u32 = 17;
+    const A0: u32 = 4;
+    let mut image = ra_asm_pe::load(&root().join("testdata/psx/hello.exe")).unwrap();
+    image.loaded = true;
+    assert!(image.psx_kernel(), "a program the console loads runs over its kernel");
+    let base = image.image_base();
+    let copy = 0x8018_0000u64;
+    let lifted_sampler = sampler(base, reading);
+    let main = base + 4 * lifted_sampler.len() as u64;
+    let entry = 4 * reader(reading).len() as u32;
+
+    // `s1` the ports: no interrupt taken, the second timer counting the system's clock from
+    // zero, and `a0` its counter; the sampler copied to the RAM at `t0`.
+    let mut setup = vec![
+        i_type(0x0f, 0, S1, 0x1f80),
+        i_type(0x2b, S1, 0, 0x1074),
+        i_type(0x29, S1, 0, 0x1124),
+        i_type(0x0d, S1, A0, 0x1120),
+        i_type(0x0f, 0, T0, (copy >> 16) as u16),
+    ];
+    for (k, word) in (0u16..).zip(sampler(copy, reading)) {
+        setup.extend(want(word));
+        setup.push(i_type(0x2b, T0, WANT, 4 * k));
+    }
+    let call = 0x0c00_0000 | (((base as u32 + entry) >> 2) & 0x03ff_ffff);
+    let cases: Vec<Case> = vec![
+        ("the lifted loop", vec![call, 0], expected),
+        ("the processor's loop", vec![i_type(0x0d, T0, T2, entry as u16), r_type(T2, 0, 31, 0, 9), 0], expected),
+    ];
+    let program = vfpu_program(&setup, &cases);
+    let bytes: Vec<u8> = lifted_sampler.iter().chain(&program).flat_map(|w| w.to_le_bytes()).collect();
+    image.write(base, &bytes).unwrap();
+    image.headers.optional.entry_point = (main - base) as u32;
+    assert_eq!(image.entry_point(), Some(main), "the program is entered past its sampler");
+
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    lifted.entry = Some(main);
+    let options = Options { console: Some(Console::default()), ..Options::default() };
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options).unwrap();
+    assert_eq!(outcome.stop, None, "the run stopped ({} steps)", outcome.steps);
+    let wrong: Vec<_> = (0..).zip(&cases).filter(|(bit, _)| outcome.exit as u32 & (1 << bit) != 0).map(|(_, (name, ..))| *name).collect();
+    assert!(wrong.is_empty(), "the loop's time differs from the console's {expected} cycles on {wrong:?}");
 }

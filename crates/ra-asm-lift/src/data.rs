@@ -234,9 +234,9 @@ pub struct Devices {
     /// The address a register folds to through the console's mirrors, for an address of the
     /// hardware range; `None` for memory.
     fold: fn(u64) -> Option<u64>,
-    /// The devices by the first register of each, in address order: a register is the last
-    /// device's that starts at or below it.
-    blocks: &'static [(u64, &'static str)],
+    /// The device a folded register is of; `None` for a register of the range no device of the
+    /// map holds, whose access stays one of memory.
+    name: fn(u64) -> Option<&'static str>,
 }
 
 /// The blocks of the Emotion Engine's registers, as the EE manual lays them out: the timers, the
@@ -279,19 +279,42 @@ fn ps2_fold(va: u64) -> Option<u64> {
     }
 }
 
+/// The Emotion Engine's device of a register: the last block that starts at or below it.
+fn ps2_device(register: u64) -> Option<&'static str> {
+    PS2_DEVICES.iter().rev().find(|(start, _)| *start <= register).map(|(_, name)| *name)
+}
+
+/// The `PlayStation`'s ports through `kuseg`, `kseg0` and `kseg1`, and its cache control: the
+/// scratchpad, which the same `0x1f80` base reaches below them, is memory.
+fn psx_fold(va: u64) -> Option<u64> {
+    match ra_asm_format::psx::fold(va)? {
+        (ra_asm_format::psx::Region::Hardware, folded) => Some(folded),
+        _ => None,
+    }
+}
+
+/// The `PlayStation`'s device of a port, by the blocks its platform runtime answers: the GPU's
+/// `0x1f801810`, the DMA controller's `0x1f801080` and the rest.
+fn psx_device(register: u64) -> Option<&'static str> {
+    ra_asm_platform::psx::BLOCKS.iter().find(|b| (b.start..b.start + b.len).contains(&register)).map(|b| b.name)
+}
+
 impl Devices {
     /// The device registers of `image`'s console; `None` for a program of an operating system,
     /// and for a console whose platform runtime does not answer its devices yet, whose port keeps
     /// the accesses as memory.
     pub fn of(image: &Image) -> Option<Self> {
-        (image.platform() == Some("ps2")).then_some(Self { fold: ps2_fold, blocks: &PS2_DEVICES })
+        match image.platform()? {
+            "ps2" => Some(Self { fold: ps2_fold, name: ps2_device }),
+            "psx" => Some(Self { fold: psx_fold, name: psx_device }),
+            _ => None,
+        }
     }
 
     /// The device `address` reaches and the register it folds to; `None` for memory.
     pub fn device(&self, address: u64) -> Option<(&'static str, u64)> {
         let register = (self.fold)(address)?;
-        let (_, name) = self.blocks.iter().rev().find(|(start, _)| *start <= register)?;
-        Some((name, register))
+        Some(((self.name)(register)?, register))
     }
 }
 
@@ -324,7 +347,8 @@ impl<'a> DeviceCall<'a> {
             None => (false, access.strip_prefix("read")?),
         };
         let bits = bits.parse().ok().filter(|b| matches!(b, 8 | 16 | 32 | 64))?;
-        PS2_DEVICES.iter().any(|(_, n)| *n == device).then_some(Self { device, write, bits })
+        let mut devices = PS2_DEVICES.iter().map(|(_, name)| *name).chain(ra_asm_platform::psx::BLOCKS.iter().map(|b| b.name));
+        devices.any(|name| name == device).then_some(Self { device, write, bits })
     }
 }
 
@@ -373,3 +397,6 @@ fn global_name(section: &str, tag: &str) -> String {
     let body: String = section.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     format!("sec_{tag}{}", body.trim_start_matches('_'))
 }
+
+#[cfg(test)]
+mod tests;

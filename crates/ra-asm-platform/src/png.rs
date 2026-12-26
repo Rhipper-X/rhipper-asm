@@ -1,7 +1,7 @@
 //! Frames as PNG files: what a headless run writes and a test reads back. The writer stores the
 //! pixels without compressing them (a frame is small and a reference image is read by a person
-//! once); the reader inflates any PNG of 8-bit RGB or RGBA without interlace, so a reference a
-//! person saved again from an image editor still reads.
+//! once); the reader inflates any PNG of 8-bit RGB or RGBA, of grey or of a palette, without interlace,
+//! so a reference a person saved again from an image editor still reads.
 
 use crate::host::Frame;
 
@@ -215,17 +215,19 @@ fn inflate(zlib: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// The frame a PNG of 8-bit RGB or RGBA holds; `None` for another form or a damaged file.
+/// The frame a PNG of 8-bit RGB or RGBA, of grey or of a palette of up to 256 colours holds;
+/// `None` for another form or a damaged file.
 pub fn decode(png: &[u8]) -> Option<Frame> {
     if png.get(..8)? != SIGNATURE {
         return None;
     }
-    let (mut at, mut header, mut data) = (8, None, Vec::new());
+    let (mut at, mut header, mut palette, mut data) = (8, None, None, Vec::new());
     while let Some(head) = png.get(at..at + 8) {
         let len = u32::from_be_bytes(head[..4].try_into().ok()?) as usize;
         let body = png.get(at + 8..at + 8 + len)?;
         match &head[4..] {
             b"IHDR" => header = Some(body),
+            b"PLTE" => palette = Some(body),
             b"IDAT" => data.extend_from_slice(body),
             b"IEND" => break,
             _ => {}
@@ -235,13 +237,39 @@ pub fn decode(png: &[u8]) -> Option<Frame> {
     let header = header?;
     let width = u32::from_be_bytes(header.get(..4)?.try_into().ok()?);
     let height = u32::from_be_bytes(header.get(4..8)?.try_into().ok()?);
-    let channels = match header.get(8..13)? {
-        [8, 2, 0, 0, 0] => 3,
-        [8, 6, 0, 0, 0] => 4,
+    // A grey or a palette pixel is a sample of `bits` bits, its filter works on whole bytes as one
+    // channel; an RGB image may carry a palette too, as a suggestion it draws nothing with.
+    let (channels, bits, kind) = match header.get(8..13)? {
+        [8, 2, 0, 0, 0] => (3, 8, 2),
+        [8, 6, 0, 0, 0] => (4, 8, 6),
+        [bits @ (1 | 2 | 4 | 8), kind @ (0 | 3), 0, 0, 0] => (1, usize::from(*bits), *kind),
         _ => return None,
     };
     let raw = inflate(&data)?;
-    let stride = width as usize * channels;
+    let stride = (width as usize * bits).div_ceil(8) * channels;
+    let sample = move |row: &[u8], x: usize| (row[x * bits / 8] >> (8 - bits - x * bits % 8)) & ((1u16 << bits) - 1) as u8;
+    if kind == 0 {
+        let scale = 255 / ((1u32 << bits) - 1);
+        return unfilter(&raw, stride, 1, width, height, |row, x| u32::from(sample(row, x)) * scale * 0x0001_0101);
+    }
+    if kind == 3 {
+        let palette = palette?;
+        return unfilter(&raw, stride, 1, width, height, |row, x| {
+            let index = usize::from(sample(row, x));
+            let colour = palette.get(index * 3..index * 3 + 3).unwrap_or(&[0u8; 3][..]);
+            u32::from(colour[0]) << 16 | u32::from(colour[1]) << 8 | u32::from(colour[2])
+        });
+    }
+    unfilter(&raw, stride, channels, width, height, |row, x| {
+        let p = &row[x * channels..];
+        u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])
+    })
+}
+
+/// The frame of `raw`'s filtered rows of `stride` bytes, `step` bytes a pixel as the filters
+/// count them, each pixel read from its row by `pixel`.
+fn unfilter(raw: &[u8], stride: usize, step: usize, width: u32, height: u32, pixel: impl Fn(&[u8], usize) -> u32) -> Option<Frame> {
+    let channels = step;
     let mut frame = Frame::new(width, height);
     let mut previous = vec![0u8; stride];
     for (y, line) in raw.chunks(stride + 1).take(height as usize).enumerate() {
@@ -272,8 +300,7 @@ pub fn decode(png: &[u8]) -> Option<Frame> {
             row[i] = row[i].wrapping_add(predicted as u8);
         }
         for x in 0..width as usize {
-            let p = &row[x * channels..];
-            frame.pixels[y * width as usize + x] = u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]);
+            frame.pixels[y * width as usize + x] = pixel(&row, x);
         }
         previous = row;
     }
@@ -326,5 +353,36 @@ mod tests {
         chunk(&mut png, b"IEND", &[]);
         let frame = decode(&png).expect("the image reads");
         assert_eq!(frame.pixels, [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff]);
+    }
+
+    /// A 3x1 image of a palette of three colours at two bits a pixel, the indices 2, 0, 1.
+    #[test]
+    fn a_palette_png_reads() {
+        let raw = [0u8, 0b1000_0100];
+        let mut zlib = vec![0x78, 0x01, 1, 2, 0, 0xfd, 0xff];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        let mut png = SIGNATURE.to_vec();
+        chunk(&mut png, b"IHDR", &[0, 0, 0, 3, 0, 0, 0, 1, 2, 3, 0, 0, 0]);
+        chunk(&mut png, b"PLTE", &[255, 0, 0, 0, 255, 0, 0, 0, 255]);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        let frame = decode(&png).expect("the image reads");
+        assert_eq!(frame.pixels, [0x0000_00ff, 0x00ff_0000, 0x0000_ff00]);
+    }
+
+    /// A 2x1 image of 8-bit grey, black and a middle grey, its row `Sub`-filtered.
+    #[test]
+    fn a_grey_png_reads() {
+        let raw = [1u8, 0, 0x80];
+        let mut zlib = vec![0x78, 0x01, 1, 3, 0, 0xfc, 0xff];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        let mut png = SIGNATURE.to_vec();
+        chunk(&mut png, b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 8, 0, 0, 0, 0]);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        let frame = decode(&png).expect("the image reads");
+        assert_eq!(frame.pixels, [0, 0x0080_8080]);
     }
 }

@@ -48,6 +48,11 @@ pub trait Video {
     /// Shows `frame`; `false` once the person closed the picture, which ends the run.
     fn present(&mut self, frame: &Frame) -> bool;
 
+    /// The console's whole video memory as its graphics processor holds it (the PlayStation's
+    /// 1024 by 512 words), given just before each `present`, for a host that compares it with a
+    /// reference; a picture to show takes none.
+    fn video_memory(&mut self, _words: &[u16]) {}
+
     /// Called often between two frames, for a picture that has to answer the system meanwhile (a
     /// window's messages); `false` once the person closed it.
     fn idle(&mut self) -> bool {
@@ -64,6 +69,13 @@ pub trait Audio {
 pub trait Input {
     /// The controller in `port`, counted from zero; `None` for an empty port.
     fn pad(&mut self, port: usize) -> Option<pad::State>;
+
+    /// The levels the program set the two motors of the pad in `port` to, the large one's then
+    /// the small one's, from 0 (still) to `ff`: each time they change. A host without them
+    /// ignores it.
+    fn rumble(&mut self, port: usize, motors: [u8; 2]) {
+        let _ = (port, motors);
+    }
 }
 
 /// The program's console: the BIOS's TTY, the kernel's serial port.
@@ -94,6 +106,14 @@ pub trait Storage {
     /// The disc's tracks and the sectors of its program area; no track without a disc image.
     fn tracks(&mut self) -> (Vec<crate::disc::Track>, u32) {
         (Vec::new(), 0)
+    }
+    /// What the disc image's subchannel file says of the sectors' Q; nothing without one.
+    fn subchannel(&mut self) -> crate::disc::Subchannel {
+        crate::disc::Subchannel::default()
+    }
+    /// Whether the drive's lid is open now.
+    fn shell_open(&mut self) -> bool {
+        false
     }
 }
 
@@ -146,6 +166,43 @@ pub struct Captured {
     pub live: bool,
     /// The input script: from the frame of each entry on, the pad of its port holds its state.
     pub script: Vec<(u64, usize, pad::State)>,
+    /// Each port's motors as the program last set them, the large one's level then the small one's.
+    pub motors: [[u8; 2]; 2],
+    /// The video memory at the last frame, once [`Capture::keep_video_memory`] asked for it.
+    pub video_memory: Option<Vec<u16>>,
+    /// Ends the run at the frame it first says so, asked after each frame with what was kept: a
+    /// test's end, which knows what it waits for.
+    #[allow(clippy::type_complexity)]
+    pub until: Option<Box<dyn FnMut(&Captured) -> bool + Send>>,
+    /// The sectors of the program area of a disc made for the run ([`crate::disc::made`]), when
+    /// [`Capture::disc`] put one in the drive: the run's storage is then this capture.
+    pub disc: Option<u32>,
+    /// Whether the drive's lid is open, as the lid script left it.
+    pub shell_open: bool,
+    /// The lid script, in order: when the program prints the text, the lid opens or closes the
+    /// frames after; how far the text was searched, and the frame the next turn is due.
+    lid: Vec<(String, u64, bool)>,
+    lid_searched: usize,
+    lid_due: Option<u64>,
+}
+
+impl Captured {
+    /// Turns the lid when the next step of its script is due.
+    fn turn_lid(&mut self) {
+        let Some((prompt, after, open)) = self.lid.first() else { return };
+        if self.lid_due.is_none() {
+            let text = &self.console[self.lid_searched.min(self.console.len())..];
+            if let Some(at) = text.windows(prompt.len()).position(|w| w == prompt.as_bytes()) {
+                self.lid_searched += at + prompt.len();
+                self.lid_due = Some(self.frames + after);
+            }
+        }
+        if self.lid_due.is_some_and(|due| self.frames >= due) {
+            self.shell_open = *open;
+            self.lid.remove(0);
+            self.lid_due = None;
+        }
+    }
 }
 
 impl Capture {
@@ -177,12 +234,67 @@ impl Capture {
         self.lock().script.push((frame, port, state));
         self
     }
+
+    /// Keeps the video memory of each frame, the last one's in `video_memory`.
+    #[must_use]
+    pub fn keep_video_memory(self) -> Self {
+        self.lock().video_memory = Some(Vec::new());
+        self
+    }
+
+    /// Ends the run at the first frame `until` says so of.
+    #[must_use]
+    pub fn until(self, until: impl FnMut(&Captured) -> bool + Send + 'static) -> Self {
+        self.lock().until = Some(Box::new(until));
+        self
+    }
+
+    /// Puts a disc made for the run in the drive, of `sectors` in its program area: one data
+    /// track, each sector with its address ([`crate::disc::made`]).
+    #[must_use]
+    pub fn disc(self, sectors: u32) -> Self {
+        self.lock().disc = Some(sectors);
+        self
+    }
+
+    /// When the program prints `prompt`, as it asks a person to turn the lid, the lid opens (or
+    /// closes) `after` frames later, a person's time; each step once, in the order given.
+    #[must_use]
+    pub fn lid(self, prompt: &str, after: u64, open: bool) -> Self {
+        self.lock().lid.push((prompt.to_owned(), after, open));
+        self
+    }
+}
+
+/// The made disc of [`Capture::disc`]; nothing else of the console's files opens.
+impl Storage for Capture {
+    fn open(&mut self, _name: &str, _write: bool) -> Option<Box<dyn File>> {
+        None
+    }
+
+    fn sector(&mut self, lba: u32) -> Option<Vec<u8>> {
+        self.raw_sector(lba).map(|raw| raw[24..24 + crate::disc::DATA].to_vec())
+    }
+
+    fn raw_sector(&mut self, lba: u32) -> Option<Vec<u8>> {
+        let sectors = self.lock().disc?;
+        (lba < sectors).then(|| crate::disc::made(lba))
+    }
+
+    fn tracks(&mut self) -> (Vec<crate::disc::Track>, u32) {
+        self.lock().disc.map_or((Vec::new(), 0), |sectors| (vec![crate::disc::Track { number: 1, audio: false, start: 0 }], sectors))
+    }
+
+    fn shell_open(&mut self) -> bool {
+        self.lock().shell_open
+    }
 }
 
 impl Video for Capture {
     fn present(&mut self, frame: &Frame) -> bool {
         let mut kept = self.lock();
         kept.frames += 1;
+        kept.turn_lid();
         let number = kept.frames;
         if kept.keep.contains(&number) {
             kept.kept.insert(number, frame.clone());
@@ -192,7 +304,17 @@ impl Video for Capture {
             let _ = std::fs::write(dir.join(format!("frame-{number:05}.png")), crate::png::encode(frame));
         }
         kept.last.clone_from(frame);
-        kept.limit == 0 || number < kept.limit
+        let mut until = kept.until.take();
+        let done = until.as_mut().is_some_and(|until| until(&kept));
+        kept.until = until;
+        (kept.limit == 0 || number < kept.limit) && !done
+    }
+
+    fn video_memory(&mut self, words: &[u16]) {
+        if let Some(kept) = &mut self.lock().video_memory {
+            kept.clear();
+            kept.extend_from_slice(words);
+        }
     }
 }
 
@@ -204,15 +326,26 @@ impl Audio for Capture {
     }
 }
 
+/// The round a program's main loop is in, where a run counts them: an input script goes by these
+/// then, and by the frames otherwise.
+pub static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 impl Input for Capture {
     fn pad(&mut self, port: usize) -> Option<pad::State> {
         let kept = self.lock();
-        let now = kept.frames;
+        let round = ROUND.load(std::sync::atomic::Ordering::Relaxed);
+        let now = if round == u64::MAX { kept.frames } else { round };
         // The first port holds a pad from the start; the second, once the script names it.
         let scripted = kept.script.iter().filter(|(from, p, _)| *p == port && *from <= now).max_by_key(|(from, ..)| *from);
         match scripted {
             Some((.., state)) => Some(*state),
             None => (port == 0).then(pad::State::default),
+        }
+    }
+
+    fn rumble(&mut self, port: usize, motors: [u8; 2]) {
+        if let Some(kept) = self.lock().motors.get_mut(port) {
+            *kept = motors;
         }
     }
 }
@@ -259,6 +392,9 @@ pub struct Directory {
     pub disc: Option<PathBuf>,
     /// Where the files of the other devices are.
     pub root: Option<PathBuf>,
+    /// Where the memory cards are when no `root` says: a folder a title, by its ID
+    /// ([`Directory::title`]). Without either no card is in a slot.
+    pub saves: Option<PathBuf>,
     /// The image and its file system, once asked for; a disc with no file system (a sound
     /// disc) has the image alone.
     image: Option<Image>,
@@ -280,7 +416,28 @@ impl Image {
 
 impl Directory {
     pub fn new(disc: Option<PathBuf>, root: Option<PathBuf>) -> Self {
-        Self { disc, root, image: None }
+        Self { disc, root, saves: None, image: None }
+    }
+
+    /// The folder of this user's saves, a folder a title in it: `.rhipper/saves` in the home.
+    pub fn user_saves() -> Option<PathBuf> {
+        std::env::home_dir().map(|home| home.join(".rhipper").join("saves"))
+    }
+
+    /// The ID of the title on the disc: the name of the program its `SYSTEM.CNF` boots, as
+    /// the disc has it (`SLUS_123.45`). `bios` with no disc in the drive, and `disc` for one
+    /// that names no program.
+    pub fn title(&mut self) -> String {
+        if self.disc.is_none() {
+            return "bios".to_owned();
+        }
+        let mut text = String::new();
+        if let Some(mut file) = self.open("cdrom:\\SYSTEM.CNF;1", false) {
+            let mut bytes = vec![0u8; file.len().min(0x1000) as usize];
+            let read = file.read(&mut bytes);
+            text = String::from_utf8_lossy(&bytes[..read]).into_owned();
+        }
+        title_of(&text).unwrap_or_else(|| "disc".to_owned())
     }
 
     /// The device and the path of a console file name: `cdrom:\\DIR\\FILE.DAT;1` gives `cdrom`
@@ -310,6 +467,15 @@ impl Directory {
         }
         self.image.as_mut()
     }
+}
+
+/// The name of the program the `BOOT` line of a `SYSTEM.CNF` names, in capitals and without its
+/// directories and its version, when it is one a folder can have.
+fn title_of(cnf: &str) -> Option<String> {
+    let (_, value) = cnf.lines().filter_map(|l| l.split_once('=')).find(|(key, _)| key.trim().eq_ignore_ascii_case("BOOT"))?;
+    let name = value.split_whitespace().next()?.rsplit(['\\', '/', ':']).next()?.split(';').next()?;
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    (plain && name.chars().any(|c| c.is_ascii_alphanumeric())).then(|| name.to_ascii_uppercase())
 }
 
 /// A file of this machine as a console's file.
@@ -403,7 +569,15 @@ impl Storage for Directory {
             let found = find(self.disc.as_ref().filter(|p| p.is_dir())?, &path)?;
             return std::fs::File::open(found).ok().map(|f| Box::new(HostFile(f)) as Box<dyn File>);
         }
-        let folder = self.root.as_ref()?.join(device.trim_end_matches(char::is_numeric));
+        let kind = device.trim_end_matches(char::is_numeric);
+        let folder = match (&self.root, &self.saves) {
+            (Some(root), _) => root.join(kind),
+            (None, Some(saves)) if kind == "mc" => {
+                let saves = saves.clone();
+                saves.join(self.title())
+            }
+            _ => return None,
+        };
         if write {
             let _ = std::fs::create_dir_all(&folder);
             let target = folder.join(path.replace("..", "_"));
@@ -427,6 +601,10 @@ impl Storage for Directory {
             (disc.tracks().to_vec(), disc.sectors())
         })
     }
+
+    fn subchannel(&mut self) -> crate::disc::Subchannel {
+        self.image().map(|image| image.disc().subchannel().clone()).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -438,6 +616,32 @@ mod tests {
         assert_eq!(Directory::split("cdrom:\\DATA\\FILE.DAT;1"), ("cdrom", "DATA/FILE.DAT".to_owned()));
         assert_eq!(Directory::split("host:file.txt"), ("host", "file.txt".to_owned()));
         assert_eq!(Directory::split("plain"), ("", "plain".to_owned()));
+    }
+
+    /// Two titles' cards are two files, each in the folder of the program its disc boots; without
+    /// a place for saves no card opens, and a place for all the files goes before the saves.
+    #[test]
+    fn a_title_keeps_its_memory_cards_in_a_folder_of_its_id() {
+        let at = std::env::temp_dir().join(format!("ra-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        let saves = at.join("saves");
+        for (disc, boot) in [("one", "BOOT = cdrom:\\SLUS_123.45;1\r\nTCB = 4\r\n"), ("two", "BOOT=cdrom:\\EXE\\slus_543.21;1 x\n")] {
+            std::fs::create_dir_all(at.join(disc)).unwrap();
+            std::fs::write(at.join(disc).join("SYSTEM.CNF"), boot).unwrap();
+            let mut directory = Directory::new(Some(at.join(disc)), None);
+            assert!(directory.open("mc0:card0.mcd", true).is_none(), "no place for saves");
+            directory.saves = Some(saves.clone());
+            assert_eq!(directory.open("mc0:card0.mcd", true).expect("the card").write(disc.as_bytes()), 3);
+        }
+        assert_eq!(std::fs::read(saves.join("SLUS_123.45/card0.mcd")).unwrap(), b"one");
+        assert_eq!(std::fs::read(saves.join("SLUS_543.21/card0.mcd")).unwrap(), b"two");
+        assert_eq!(Directory::new(None, None).title(), "bios");
+        assert_eq!(title_of("BOOT = cdrom:\\..;1"), None, "no name a folder can have");
+        let mut placed = Directory::new(Some(at.join("one")), Some(at.join("files")));
+        placed.saves = Some(saves);
+        placed.open("mc0:card0.mcd", true).expect("the card");
+        assert!(at.join("files/mc/card0.mcd").is_file());
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

@@ -75,7 +75,8 @@ What every console has, and what is its own:
 lists, the ordering table's clear, the SPU's, the CD-ROM's and the MDEC's two), the three timers,
 the controller port (the pad's byte protocol, and the memory card's: a card is the file
 `mc/card0.mcd` or `mc/card1.mcd` of the `--files` directory, a raw image, formatted when new;
-without `--files` the slots are empty),
+without `--files` a run with a window keeps them in `.rhipper/saves/<title's ID>/` of the user's
+home directory, and the slots of a headless one are empty),
 the macroblock decoder (its tables, colour and monochrome macroblocks at every depth), the CD-ROM
 controller (commands, answers as interrupts, sector
 reads off the host's disc), the GPU (every `GP0` drawing command in software: fills, flat, shaded
@@ -165,7 +166,7 @@ level is the one a kernel needs: an interrupt and a thread switch save and resto
 state, which only that level keeps in memory.
 
 ```
-ras port bios.bin --out rebio      program.ll, port.c, image.bin, the run's library, rebio.exe
+ras port bios.bin --out rebio      program.ll, port.c, image.bin, tables.bin, the run's library, rebio.exe
 rebio.exe                          a window; --disc, --files, --headless, --frames, --frame-dir
 ```
 
@@ -183,6 +184,30 @@ rebio.exe                          a window; --disc, --files, --headless, --fram
   function its compiled code (`Vm::set_native`), and runs it as `ras run` does. A call back
   that stops the run (a fault, an exit, a handler that leaves its exception for another frame)
   unwinds through the compiled frames to the call that entered them.
+
+A large module is written in parts (`program.ll`, `program-1.ll`, ...), which clang compiles
+beside one another.
+
+**Programs found as the port runs** (`crates/ra-asm-port/src/late.rs`). A program loads others
+over the same RAM. `ras port --with <disc>` lifts the one the disc boots and every other `PS-X
+EXE` its file system has; what a disc keeps in archives of its own shows only once it is in RAM.
+The processor runs that code the first time, and with `--entries` the run records it. A run with a
+window (or `--live`) also compiles it as it goes: a thread behind the run lifts the record alone,
+has clang make a DLL of it at a lower priority, linked to the port's own exports, and the run calls
+its functions from then on while the RAM holds the program's bytes. A record grows as more of the
+program is met, and each time only the functions the run has not are compiled. A bar over the
+window shows how many functions of the program are, out of all known (`overlay.rs`). The DLLs are kept in `<entries>-loaded/compiled` for the port's next run, and
+making the port again compiles the records into it. A loop the processor goes round often is
+an entry too, so that a function it came into past its start is not left to it.
+
+**What a frame costs** (`crates/ra-asm-platform/src/meter.rs`). The window of a run has graphs over
+its corner, and `F9` goes through the details, nothing and the graphs alone. The window says when a
+frame is over, the devices count as they work (`meter::add`, a store and no lock, and nothing while
+no graph is shown), and a console says what its counts mean: `psx/meters.rs` gives its processor's
+and its GPU's cycles used out of a frame's, and what the other parts did. The GPU's are those its
+`GPUSTAT` reads busy for. The processor's are the frame's less those the run found the program only
+waiting in, so they are a little high: a loop is known for a wait after a few rounds, and one that
+only counts is work. A console with no counts of its own has the frames' graph.
 
 The run looks at its machine every 256 instructions the compiled code counts, at once after a
 store to a device's register (so the write is the device's before the next read of it), and an
@@ -214,6 +239,13 @@ A write of the status register that cuts the data cache off (`ra_psx_status`) ke
 it is until the cache is back, since the stores that flush the cache reach no memory. The
 kernel's TTY is a development board's serial port, so what a program prints is taken where it
 enters the kernel's `putchar`, `puts` or `write`.
+
+Over a ROM's kernel a run also keeps the kernel's log, on stderr, a line each that starts with
+`bios: `. The stages of the start come from the POST display (`0x1f802041`), and a line that
+goes on with `failed: ` says why the kernel stopped: the numbers given to
+`SystemErrorBootOrDiskFailure` in words, the exception nobody handled with its address, or the
+program's own exit. The words are in `psx/boot.rs`. The window shows these with the program's
+text, and the engine's own lines on request.
 
 `ras run --bios <rom> program.exe` runs a program over a ROM's kernel in place of the answered
 one: the run starts at the ROM's reset vector, and where the kernel would enter its shell the
@@ -266,6 +298,25 @@ C++) and run through `ras run` (`C:\rhipper\ref\run-tests.ps1`, a summary line p
 ends itself and prints through the development board's ports at `0x1f802082` and `0x1f802080`,
 which the PlayStation runtime answers.
 
+The ps1-tests suite (`var/ps1-tests`, built programs under `bin`, the console's own log and
+video memory under `src`) runs over the BIOS (`bios.bin` in the project's root) in
+`cargo test --profile suite -p ra-asm-lift --test ps1`; neither is tracked, and the test looks
+for both in the workspace and its ancestors, or at `RA_PS1_TESTS` and `RA_PS1_BIOS`. Each program
+runs in a process of its own, several at once, until its text has the reference's lines and its
+video memory has been still for some frames (or a cap in frames), and its row of
+`crates/ra-asm-lift/tests/ps1-board.txt` (lines matching, pixels differing, exact, fault, the
+timing tolerance) may only get better; `RA_PS1=write` rewrites it. The pictures compare at 15
+bits, five bits a channel; a 24-bit reference is the same picture of the words, its colours laid
+three bytes across one and a half words, so it compares the bytes and names them, never as
+colours (the mask bit is in no picture). No pixel is skipped: where a reference shows an earlier
+build that cleared to another colour, a table in the test (`CLEARED`, with its reason) takes the
+console's picture outside the displayed part as the colour this build clears to, and the run's
+pixels there are compared with it (`gpu/transparency`: the build clears the video memory black,
+the console's picture is white outside the 320 by 240 shown). `exact::<area>_<name>`,
+ignored, holds one program to the console and names its first differences; every run leaves its
+text, picture and differences under `out/ps1/<area>_<name>/`. The `suite` profile is release
+without its link-time optimization, for an interpreter at speed that links in seconds.
+
 ## What is open
 
 - The port: its run lifts the image again as it starts (a second, where the tables of the
@@ -277,13 +328,22 @@ which the PlayStation runtime answers.
   C of `ras emit` runs over the stub: the runtime behind `ra_platform`, and the lift naming the
   PlayStation's device accesses as it names the PlayStation 2's, are for the port of a
   program.
-- PlayStation's drive: the sound sectors of a data track (XA) and the sound tracks are read
-  and not heard; a CHD image is not read (its hunks are LZMA, deflate and FLAC). A program
-  loaded from a disc is the processor's, not lifted, and the kernel's lifted functions are left
-  once a program patches the kernel in RAM: a game runs at about half the console's speed.
-- PlayStation: a program's own exception handlers over the answered kernel (a program that
-  writes the vector at `0x80000080` is never entered there; over a ROM's kernel, with `--bios`,
-  it is). The devices answer at once: the reference tests of the bus's, the GPU's and the
+- PlayStation's drive: the sound sectors of a data track (XA) and the sound tracks are heard,
+  and a CHD image (version 5, its CD codecs LZMA, deflate and FLAC; not zstd, not one with a
+  parent) is a disc. The drive reports itself as version C0, so GetQ, VideoCD and the unlocks
+  are invalid commands, and the speed of a Forward or Backward search is not documented (it
+  takes four sectors more each time it is sent, up to twelve). A program loaded from a disc is
+  the processor's, not lifted (a program that patches the kernel in RAM leaves the processor
+  only the functions whose own bytes it changed, while they differ): a game runs at about half
+  the console's speed.
+- PlayStation's display hands the host the whole video memory's frame each vertical blank: an
+  interlaced picture is its two fields woven, where the console shows one field a blank and
+  keeps the other's lines from the blank before; the two differ only for a program that draws
+  each field apart.
+- PlayStation: over the answered kernel, a program that writes its own code at the vector
+  `0x80000080` takes its interrupts and the processor's exceptions there, but a `break` or an
+  overflow of lifted code still stops the run (the lift makes them exceptions over a kernel
+  alone). The devices answer at once: the reference tests of the bus's, the GPU's and the
   CD-ROM's timing fail on it. The MDEC takes a command's data whole before it decodes it.
 - PlayStation 2: ps2sdk's start routine stops at its first `mfc0`/`di` (the R5900's rows have no
   coprocessor 0), so a program runs from `main`, as the fixture does. The IOP and its modules,
@@ -304,6 +364,36 @@ which the PlayStation runtime answers.
   runtime is tested at its registers. The tile accelerator and the renderer, the AICA and its
   processor, the GD-ROM drive and the boot ROM's system calls are not there.
 - The Xbox (`xbox` images load and lift) has no runtime: its kernel's exports and the NV2A.
+- `ras port bios.bin --out DIR --kernel-c` writes the ROM's own code as C (the kernel
+  it keeps in RAM in `kernel.c`, what runs in the ROM in `rom.c`, the shell in `shell.c`, all on
+  `kernel.h`) and builds the port on it, with a PDB, over the same devices: the
+  registers are `cpu->a0`, the memory `lw`/`sw`, and the functions have the names of the
+  kernel's tables. `DIR/build.cmd` compiles only that again after an edit (`build.cmd kernel.c`: only the source named), `DIR/debug.cmd`
+  starts LLDB at the exception handler, and in it `p *running()`, `p events()[3]`,
+  `p handlers(0)[0]` and `p *system_registers()` show the kernel's state. A second `--kernel-c`
+  keeps an edited source as `<name>.old.c`. The C comes from the ROM: keep it out of the
+  repository.
+- `ras decompile IMAGE --out DIR` writes a PlayStation program (an executable, a disc's or a BIOS ROM)
+  as ordinary C for the console's own compiler: functions with parameters, a result and locals.
+  What cannot be C (system calls, a jump into its own middle, coprocessor work) stays the
+  program's own and `functions.txt` says why. `ras refine` gives that C its structures and names
+  and puts it into files by subsystem.
+- `ras shadow ORIGINAL REBUILT --functions F --places P` runs a program and the same one with
+  functions rebuilt on two machines at once and tells where they part: each call, its arguments,
+  its result and its stores. `--bios` and `--disc` run a disc's program over a BIOS. `--ram-each FUNCTION` holds all the RAM against
+  the other's each round of the main loop and names what stored a word last; with it
+  `--watch ADDRESS` tells every store to a word, and `--call ROUND:FUNCTION:ARGUMENT` calls a function in both.
+- `ras export PORT.exe --disc DISC --out DIR` writes a port as a folder that runs by itself: the
+  program, `ra_asm_port.dll`, and the disc in `data`: its files as
+  files, its sound tracks as WAV files, and `disc.map`, by which every sector is the disc's again
+  (`ra-asm-platform`'s `extract`). Every sector is held against the disc's before it is done.
+  The program keeps the code its runs find in `cache`, which it makes when it is not there.
+  `--source` (a disc, a program or a ROM, repeatable) adds `source`: the C of each and `build.py`,
+  which builds it back into the original with PSn00bSDK, and what the PC program is built from;
+  and `report.html`, how much of each is C, used and not. Both are of the ROM and the game: keep them
+  out of the repository.
+- `ras disc DISC --program EXE --out IMAGE.bin` writes a copy of a disc with another executable of
+  the same size in the place of the one it boots, with its checksums and error correction.
 - A port (`ras port`) is a PlayStation ROM's: the other consoles run in the interpreter alone.
 - Threads run nested in the thread that started them: a thread that waits for the one below it
   never wakes.

@@ -27,8 +27,9 @@
 //! - a call's effects are the bytes written through the interpreter's memory. What a DLL of the
 //!   host wrote on its own (a buffer `ReadFile` filled) is not seen;
 //! - a byte of the interpreter's globals (the x87 stack a 32-bit callee returns a float on) is at
-//!   its offset in their region from [`GLOBALS`], not where the run allocated the region; a value
-//!   that points there, in a register, a byte or an argument, is as the run had it.
+//!   its offset in their region from [`GLOBALS`], not where the run allocated the region, and so
+//!   is a pointer argument there; any other value that points there, in a register, a byte or an
+//!   integer argument, is as the run had it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -333,7 +334,18 @@ impl Observer for Recorder {
         if let Some(caller) = self.open.last_mut()
             && caller.address.is_some()
         {
-            let args = if over_state { Vec::new() } else { args.iter().map(Value::as_u64).collect() };
+            // A pointer handed to a runtime function into the globals (the GTE's registers) is
+            // named as a byte there is, so the replay's layout of them compares.
+            let globals = memory.regions().iter().find(|r| r.name == GLOBALS_REGION).map(|r| (r.start, r.start.saturating_add(r.len)));
+            let named = |(param, value): (Option<&Type>, u64)| match globals {
+                Some((start, end)) if param == Some(&Type::Ptr) && (start..end).contains(&value) => GLOBALS + (value - start),
+                _ => value,
+            };
+            let args = if over_state {
+                Vec::new()
+            } else {
+                args.iter().enumerate().map(|(n, value)| named((ty.params.get(n), value.as_u64()))).collect()
+            };
             caller.calls.push(Call { callee: name.clone(), args, results: Vec::new(), effects: Vec::new() });
         }
         self.open.push(Activation {

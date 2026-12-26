@@ -60,12 +60,15 @@ impl Stop {
 }
 
 /// What an address names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Symbol {
     /// A function of the module, by index.
     Function(usize),
     /// A function the host answers for, by the name the host bound it under.
     External(String),
+    /// A lifted function that is this machine's own code and no function of the module: one
+    /// compiled while the run ran ([`Vm::add_compiled`]).
+    Compiled(native::Code),
 }
 
 /// What the interpreter asks of its host: a call it cannot answer itself. The host gets the
@@ -223,7 +226,7 @@ pub struct Vm<'m> {
     /// The index of each block of each function, by id.
     blocks: Vec<Quick<BlockId, usize>>,
     symbols: HashMap<String, u64>,
-    by_address: HashMap<u64, Symbol>,
+    by_address: HashMap<u64, Symbol, std::hash::BuildHasherDefault<memory::Spread>>,
     statics: Bump,
     frames: Bump,
     depth: usize,
@@ -266,7 +269,7 @@ impl<'m> Vm<'m> {
             named,
             blocks,
             symbols: HashMap::new(),
-            by_address: HashMap::new(),
+            by_address: HashMap::default(),
             statics: Bump::default(),
             frames: Bump::default(),
             depth: 0,
@@ -298,6 +301,7 @@ impl<'m> Vm<'m> {
     /// machine has for the program where the block starts, at `address`.
     pub fn tick(&mut self, host: &mut dyn Host, state: u64, address: u64, instructions: u64) -> Result<(), Stop> {
         self.instructions += instructions;
+        self.memory.instructions = self.instructions;
         self.steps += instructions;
         self.site = Some(address);
         if self.limit != 0 && self.steps > self.limit {
@@ -318,6 +322,7 @@ impl<'m> Vm<'m> {
     /// of itself.
     pub fn account(&mut self, instructions: u64) {
         self.instructions += instructions;
+        self.memory.instructions = self.instructions;
         self.steps += instructions;
     }
 
@@ -452,6 +457,25 @@ impl<'m> Vm<'m> {
         match self.by_address.get(&address)? {
             Symbol::Function(i) => Some(&self.module.functions[*i].name),
             Symbol::External(name) => Some(name),
+            Symbol::Compiled(_) => None,
+        }
+    }
+
+    /// Names `address` a lifted function, `code`, which the module does not have.
+    pub fn add_compiled(&mut self, address: u64, code: native::Code) {
+        self.by_address.insert(address, Symbol::Compiled(code));
+    }
+
+    /// Whether `address` names a function that takes the machine's state alone, which
+    /// [`Vm::call_lifted`] calls.
+    pub fn is_lifted(&self, address: u64) -> bool {
+        match self.by_address.get(&address) {
+            Some(Symbol::Function(i)) => {
+                let ty = &self.module.functions[*i].ty;
+                ty.params == [Type::Ptr] && ty.ret == Type::Void
+            }
+            Some(Symbol::Compiled(_)) => true,
+            Some(Symbol::External(_)) | None => false,
         }
     }
 
@@ -528,6 +552,25 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// Calls the lifted function at `address` with the machine state at `state`: nothing, when the
+    /// address names no function of the module's. A program over a run calls so thousands of times
+    /// a frame, and compiled code is entered without a list of arguments made.
+    pub fn call_lifted(&mut self, host: &mut dyn Host, address: u64, state: u64) -> Result<(), Stop> {
+        let index = match self.by_address.get(&address) {
+            Some(&Symbol::Function(index)) => index,
+            Some(&Symbol::Compiled(code)) => return native::call(self, host, code, state),
+            _ => return Err(Stop::fault(format!("a call to {address:#x}, which is no function"))),
+        };
+        if !self.trace
+            && let Some(code) = self.natives.get(index).copied().flatten()
+        {
+            self.seen.entered.insert(index);
+            return native::call(self, host, code, state);
+        }
+        let module = self.module;
+        self.invoke(host, index, &module.functions[index].ty, vec![Value::Int(u128::from(state))]).map(|_| ())
+    }
+
     /// Calls whatever `address` names with `args`, which the caller typed as `ty`.
     pub fn call_address(&mut self, host: &mut dyn Host, address: u64, ty: &FnType, args: Vec<Value>) -> Result<Value, Stop> {
         match self.by_address.get(&address).cloned() {
@@ -535,6 +578,10 @@ impl<'m> Vm<'m> {
             Some(Symbol::External(name)) => {
                 let v = self.call_host(host, &name, ty, &args)?;
                 Ok(v.coerce(&ty.ret, &self.layout()))
+            }
+            Some(Symbol::Compiled(code)) => {
+                let state = args.first().map_or(0, Value::as_u64);
+                native::call(self, host, code, state).map(|()| Value::Int(0))
             }
             None => Err(Stop::fault(format!("a call to {address:#x}, which is no function"))),
         }
@@ -750,13 +797,21 @@ impl<'m> Vm<'m> {
                 self.frames.at = at;
                 Ok(Value::Int(u128::from(at)))
             }
-            Inst::Load { ty, ptr, .. } => {
+            Inst::Load { ty, ptr, volatile, .. } => {
                 let address = self.eval(f, values, ptr, &Type::Ptr)?.as_u64();
                 let size = self.layout().size(ty);
+                self.memory.instructions = self.instructions;
+                self.memory.load_site = i.address;
+                self.memory.program = true;
                 // A scalar, which most loads are, is read into the stack.
                 if is_scalar(ty) && size <= 16 {
                     let mut bytes = [0u8; 16];
-                    self.memory.read(address, &mut bytes[..size as usize])?;
+                    // A lift's volatile load is the word a merging load keeps part of.
+                    if *volatile {
+                        self.memory.read_part(address, &mut bytes[..size as usize])?;
+                    } else {
+                        self.memory.read(address, &mut bytes[..size as usize])?;
+                    }
                     return Ok(Value::from_bytes(ty, &bytes[..size as usize], &self.layout()));
                 }
                 let bytes = self.memory.read_vec(address, size)?;
@@ -766,6 +821,9 @@ impl<'m> Vm<'m> {
                 let address = self.eval(f, values, ptr, &Type::Ptr)?.as_u64();
                 let v = self.eval(f, values, value, ty)?;
                 let size = self.layout().size(ty);
+                // The store joins the write queue at its instruction.
+                self.memory.instructions = self.instructions;
+                self.memory.program = true;
                 if is_scalar(ty) && size <= 16 {
                     let mut bytes = [0u8; 16];
                     v.write_bytes(ty, &self.layout(), &mut bytes[..size as usize]);

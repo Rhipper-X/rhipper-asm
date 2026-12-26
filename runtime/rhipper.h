@@ -237,6 +237,10 @@ void ra_platform_bind(const ra_platform *platform);
 #include "platform.h"
 #endif
 #endif
+// A PlayStation program's port calls the console's BIOS.
+#ifdef RA_PSX
+#include "psx.h"
+#endif
 // The processor's answers, from the host.
 void ra_cpuid(uint64_t leaf, uint64_t subleaf, void *out);
 uint64_t ra_xgetbv(uint64_t which);

@@ -4,8 +4,9 @@
 //! the program as `ras run` runs it, on the same machine of its console, with the compiled
 //! functions in place of their IR.
 //!
-//! The run lifts the image again as it starts: the lift is what names the functions, says which
-//! of them are code the program copies into RAM, and holds the IR of a function the port has no
+//! The run reads the lift the port was made with from the port's tables
+//! ([`ra_asm_lift::port::start`]) and lifts nothing: the tables name the functions, say which of
+//! them are code the program copies into RAM, and hold the IR of a function the port has no
 //! compiled code for.
 
 use std::ffi::{CStr, c_char, c_int};
@@ -15,7 +16,15 @@ use ra_asm_ir::interp::native::{self, Code};
 use ra_asm_ir::interp::{Stop, Value};
 use ra_asm_ir::types::FnType;
 use ra_asm_lift::run::{Capture, Console, Native, Options};
-use ra_asm_lift::{LiftOptions, RaiseLevel, Whole, X87Unit};
+
+use crate::options::arguments;
+
+#[cfg(windows)]
+mod late;
+mod options;
+#[cfg(windows)]
+mod overlay;
+mod shared;
 
 /// A compiled function with the address the program has it at; the table ends at one of no
 /// code.
@@ -109,27 +118,11 @@ pub struct Port {
     pub imports: *const *const c_char,
     pub globals: *const Global,
     pub host: *mut Host,
-    /// The programs the console loads that the port has compiled functions of; the table ends
-    /// at one of no image.
-    pub loaded: *const LoadedProgram,
+    /// What the run reads of the lift the port was made with ([`ra_asm_lift::port::tables`]).
+    pub tables: *const u8,
+    pub tables_size: u64,
 }
 
-/// A program the console loads into RAM, as the port was made with it: its file's bytes and
-/// the entries of its functions a run found.
-#[repr(C)]
-pub struct LoadedProgram {
-    pub image: *const u8,
-    pub image_size: u64,
-    pub entries: *const u64,
-    pub entry_count: u64,
-    /// Those of the entries that are where a context the program switched away from goes on.
-    pub continuations: *const u64,
-    pub continuation_count: u64,
-}
-
-/// The runtime's functions the port calls, by number: each one's name and type, from the lift.
-/// A process is one port.
-static IMPORTS: std::sync::OnceLock<Vec<(String, FnType)>> = std::sync::OnceLock::new();
 /// The port's record of the run's entries.
 static HOST: std::sync::atomic::AtomicPtr<Host> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
@@ -170,53 +163,13 @@ unsafe extern "C-unwind" fn tick(state: *mut u8, address: u64, instructions: u64
     native::with(|vm, host| {
         arrive(vm);
         vm.tick(host, state as u64, address, instructions)?;
-        peek(vm);
         leave(vm);
         Ok(())
     });
 }
 
-/// With `RA_PEEK=<address>,<address>...` (hexadecimal), prints the words of the program's
-/// memory there every twenty million instructions: what a program that waits is waiting on.
-fn peek(vm: &mut ra_asm_ir::interp::Vm<'_>) {
-    // With `RA_DUMP=<path>@<instructions>`, the console's RAM is written there once that many
-    // instructions have run.
-    static DUMP: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
-    static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let dump = DUMP.get_or_init(|| {
-        let text = std::env::var("RA_DUMP").ok()?;
-        let (path, at) = text.rsplit_once('@')?;
-        Some((path.to_owned(), at.parse().ok()?))
-    });
-    if let Some((path, at)) = dump
-        && vm.instructions >= *at
-        && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
-        match vm.memory.read_vec(0x8000_0000, 0x20_0000) {
-            Ok(ram) => {
-                let _ = std::fs::write(path, ram);
-                eprintln!("ra: the RAM at {} instructions is in {path}", vm.instructions);
-            }
-            Err(stop) => eprintln!("ra: no RAM to write: {stop:?}"),
-        }
-    }
-    static ADDRESSES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let addresses = ADDRESSES.get_or_init(|| {
-        std::env::var("RA_PEEK")
-            .map(|list| list.split(',').filter_map(|a| u64::from_str_radix(a.trim(), 16).ok()).collect())
-            .unwrap_or_default()
-    });
-    if addresses.is_empty() || vm.instructions < NEXT.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    NEXT.store(vm.instructions + 20_000_000, std::sync::atomic::Ordering::Relaxed);
-    let words: Vec<String> = addresses.iter().map(|a| format!("{a:x}={:x}", vm.memory.read_u32(*a).unwrap_or(0xdead_dead))).collect();
-    eprintln!("peek @{}: {}", vm.instructions, words.join(" "));
-}
-
 unsafe extern "C-unwind" fn call(import: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
-    let Some((name, ty)) = IMPORTS.get().and_then(|imports| imports.get(import as usize)) else {
+    let Some((name, ty)) = shared::imports().get(import as usize) else {
         return native::with(|_, _| {
             Err::<u64, _>(Stop::fault(format!("the port calls the runtime's function {import}, which it does not name")))
         });
@@ -230,76 +183,23 @@ unsafe extern "C-unwind" fn call(import: u64, a0: u64, a1: u64, a2: u64, a3: u64
         ra_asm_lift::run::gte_command(registers, a1 as u32);
         return 0;
     }
-    let args: Vec<Value> = [a0, a1, a2, a3, a4, a5].into_iter().take(ty.params.len()).map(|a| Value::Int(u128::from(a))).collect();
+    let args = [a0, a1, a2, a3, a4, a5].map(|a| Value::Int(u128::from(a)));
+    let args = &args[..ty.params.len().min(6)];
     native::with(|vm, host| {
         arrive(vm);
         ra_asm_lift::run::phase(7);
         ra_asm_lift::run::phase_detail(import as u32);
-        let value = vm.host_call(host, name, ty, &args)?;
+        let value = vm.host_call(host, name, ty, args)?;
         leave(vm);
         Ok(if ty.ret == ra_asm_ir::Type::Void { 0 } else { value.as_u64() })
     })
 }
 
-/// How the run meets this machine, by the port's arguments.
-struct Arguments {
-    frames: Option<u64>,
-    frame_dir: Option<PathBuf>,
-    disc: Option<PathBuf>,
-    files: Option<PathBuf>,
-    headless: bool,
-    stats: bool,
-    /// The buttons a headless run holds from a frame on: `<frame>:<buttons>`.
-    pads: Vec<String>,
-    /// Where a headless run writes its sound.
-    wav: Option<PathBuf>,
-    /// Where the run writes the entries of the functions it called that it had no lift of.
-    entries: Option<PathBuf>,
-}
-
-const USAGE: &str = "\
-The port of a console's program.
-
-  --disc <PATH>       The disc in the drive: an ISO image, or the directory of its files
-  --files <DIR>       The directory of the console's other devices' files (the memory cards')
-  --headless          Show no window
-  --frames <N>        Stop after this many frames (headless)
-  --frame-dir <DIR>   Write each frame there as a PNG (headless)
-  --pad <F>:<BUTTONS> Hold these buttons from frame F on (headless): `300:start`, `360:none`
-  --wav <FILE>        Write the run's sound there (headless)
-  --entries <FILE>    Write the entries of the functions the run called and had no lift of
-  --stats             Say how many instructions ran and how fast as the run ends";
-
-fn arguments(args: &[String]) -> anyhow::Result<Arguments> {
-    let mut out = Arguments {
-        frames: None,
-        frame_dir: None,
-        disc: None,
-        files: None,
-        headless: false,
-        stats: false,
-        pads: Vec::new(),
-        wav: None,
-        entries: None,
-    };
-    let mut args = args.iter().skip(1);
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| anyhow::anyhow!("{arg} takes a value\n\n{USAGE}"));
-        match arg.as_str() {
-            "--frames" => out.frames = Some(value()?.parse()?),
-            "--frame-dir" => out.frame_dir = Some(value()?.into()),
-            "--disc" => out.disc = Some(value()?.into()),
-            "--files" => out.files = Some(value()?.into()),
-            "--pad" => out.pads.push(value()?.clone()),
-            "--wav" => out.wav = Some(value()?.into()),
-            "--entries" => out.entries = Some(value()?.into()),
-            "--headless" => out.headless = true,
-            "--stats" => out.stats = true,
-            _ => anyhow::bail!("{arg}: no such option\n\n{USAGE}"),
-        }
-    }
-    out.headless |= out.frames.is_some() || out.frame_dir.is_some();
-    Ok(out)
+/// The directory beside the `--entries` file the run records the code its program loads into:
+/// the file's name with `-loaded` after its stem.
+fn loaded_dir(entries: &std::path::Path) -> PathBuf {
+    let stem = entries.file_stem().map_or_else(|| "entries".into(), |stem| stem.to_string_lossy());
+    entries.with_file_name(format!("{stem}-loaded"))
 }
 
 /// The sound a headless run kept as a WAV file's bytes: sixteen bits, two channels, at `rate`.
@@ -323,9 +223,29 @@ fn wav(samples: &[[i16; 2]], rate: u32) -> Vec<u8> {
     out
 }
 
+/// The runtime's functions `names` with their types, as `module` declares them.
+fn typed(names: Vec<String>, module: &ra_asm_ir::Module) -> Vec<(String, FnType)> {
+    let declared = |name: &str| module.declarations.iter().find(|d| d.name == name).map(|d| d.ty.clone());
+    names
+        .into_iter()
+        .map(|name| {
+            // A function the run's lift does not declare takes no argument the run reads.
+            let ty = declared(&name).unwrap_or_else(|| FnType::new(ra_asm_ir::Type::Void, Vec::new()));
+            (name, ty)
+        })
+        .collect()
+}
+
 /// Runs the port's program to its end and gives its exit code.
 fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
-    let arguments = arguments(args)?;
+    let mut arguments = arguments(args)?;
+    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent) {
+        arguments.beside(folder);
+    }
+    #[cfg(windows)]
+    if arguments.windowed {
+        ra_asm_platform::window::windowed();
+    }
     // SAFETY: the port's tables, as its `main` wrote them: the image's bytes, the functions to
     // an entry of no code, the globals and the imports to a null name.
     let (image, functions, globals, imports) = unsafe {
@@ -361,30 +281,12 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     };
     let mut image = ra_asm_pe::Image::parse(image)?;
     image.path = std::env::current_exe().ok();
-    // The programs the console loads that the port has compiled functions of, each with the
-    // entries the port was made with: the table ends at one of no image.
-    let mut loaded = Vec::new();
-    // SAFETY: the port's table, as its `main` wrote it.
-    unsafe {
-        let mut at = port.loaded;
-        while !at.is_null() && !(*at).image.is_null() {
-            let bytes = std::slice::from_raw_parts((*at).image, (*at).image_size as usize).to_vec();
-            let entries = std::slice::from_raw_parts((*at).entries, (*at).entry_count as usize);
-            let continuations = std::slice::from_raw_parts((*at).continuations, (*at).continuation_count as usize);
-            loaded.push(ra_asm_lift::Loaded::new(bytes, &format!("loaded-{}.exe", loaded.len()), entries, continuations)?);
-            at = at.add(1);
-        }
-    }
-    let whole = Whole::lift_with(&image, &loaded, LiftOptions { standalone: false, x87: X87Unit::Double }, RaiseLevel::Machine)?;
-    let declared = |name: &str| whole.lifted.module.declarations.iter().find(|d| d.name == name).map(|d| d.ty.clone());
-    let imports: Vec<(String, FnType)> = imports
-        .into_iter()
-        .map(|name| {
-            // A function the run's lift does not declare takes no argument the run reads.
-            let ty = declared(&name).unwrap_or_else(|| FnType::new(ra_asm_ir::Type::Void, Vec::new()));
-            (name, ty)
-        })
-        .collect();
+    // SAFETY: the port's tables, as its `main` embedded them.
+    let tables = unsafe { std::slice::from_raw_parts(port.tables, port.tables_size as usize) };
+    let lifted = ra_asm_lift::port::start(tables)?;
+    // Every function of the machine level takes the state alone: the run calls none by a signature.
+    let signatures = std::collections::HashMap::new();
+    let imports = typed(imports, &lifted.module);
     let mut capture = Capture::new().limit(arguments.frames.unwrap_or(0));
     capture.lock().dump = arguments.frame_dir;
     for entry in &arguments.pads {
@@ -409,23 +311,40 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         // SAFETY: the port's record of the run's entries, which nothing reads before the run.
         let host = unsafe { &mut *port.host };
         host.ram = Ram { at: 0x8000_0000, segments: 0b0011_0001, fold: 0x1fff_ffff, limit: 0x80_0000, wrap: 0x1f_ffff };
-        for (watched, part) in host.watched.iter_mut().zip(&whole.lifted.resident) {
-            let (start, len) = part.code();
-            *watched = [start & 0x1f_ffff, len];
-        }
-        if whole.lifted.resident.len() > host.watched.len() {
-            host.ram.limit = 0;
-        }
+        shared::watch(host, lifted.resident.iter().map(|part| part.code()).map(|(start, len)| (start & 0x1f_ffff, len)));
     }
     HOST.store(port.host, std::sync::atomic::Ordering::Relaxed);
-    let _ = IMPORTS.set(imports);
-    if arguments.entries.is_some() {
+    #[cfg(windows)]
+    let (sender, news) = std::sync::mpsc::channel();
+    #[cfg(windows)]
+    if !headless {
+        overlay::start(news)?;
+    }
+    shared::add_imports(imports);
+    if arguments.entries.is_some() || arguments.stats {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var("RA_RUN_STATS", "1") };
     }
+    if let Some(path) = &arguments.entries {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("RA_LOADED_CODE", loaded_dir(path)) };
+        // What the run finds there is compiled as it goes on, where someone plays it.
+        #[cfg(windows)]
+        if image.platform() == Some("psx") && (arguments.live || !headless) {
+            let sender = std::sync::Mutex::new(sender);
+            let tell = move |news| {
+                if let Ok(sender) = sender.lock() {
+                    let _ = sender.send(news);
+                }
+            };
+            if let Err(error) = late::start(image.file().to_vec(), &lifted.resident, &loaded_dir(path), port.host, tell) {
+                eprintln!("ra: no program is compiled as the port runs: {error:#}");
+            }
+        }
+    }
     ra_asm_lift::run::phase_sampler();
     let started = std::time::Instant::now();
-    let outcome = ra_asm_lift::run::run(&image, &whole.lifted, &whole.signatures, &options)?;
+    let outcome = ra_asm_lift::run::run(&image, &lifted, &signatures, &options)?;
     if arguments.stats {
         let seconds = started.elapsed().as_secs_f64();
         eprintln!("ra: {} instructions in {seconds:.2} s, {:.1} million a second", outcome.steps, outcome.steps as f64 / seconds / 1e6);
@@ -437,7 +356,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
             eprintln!("ra: the run's thread: {}", parts.join(", "));
             for (phase, of, n) in ra_asm_lift::run::phase_details().into_iter().take(14) {
                 let what = match phase {
-                    7 => IMPORTS.get().and_then(|i| i.get(of as usize)).map_or_else(|| of.to_string(), |(name, _)| name.clone()),
+                    7 => shared::imports().get(of as usize).map_or_else(|| of.to_string(), |(name, _)| name.clone()),
                     5 => format!("loads at {:#x}", u64::from(of) << 12),
                     _ => format!("stores at {:#x}", u64::from(of) << 12),
                 };
@@ -452,12 +371,35 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
                 seconds - draw - sound - show
             );
         }
-        // With `RA_RUN_STATS` set, what of them no compiled function ran.
-        let (processor, entries) = ra_asm_lift::run::processor_stats::report(24);
+        // The frames that took longer than the console's, each with where its time went.
+        let (frames, slow) = ra_asm_lift::run::slow_frames();
+        if frames > 0 {
+            eprintln!("ra: {} of {frames} frames took longer than the console's", slow.len());
+            for f in &slow {
+                eprintln!("ra:   {f}");
+            }
+        }
+        // Where the instructions went, by count: the compiled code's and the processor's, the
+        // addresses the processor's runs started at that hold the most of its, each with why no
+        // compiled function ran it, and the crossings between the two.
+        let counts = ra_asm_lift::run::processor_stats::counts();
+        let (processor, entries) = counts.report(20);
+        let [into, out] = counts.crossings;
+        #[allow(clippy::cast_precision_loss)]
+        let processor_percent = 100.0 * processor as f64 / outcome.steps.max(1) as f64;
+        eprintln!(
+            "ra: of {} instructions, {} compiled and {processor} by the processor ({:.1}%); {into} crossings into the processor, {out} out",
+            outcome.steps,
+            outcome.steps.saturating_sub(processor),
+            processor_percent
+        );
         if processor != 0 {
-            eprintln!("ra: {processor} instructions were the processor's, from code no lifted function has; the most from:");
-            for (entry, count) in entries {
-                eprintln!("ra:   {entry:#010x} {count}");
+            eprintln!("ra: the processor's the most from:");
+            for (entry, count, why) in entries {
+                let why = why.map_or("?", ra_asm_lift::run::processor_stats::Why::name);
+                #[allow(clippy::cast_precision_loss)]
+                let percent = 100.0 * count as f64 / processor as f64;
+                eprintln!("ra:   {entry:#010x} {count} ({percent:.1}%) {why}");
             }
             eprintln!("ra: where it stood the most at the end:");
             for (pc, count) in ra_asm_lift::run::processor_stats::samples(40) {
@@ -483,6 +425,10 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         lines
             .extend(ra_asm_lift::run::processor_stats::continued().into_iter().map(|(entry, count)| format!("{entry:08x} {count} jump\n")));
         std::fs::write(path, lines.concat())?;
+        // The code the program loaded into RAM as it ran, a record a content, beside the file.
+        if let Some((dir, added)) = ra_asm_lift::run::loaded_code::finish()? {
+            eprintln!("ra: {added} new programs loaded at run time in {}", dir.display());
+        }
     }
     if let Some(path) = &arguments.wav {
         let kept = kept.lock();
@@ -521,3 +467,6 @@ pub unsafe extern "C" fn ra_port_main(port: *const Port, argc: c_int, argv: *con
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

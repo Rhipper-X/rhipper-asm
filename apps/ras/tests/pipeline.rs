@@ -1010,7 +1010,7 @@ mod fixtures {
         }
         let (ok, text) = ras(&dir, &["--from", "build"]);
         assert!(ok, "{text}");
-        let expected = std::fs::read_to_string(root().join("testdata/mips/control.txt")).unwrap();
+        let expected = std::fs::read_to_string(root().join("testdata/mips/control.txt")).unwrap().replace("\r\n", "\n");
         let run_log = std::fs::read_to_string(dir.join("build/pipeline/run.log")).unwrap().replace("\r\n", "\n");
         assert!(run_log.contains(expected.trim_end()), "the run log:\n{run_log}");
         let runs = std::fs::read_to_string(dir.join("build/pipeline/runs.jsonl")).unwrap();
@@ -1097,8 +1097,8 @@ mod fixtures {
         assert!(run_log.contains(expected.trim_end()), "the run log:\n{run_log}");
     }
 
-    /// The residual engine's static library of this build: cargo builds it beside the rlib that
-    /// `ras` links, under `deps` with the build's hash, and uplifts it when it builds the crate itself.
+    /// The residual engine's static library of this build. A build of `ras` alone makes only the
+    /// rlib it links; `cargo build -p ra-asm-residual`, or one of the workspace, makes the library.
     fn residual_library() -> Option<PathBuf> {
         let bin = Path::new(env!("CARGO_BIN_EXE_ras")).parent()?.to_path_buf();
         let uplifted = bin.join("ra_asm_residual.lib");
@@ -1126,7 +1126,7 @@ mod fixtures {
         if !port_builds_here() {
             return;
         }
-        let library = residual_library().expect("no static library of ra-asm-residual beside the ras of this build");
+        let library = residual_library().expect("no static library of ra-asm-residual beside ras: run `cargo build -p ra-asm-residual`");
         let dir = ra_asm_testing::Scratch::new("ras-pipeline-tests", "residual");
         std::fs::create_dir_all(dir.join("ref")).unwrap();
         std::fs::copy(root().join("testdata/bin/computed64.exe"), dir.join("ref/computed64.exe")).unwrap();
@@ -1154,7 +1154,7 @@ mod fixtures {
         if !port_builds_here() {
             return;
         }
-        let library = residual_library().expect("no static library of ra-asm-residual beside the ras of this build");
+        let library = residual_library().expect("no static library of ra-asm-residual beside ras: run `cargo build -p ra-asm-residual`");
         let dir = ra_asm_testing::Scratch::new("ras-pipeline-tests", "converges");
         std::fs::create_dir_all(dir.join("ref")).unwrap();
         std::fs::copy(root().join("testdata/bin/computed64.exe"), dir.join("ref/computed64.exe")).unwrap();

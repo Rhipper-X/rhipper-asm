@@ -1,0 +1,3758 @@
+ra-asm-verify vectors 1
+# kept: the first 8 activations of each function, then each that ran a new block, 16 at most
+
+vector F_80010488 at 0x80010488
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0xffffffff800105f0
+  v1 = 0x0
+  a0 = 0xffffffff800105f4
+  a1 = 0x1efa08
+  a2 = 0xffffffff800105f0
+  a3 = 0x0
+  t0 = 0x0
+  t1 = 0x0
+  t2 = 0x0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fffc8
+  fp = 0x0
+  ra = 0xffffffff800103d8
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0xc0000f90: b0 85 01 80 ff ff ff ff
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0xffffffff800105f0
+  v1 = 0x0
+  a0 = 0xffffffff800105f4
+  a1 = 0xffffffff801ffffc
+  a2 = 0xffffffff800105f0
+  a3 = 0x0
+  t0 = 0x0
+  t1 = 0x0
+  t2 = 0x0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fffc8
+  fp = 0x0
+  ra = 0xffffffff800103d8
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x800105d0: 00 00 00 00 00 00 00 00 f4 05 01 80 00 00 00 00
+    00 00 00 00 fc ff 1f 80 f4 05 01 80 f4 05 01 80
+left return
+
+vector InitGeom at 0x800102f0
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x300
+  v1 = 0x0
+  a0 = 0x0
+  a1 = 0x0
+  a2 = 0xffffffff800105f0
+  a3 = 0x0
+  t0 = 0x0
+  t1 = 0x0
+  t2 = 0x0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff80010210
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0xbf801074: 00 00
+  0xc0000ff8: 00 00 00 00 00 00 00 00
+call ra_psx_status
+  result v0 = 0xffffffffbf800000
+  result v1 = 0x0
+  result f0 = 0x0
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0xffffffffbf800000
+  v1 = 0x0
+  a0 = 0x1400000
+  a1 = 0x40000000
+  a2 = 0xffffffff800105f0
+  a3 = 0x0
+  t0 = 0x0
+  t1 = 0x0
+  t2 = 0x0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff80010210
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0xbf801074: 00 00
+  0xc0000f70: 00 00 00 00 00 00 00 00 40 01 00 00 9e ef ff ff
+    00 00 40 01 55 01 00 00 00 01 00 00
+  0xc0000ff8: 00 00 00 40 00 00 00 00
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x200
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff80010508
+  a2 = 0x20
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x780000
+  t2 = 0x300
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff48
+  s1 = 0xffffffff80010520
+  s2 = 0xffffffff801fff54
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104b0
+  arg 0xffffffff80010508
+  arg 0x20
+  arg 0xfffffffffffffff8
+  arg 0xffffffff801fff30
+  result v0 = 0x200
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x15
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x15
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff80010508
+  a2 = 0x20
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff48
+  s1 = 0xffffffff80010520
+  s2 = 0xffffffff801fff54
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x15
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104ec
+  a1 = 0xffffffff80010508
+  a2 = 0x20
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff4c
+  s1 = 0xffffffff80010520
+  s2 = 0xffffffff801fff54
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff80010118
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104ec
+  arg 0xffffffff80010508
+  arg 0x20
+  arg 0xfffffffffffffff8
+  arg 0xffffffff801fff30
+  result v0 = 0x15
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x1
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104ec
+  a1 = 0xffffffff80010508
+  a2 = 0x20
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff4c
+  s1 = 0xffffffff80010520
+  s2 = 0xffffffff801fff54
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff80010118
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x200
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff8001050c
+  a2 = 0x120
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff4c
+  s1 = 0xffffffff80010524
+  s2 = 0xffffffff801fff58
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104b0
+  arg 0xffffffff8001050c
+  arg 0x120
+  arg 0xfffffffffffffff8
+  arg 0xffffffff801fff30
+  result v0 = 0x200
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x16
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x16
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff8001050c
+  a2 = 0x120
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff4c
+  s1 = 0xffffffff80010524
+  s2 = 0xffffffff801fff58
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x16
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104ec
+  a1 = 0xffffffff8001050c
+  a2 = 0x120
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff50
+  s1 = 0xffffffff80010524
+  s2 = 0xffffffff801fff58
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff80010118
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104ec
+  arg 0xffffffff8001050c
+  arg 0x120
+  arg 0xfffffffffffffff8
+  arg 0xffffffff801fff30
+  result v0 = 0x16
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x1
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104ec
+  a1 = 0xffffffff8001050c
+  a2 = 0x120
+  a3 = 0xfffffffffffffff8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff50
+  s1 = 0xffffffff80010524
+  s2 = 0xffffffff801fff58
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff80010118
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x200
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff80010510
+  a2 = 0x20
+  a3 = 0xf8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff50
+  s1 = 0xffffffff80010528
+  s2 = 0xffffffff801fff5c
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104b0
+  arg 0xffffffff80010510
+  arg 0x20
+  arg 0xf8
+  arg 0xffffffff801fff30
+  result v0 = 0x200
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x16
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x16
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff80010510
+  a2 = 0x20
+  a3 = 0xf8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff50
+  s1 = 0xffffffff80010528
+  s2 = 0xffffffff801fff5c
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x16
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104ec
+  a1 = 0xffffffff80010510
+  a2 = 0x20
+  a3 = 0xf8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff54
+  s1 = 0xffffffff80010528
+  s2 = 0xffffffff801fff5c
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff80010118
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104ec
+  arg 0xffffffff80010510
+  arg 0x20
+  arg 0xf8
+  arg 0xffffffff801fff30
+  result v0 = 0x16
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x1
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104ec
+  a1 = 0xffffffff80010510
+  a2 = 0x20
+  a3 = 0xf8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff54
+  s1 = 0xffffffff80010528
+  s2 = 0xffffffff801fff5c
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff80010118
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104c8
+  a1 = 0x0
+  a2 = 0x10000
+  a3 = 0x180
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff54
+  s1 = 0xffffffff8001052c
+  s2 = 0xffffffff801fff60
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001013c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104c8
+  arg 0x0
+  arg 0x10000
+  arg 0x180
+  arg 0xffffffff801fff30
+  result v0 = 0x1
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x1b
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1b
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104c8
+  a1 = 0x0
+  a2 = 0x10000
+  a3 = 0x180
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff54
+  s1 = 0xffffffff8001052c
+  s2 = 0xffffffff801fff60
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001013c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector triple at 0x80010000
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x400
+  v1 = 0x78
+  a0 = 0x0
+  a1 = 0x40000000
+  a2 = 0xffffffff800105f0
+  a3 = 0x0
+  t0 = 0xa00000
+  t1 = 0x780000
+  t2 = 0x300
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff80010290
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0x80010520: 08 05 01 80 0c 05 01 80 10 05 01 80
+  0x80010578: 00 ff 00 ff 00 ff 00 00 00 01 00 ff 00 ff 00 00
+    00 ff 00 01 00 ff 00 00
+call ra_gte_rtpt
+  arg 0xc0000e90
+  arg 0x4a280030
+  result v0 = 0xffffffff80010588
+  result v1 = 0xffffffff80010578
+  result f0 = 0x0
+  effect 0xc0000e90: 00 ff 00 ff 00 ff ff ff 00 01 00 ff 00 ff ff ff
+    00 ff 00 01 00 ff ff ff 00 00 00 00 00 00 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    20 00 f8 ff 20 01 f8 ff 20 00 f8 00 00 00 00 00
+    00 00 00 00 00 02 00 00 00 02 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call ra_gte_nclip
+  arg 0xc0000e90
+  arg 0x4b400006
+  result v0 = 0xffffffff801fff68
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: 00 ff 00 ff 00 ff ff ff 00 01 00 ff 00 ff ff ff
+    00 ff 00 01 00 ff ff ff 00 00 00 00 00 00 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    20 00 f8 ff 20 01 f8 ff 20 00 f8 00 00 00 00 00
+    00 00 00 00 00 02 00 00 00 02 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 01 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call ra_gte_avsz3
+  arg 0xc0000e90
+  arg 0x4b58002d
+  result v0 = 0xffffffff801fff60
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: 00 ff 00 ff 00 ff ff ff 00 01 00 ff 00 ff ff ff
+    00 ff 00 01 00 ff ff ff 00 00 00 00 80 01 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    20 00 f8 ff 20 01 f8 ff 20 00 f8 00 00 00 00 00
+    00 00 00 00 00 02 00 00 00 02 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 18 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call printf_
+  result v0 = 0x15
+  result v1 = 0xffffffff801fff50
+  result t1 = 0x3f
+  result t2 = 0xa0
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x16
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x16
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1b
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1b
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104c8
+  a1 = 0x0
+  a2 = 0x10000
+  a3 = 0x180
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff80010290
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x801fff40: 00 02 00 00
+  0x801fff48: 00 02 00 00 00 02 00 00 00 02 00 00 20 00 f8 ff
+    20 01 f8 ff 20 00 f8 00 00 00 01 00 80 01 00 00
+    00 00 00 00
+  0x801fff74: 00 00 01 80 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 90 02 01 80
+  0xc0000e90: 00 ff 00 ff 00 ff ff ff 00 01 00 ff 00 ff ff ff
+    00 ff 00 01 00 ff ff ff
+left return
+
+vector printf_ at 0x80010354
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x200
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff80010514
+  a2 = 0x120
+  a3 = 0xf8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff48
+  s1 = 0xffffffff8001052c
+  s2 = 0xffffffff801fff54
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call ra_bios_printf
+  arg 0xffffffff800104b0
+  arg 0xffffffff80010514
+  arg 0x120
+  arg 0xf8
+  arg 0xffffffff801fff30
+  result v0 = 0x200
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  result return = 0x17
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x17
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104b0
+  a1 = 0xffffffff80010514
+  a2 = 0x120
+  a3 = 0xf8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff801fff48
+  s1 = 0xffffffff8001052c
+  s2 = 0xffffffff801fff54
+  s3 = 0xffffffff801fff54
+  s4 = 0xffffffff800104ec
+  s5 = 0xffffffff800104b0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff30
+  fp = 0x0
+  ra = 0xffffffff8001010c
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+left return
+
+vector triple at 0x80010000
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1b
+  v1 = 0xffffffff801fff50
+  a0 = 0x3
+  a1 = 0x0
+  a2 = 0x10000
+  a3 = 0x180
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff80010298
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0x8001052c: 14 05 01 80 18 05 01 80 1c 05 01 80
+  0x80010590: 00 01 00 01 00 ff 00 00 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00
+call ra_gte_rtpt
+  arg 0xc0000e90
+  arg 0x4a280030
+  result v0 = 0xffffffff800105a0
+  result v1 = 0xffffffff80010590
+  result f0 = 0x0
+  effect 0xc0000e90: 00 01 00 01 00 ff ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 01 00 00
+    00 00 00 00 00 ff ff ff 00 ff ff ff 00 04 00 00
+    20 01 f8 00 e0 00 38 00 60 00 38 00 00 00 00 00
+    00 02 00 00 00 02 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 ff ff ff 00 ff ff ff 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call ra_gte_nclip
+  arg 0xc0000e90
+  arg 0x4b400006
+  result v0 = 0xffffffff801fff68
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: 00 01 00 01 00 ff ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 01 00 00
+    00 00 00 00 00 ff ff ff 00 ff ff ff 00 04 00 00
+    20 01 f8 00 e0 00 38 00 60 00 38 00 00 00 00 00
+    00 02 00 00 00 02 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 a0 ff ff 00 ff ff ff 00 ff ff ff 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call ra_gte_avsz3
+  arg 0xc0000e90
+  arg 0x4b58002d
+  result v0 = 0xffffffff801fff60
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: 00 01 00 01 00 ff ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 ff ff ff 00 ff ff ff 00 04 00 00
+    20 01 f8 00 e0 00 38 00 60 00 38 00 00 00 00 00
+    00 02 00 00 00 02 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 28 00 00 ff ff ff 00 ff ff ff 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call printf_
+  result v0 = 0x17
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x17
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x16
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x1c
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1c
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104c8
+  a1 = 0x0
+  a2 = 0xffffffffffffa000
+  a3 = 0x280
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff80010298
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x801fff40: 00 04 00 00
+  0x801fff48: 00 02 00 00 00 04 00 00 00 04 00 00 20 01 f8 00
+    e0 00 38 00 60 00 38 00 00 a0 ff ff 80 02 00 00
+    00 00 00 00
+  0x801fff74: 00 00 01 80 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 98 02 01 80
+  0xc0000e90: 00 01 00 01 00 ff ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00
+left return
+
+vector single at 0x80010160
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x1c
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104f0
+  a1 = 0xffffffff800105a8
+  a2 = 0xffffffffffffa000
+  a3 = 0x280
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102ac
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0x800105a8: 00 01 00 01 00 01 00 00
+call ra_gte_rtps
+  arg 0xc0000e90
+  arg 0x4a180001
+  result v0 = 0x1c
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: 00 01 00 01 00 01 00 00 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 00 04 00 00
+    e0 00 38 00 60 00 38 00 e0 00 b8 00 00 00 00 00
+    00 02 00 00 00 04 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call printf_
+  result v0 = 0x18
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x8
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x8
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104e4
+  a1 = 0x0
+  a2 = 0xe0
+  a3 = 0xb8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102ac
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x801fff70: 00 04 00 00
+  0x801fff78: 00 00 00 00 00 04 00 00 e0 00 b8 00
+  0x801fff8c: ac 02 01 80
+  0xc0000e90: 00 01 00 01 00 01 00 00
+left return
+
+vector single at 0x80010160
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x8
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104f4
+  a1 = 0xffffffff800105b0
+  a2 = 0xe0
+  a3 = 0xb8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102c0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0x800105b0: 00 ff 00 01 00 01 00 00
+call ra_gte_rtps
+  arg 0xc0000e90
+  arg 0x4a180001
+  result v0 = 0x8
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: 00 ff 00 01 00 01 00 00 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 04 00 00
+    60 00 38 00 e0 00 b8 00 60 00 b8 00 00 00 00 00
+    00 04 00 00 00 04 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call printf_
+  result v0 = 0x17
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0x8
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x8
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104e4
+  a1 = 0x0
+  a2 = 0x60
+  a3 = 0xb8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102c0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x801fff70: 00 04 00 00
+  0x801fff78: 00 00 00 00 00 04 00 00 60 00 b8 00
+  0x801fff8c: c0 02 01 80
+  0xc0000e90: 00 ff 00 01 00 01 00 00
+left return
+
+vector single at 0x80010160
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x8
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104f8
+  a1 = 0xffffffff800105c0
+  a2 = 0x60
+  a3 = 0xb8
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102d0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0x800105c0: 00 01 00 01 44 fd 00 00
+call ra_gte_rtps
+  arg 0xc0000e90
+  arg 0x4a180001
+  result v0 = 0x8
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: 00 01 00 01 44 fd ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 44 00 00 00
+    e0 00 b8 00 60 00 b8 00 9f 02 77 02 00 00 00 00
+    00 04 00 00 00 04 00 00 00 04 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 02 80
+call printf_
+  result v0 = 0x18
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0xf
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0xf
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104e4
+  a1 = 0xffffffff80020000
+  a2 = 0x29f
+  a3 = 0x277
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0xffffffff80020000
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102d0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x801fff70: 44 00 00 00
+  0x801fff78: 00 00 02 80 44 00 00 00 9f 02 77 02
+  0x801fff8c: d0 02 01 80
+  0xc0000e90: 00 01 00 01 44 fd ff ff
+left return
+
+vector single at 0x80010160
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0xf
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff80010500
+  a1 = 0xffffffff800105b8
+  a2 = 0x29f
+  a3 = 0x277
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0xffffffff80020000
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102e0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0x800105b8: e8 03 18 fc 44 fd 00 00
+call ra_gte_rtps
+  arg 0xc0000e90
+  arg 0x4a180001
+  result v0 = 0xf
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+  effect 0xc0000e90: e8 03 18 fc 44 fd ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    60 00 b8 00 9f 02 77 02 ff 03 00 fc 00 00 00 00
+    00 04 00 00 00 04 00 00 44 00 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 60 02 80
+call printf_
+  result v0 = 0x1b
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+call printf_
+  result v0 = 0xf
+  result v1 = 0xffffffff801fff50
+  result f0 = 0x0
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0xf
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104e4
+  a1 = 0xffffffff80026000
+  a2 = 0x3ff
+  a3 = 0xfffffffffffffc00
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0xffffffff80026000
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fff90
+  fp = 0x0
+  ra = 0xffffffff800102e0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x801fff70: 44 00 00 00
+  0x801fff78: 00 60 02 80 44 00 00 00 ff 03 00 fc
+  0x801fff8c: e0 02 01 80
+  0xc0000e90: e8 03 18 fc 44 fd ff ff
+left return
+
+vector main_ at 0x800101dc
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0xffffffff800105f0
+  v1 = 0x0
+  a0 = 0x0
+  a1 = 0x0
+  a2 = 0xffffffff800105f0
+  a3 = 0x0
+  t0 = 0x0
+  t1 = 0x0
+  t2 = 0x0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fffc8
+  fp = 0x0
+  ra = 0xffffffff80010420
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0xc0000f90: b0 85 01 80 ff ff ff ff
+call InitGeom
+  result v0 = 0xffffffffbf800000
+  result v1 = 0x0
+  result a0 = 0x1400000
+  result a1 = 0x40000000
+  result f0 = 0x0
+  effect 0xc0000f70: 00 00 00 00 00 00 00 00 40 01 00 00 9e ef ff ff
+    00 00 40 01 55 01 00 00 00 01 00 00
+  effect 0xc0000ff8: 00 00 00 40 00 00 00 00
+call triple
+  result v0 = 0x1b
+  result v1 = 0xffffffff801fff50
+  result a0 = 0xffffffff800104c8
+  result a1 = 0x0
+  result a2 = 0x10000
+  result a3 = 0x180
+  result t1 = 0x3f
+  result t2 = 0xa0
+  result f0 = 0x0
+  effect 0x801fff40: 00 02 00 00
+  effect 0x801fff48: 00 02 00 00 00 02 00 00 00 02 00 00 20 00 f8 ff
+    20 01 f8 ff 20 00 f8 00 00 00 01 00 80 01 00 00
+    00 00 00 00
+  effect 0x801fff74: 00 00 01 80 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 90 02 01 80
+  effect 0xc0000e90: 00 ff 00 ff 00 ff ff ff 00 01 00 ff 00 ff ff ff
+    00 ff 00 01 00 ff ff ff 00 00 00 00 80 01 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    20 00 f8 ff 20 01 f8 ff 20 00 f8 00 00 00 00 00
+    00 00 00 00 00 02 00 00 00 02 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 18 00 00 ff ff ff 00 01 00 00 00 02 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call triple
+  result v0 = 0x1c
+  result v1 = 0xffffffff801fff50
+  result a0 = 0xffffffff800104c8
+  result a2 = 0xffffffffffffa000
+  result a3 = 0x280
+  result f0 = 0x0
+  effect 0x801fff40: 00 04 00 00
+  effect 0x801fff48: 00 02 00 00 00 04 00 00 00 04 00 00 20 01 f8 00
+    e0 00 38 00 60 00 38 00 00 a0 ff ff 80 02 00 00
+    00 00 00 00
+  effect 0x801fff74: 00 00 01 80 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 98 02 01 80
+  effect 0xc0000e90: 00 01 00 01 00 ff ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 ff ff ff 00 ff ff ff 00 04 00 00
+    20 01 f8 00 e0 00 38 00 60 00 38 00 00 00 00 00
+    00 02 00 00 00 02 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 28 00 00 ff ff ff 00 ff ff ff 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call single
+  result v0 = 0x8
+  result v1 = 0xffffffff801fff50
+  result a0 = 0xffffffff800104e4
+  result a1 = 0x0
+  result a2 = 0xe0
+  result a3 = 0xb8
+  result f0 = 0x0
+  effect 0x801fff70: 00 04 00 00
+  effect 0x801fff78: 00 00 00 00 00 04 00 00 e0 00 b8 00
+  effect 0x801fff8c: ac 02 01 80
+  effect 0xc0000e90: 00 01 00 01 00 01 00 00 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 00 04 00 00
+    e0 00 38 00 60 00 38 00 e0 00 b8 00 00 00 00 00
+    00 02 00 00 00 04 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call single
+  result v0 = 0x8
+  result v1 = 0xffffffff801fff50
+  result a0 = 0xffffffff800104e4
+  result a1 = 0x0
+  result a2 = 0x60
+  result f0 = 0x0
+  effect 0x801fff70: 00 04 00 00
+  effect 0x801fff78: 00 00 00 00 00 04 00 00 60 00 b8 00
+  effect 0x801fff8c: c0 02 01 80
+  effect 0xc0000e90: 00 ff 00 01 00 01 00 00 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 04 00 00
+    60 00 38 00 e0 00 b8 00 60 00 b8 00 00 00 00 00
+    00 04 00 00 00 04 00 00 00 04 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 ff ff ff 00 01 00 00 00 04 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 00 00
+call single
+  result v0 = 0xf
+  result v1 = 0xffffffff801fff50
+  result a0 = 0xffffffff800104e4
+  result a1 = 0xffffffff80020000
+  result a2 = 0x29f
+  result a3 = 0x277
+  result t4 = 0xffffffff80020000
+  result f0 = 0x0
+  effect 0x801fff70: 44 00 00 00
+  effect 0x801fff78: 00 00 02 80 44 00 00 00 9f 02 77 02
+  effect 0x801fff8c: d0 02 01 80
+  effect 0xc0000e90: 00 01 00 01 44 fd ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 44 00 00 00
+    e0 00 b8 00 60 00 b8 00 9f 02 77 02 00 00 00 00
+    00 04 00 00 00 04 00 00 00 04 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 01 00 00 00 01 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 00 02 80
+call single
+  result v0 = 0xf
+  result v1 = 0xffffffff801fff50
+  result a0 = 0xffffffff800104e4
+  result a1 = 0xffffffff80026000
+  result a2 = 0x3ff
+  result a3 = 0xfffffffffffffc00
+  result t4 = 0xffffffff80026000
+  result f0 = 0x0
+  effect 0x801fff70: 44 00 00 00
+  effect 0x801fff78: 00 60 02 80 44 00 00 00 ff 03 00 fc
+  effect 0x801fff8c: e0 02 01 80
+  effect 0xc0000e90: e8 03 18 fc 44 fd ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    60 00 b8 00 9f 02 77 02 ff 03 00 fc 00 00 00 00
+    00 04 00 00 00 04 00 00 44 00 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 60 02 80
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x0
+  v1 = 0xffffffff801fff50
+  a0 = 0xffffffff800104e4
+  a1 = 0xffffffff80026000
+  a2 = 0x3ff
+  a3 = 0xfffffffffffffc00
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0xffffffff80026000
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0xffffffff80010000
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801fffc8
+  fp = 0x0
+  ra = 0xffffffff80010420
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x801fffa0: 00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10
+  0x801fffb4: 00 00 00 00 00 00 00 00 00 03 00 00
+  0x801fffc4: 20 04 01 80
+  0xc0000f10: 00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+  0xc0000f70: 00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00
+left return
+
+vector start_inner at 0x80010370
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x0
+  v1 = 0x0
+  a0 = 0x0
+  a1 = 0x0
+  a2 = 0x0
+  a3 = 0x0
+  t0 = 0x0
+  t1 = 0x0
+  t2 = 0x0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0x0
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0x801ffff0
+  fp = 0x0
+  ra = 0x0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+  0x80010560: 00 00 00 00
+  0x80010570: 00 00 00 00
+  0xc0000f90: b0 85 01 80 ff ff ff ff
+call F_80010488
+  result v0 = 0xffffffff800105f0
+  result v1 = 0x0
+  result a1 = 0xffffffff801ffffc
+  result f0 = 0x0
+  effect 0x800105d0: 00 00 00 00 00 00 00 00 f4 05 01 80 00 00 00 00
+    00 00 00 00 fc ff 1f 80 f4 05 01 80 f4 05 01 80
+call main_
+  result v0 = 0x0
+  result v1 = 0xffffffff801fff50
+  result a0 = 0xffffffff800104e4
+  result a1 = 0xffffffff80026000
+  result a2 = 0x3ff
+  result a3 = 0xfffffffffffffc00
+  result t0 = 0xa00000
+  result t1 = 0x3f
+  result t2 = 0xa0
+  result t4 = 0xffffffff80026000
+  result f0 = 0x0
+  effect 0x801fff40: 00 04 00 00
+  effect 0x801fff48: 00 02 00 00 00 04 00 00 00 04 00 00 20 01 f8 00
+    e0 00 38 00 60 00 38 00 00 a0 ff ff 80 02 00 00
+    00 00 00 00
+  effect 0x801fff70: 44 00 00 00 00 00 01 80 00 60 02 80 44 00 00 00
+    ff 03 00 fc 00 00 00 00 00 00 00 00 e0 02 01 80
+  effect 0x801fffa0: 00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10
+  effect 0x801fffb4: 00 00 00 00 00 00 00 00 00 03 00 00
+  effect 0x801fffc4: 20 04 01 80
+  effect 0xc0000e90: e8 03 18 fc 44 fd ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    60 00 b8 00 9f 02 77 02 ff 03 00 fc 00 00 00 00
+    00 04 00 00 00 04 00 00 44 00 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 60 02 80
+  effect 0xc0000ff8: 00 00 00 40 00 00 00 00
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x0
+  v1 = 0xffffffff8000dffc
+  a0 = 0xffffffff800104e4
+  a1 = 0xffffffff80026000
+  a2 = 0x3ff
+  a3 = 0xfffffffffffffc00
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0xffffffff80026000
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0x0
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801ffff0
+  fp = 0x0
+  ra = 0x0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0x8000dffc: 00 00 00 00
+  0x800105c8: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    f4 05 01 80 00 00 00 00 00 00 00 00 fc ff 1f 80
+    f4 05 01 80 f4 05 01 80
+  0x801fffdc: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00
+left return
+
+vector entry at 0x80010360
+entry
+  zero = 0x0
+  at = 0x0
+  v0 = 0x0
+  v1 = 0x0
+  a0 = 0x0
+  a1 = 0x0
+  a2 = 0x0
+  a3 = 0x0
+  t0 = 0x0
+  t1 = 0x0
+  t2 = 0x0
+  t3 = 0x0
+  t4 = 0x0
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0x0
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0x801ffff0
+  fp = 0x0
+  ra = 0x0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory in
+call start_inner
+  result v0 = 0x0
+  result v1 = 0xffffffff8000dffc
+  result a0 = 0xffffffff800104e4
+  result a1 = 0xffffffff80026000
+  result a2 = 0x3ff
+  result a3 = 0xfffffffffffffc00
+  result t0 = 0xa00000
+  result t1 = 0x3f
+  result t2 = 0xa0
+  result t4 = 0xffffffff80026000
+  result sp = 0xffffffff801ffff0
+  result f0 = 0x0
+  effect 0x8000dffc: 00 00 00 00
+  effect 0x800105c8: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    f4 05 01 80 00 00 00 00 00 00 00 00 fc ff 1f 80
+    f4 05 01 80 f4 05 01 80
+  effect 0x801fff40: 00 04 00 00
+  effect 0x801fff48: 00 02 00 00 00 04 00 00 00 04 00 00 20 01 f8 00
+    e0 00 38 00 60 00 38 00 00 a0 ff ff 80 02 00 00
+    00 00 00 00
+  effect 0x801fff70: 44 00 00 00 00 00 01 80 00 60 02 80 44 00 00 00
+    ff 03 00 fc 00 00 00 00 00 00 00 00 e0 02 01 80
+  effect 0x801fffa0: 00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10
+  effect 0x801fffb4: 00 00 00 00 00 00 00 00 00 03 00 00
+  effect 0x801fffc4: 20 04 01 80
+  effect 0x801fffdc: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00
+  effect 0xc0000e90: e8 03 18 fc 44 fd ff ff 00 01 00 ff 00 01 00 00
+    00 ff 00 ff 00 01 00 00 00 00 00 00 80 02 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    60 00 b8 00 9f 02 77 02 ff 03 00 fc 00 00 00 00
+    00 04 00 00 00 04 00 00 44 00 00 00 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 e8 03 00 00 18 fc ff ff 44 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 10 00 00 00 00 00 00
+    00 10 00 00 00 00 00 00 00 00 00 00 00 03 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    00 00 a0 00 00 00 78 00 00 01 00 00 00 00 00 00
+    00 00 00 00 00 04 00 00 00 01 00 00 00 60 02 80
+  effect 0xc0000ff8: 00 00 00 40 00 00 00 00
+exit
+  zero = 0x0
+  at = 0x0
+  v0 = 0x0
+  v1 = 0xffffffff8000dffc
+  a0 = 0xffffffff800104e4
+  a1 = 0xffffffff80026000
+  a2 = 0x3ff
+  a3 = 0xfffffffffffffc00
+  t0 = 0xa00000
+  t1 = 0x3f
+  t2 = 0xa0
+  t3 = 0x0
+  t4 = 0xffffffff80026000
+  t5 = 0x0
+  t6 = 0x0
+  t7 = 0x0
+  s0 = 0x0
+  s1 = 0x0
+  s2 = 0x0
+  s3 = 0x0
+  s4 = 0x0
+  s5 = 0x0
+  s6 = 0x0
+  s7 = 0x0
+  t8 = 0x0
+  t9 = 0x0
+  k0 = 0x0
+  k1 = 0x0
+  gp = 0x0
+  sp = 0xffffffff801ffff0
+  fp = 0x0
+  ra = 0x0
+  hi = 0x0
+  lo = 0x0
+  pc = 0x0
+  fcc0 = 0x0
+  fcc1 = 0x0
+  fcc2 = 0x0
+  fcc3 = 0x0
+  fcc4 = 0x0
+  fcc5 = 0x0
+  fcc6 = 0x0
+  fcc7 = 0x0
+  f0 = 0x0
+  f1 = 0x0
+  f2 = 0x0
+  f3 = 0x0
+  f4 = 0x0
+  f5 = 0x0
+  f6 = 0x0
+  f7 = 0x0
+  f8 = 0x0
+  f9 = 0x0
+  f10 = 0x0
+  f11 = 0x0
+  f12 = 0x0
+  f13 = 0x0
+  f14 = 0x0
+  f15 = 0x0
+  f16 = 0x0
+  f17 = 0x0
+  f18 = 0x0
+  f19 = 0x0
+  f20 = 0x0
+  f21 = 0x0
+  f22 = 0x0
+  f23 = 0x0
+  f24 = 0x0
+  f25 = 0x0
+  f26 = 0x0
+  f27 = 0x0
+  f28 = 0x0
+  f29 = 0x0
+  f30 = 0x0
+  f31 = 0x0
+  fcsr = 0x0
+memory out
+  0xc0000f90: b0 85 01 80 ff ff ff ff
+left return

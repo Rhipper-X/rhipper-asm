@@ -172,7 +172,8 @@ impl Bios {
     /// RAM address at `kseg0` and the length. They are read from the constants of the copies
     /// themselves: the ROM's address of the bytes, the RAM's and the length, built in the three
     /// argument registers within a few instructions of each other, in either order of the first
-    /// two (a copy loop's own registers, or the arguments of a call of the copy).
+    /// two (a copy loop's own registers, or the arguments of a call of the copy); or from a small
+    /// loop that starts from constants in any registers, by what it copies when it is run.
     pub fn copies(bytes: &[u8]) -> Vec<(usize, u32, u32)> {
         /// How far apart the three constants are built, in instructions.
         const NEAR: usize = 16;
@@ -185,9 +186,20 @@ impl Bios {
         // The addresses the code jumps to through a register it built them in: a run of bytes
         // copied into RAM is a program when the code enters it.
         let mut entered: Vec<u32> = Vec::new();
+        // The registers before each of the last instructions, for a loop that goes back to one.
+        let mut before = [[None; 32]; LOOP];
         for (at, word) in rom.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).enumerate() {
             let (op, rs, rt, rd) = (word >> 26, (word >> 21) as usize & 31, (word >> 16) as usize & 31, (word >> 11) as usize & 31);
             let low = word & 0xffff;
+            before[at % LOOP] = known.map(|k| k.map(|(value, _)| value));
+            let back = usize::from((low as u16).wrapping_neg()).wrapping_sub(1);
+            if matches!(op, 4 | 5) && back < LOOP - 1 && back <= at {
+                let copy = copied(rom, at - back, at, before[(at - back) % LOOP]).filter(|&(from, to, _)| in_rom(from) && in_ram(to));
+                let copy = copy.map(|(from, to, len)| ((from - 0xbfc0_0000) as usize, 0x8000_0000 | (to & 0x1fff_ffff), len));
+                if let Some(copy) = copy.filter(|copy| copy.2 >= 0x100 && !copies.contains(copy)) {
+                    copies.push(copy);
+                }
+            }
             let source = if rs == 0 { Some(0) } else { known[rs].map(|(value, _)| value) };
             match op {
                 0x0f => known[rt] = Some((low << 16, at)),
@@ -236,6 +248,67 @@ impl Bios {
     }
 }
 
+/// The longest loop looked at as a copy, in instructions.
+const LOOP: usize = 16;
+
+/// What the loop of the ROM from the instruction `first` to the branch back at `last` copies when
+/// it starts with the constants `r`: where from, where to and how many bytes, when it moves words
+/// one after the other and does nothing else.
+fn copied(rom: &[u8], first: usize, last: usize, mut r: [Option<u32>; 32]) -> Option<(u32, u32, u32)> {
+    let word = |at: usize| rom.get(4 * at..4 * at + 4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    // The address in the ROM each register's word was loaded from.
+    let mut loaded: [Option<u32>; 32] = [None; 32];
+    let mut copy: Option<(u32, u32, u32)> = None;
+    r[0] = Some(0);
+    loop {
+        let mut again = false;
+        // The slot of the branch runs with it.
+        for at in first..=last + 1 {
+            let word = word(at)?;
+            let (op, rs, rt, rd) = (word >> 26, (word >> 21) as usize & 31, (word >> 16) as usize & 31, (word >> 11) as usize & 31);
+            let near = i32::from(word as u16 as i16).cast_unsigned();
+            let (to, value) = match (op, word & 0x3f) {
+                (4 | 5, _) if at == last => {
+                    again = (r[rs]? == r[rt]?) == (op == 4);
+                    continue;
+                }
+                (0x23, _) => {
+                    loaded[rt] = Some(r[rs]?.wrapping_add(near));
+                    r[rt] = None;
+                    continue;
+                }
+                (0x2b, _) => {
+                    let (from, to) = (loaded[rt]?, r[rs]?.wrapping_add(near));
+                    let (start, target, len) = copy.unwrap_or((from, to, 0));
+                    if from != start.wrapping_add(len) || to != target.wrapping_add(len) || u64::from(len) >= BIOS_SIZE {
+                        return None;
+                    }
+                    copy = Some((start, target, len + 4));
+                    continue;
+                }
+                (0x0f, _) => (rt, word << 16),
+                (0x08 | 0x09, _) => (rt, r[rs]?.wrapping_add(near)),
+                (0x0d, _) => (rt, r[rs]? | (word & 0xffff)),
+                (0x0b, _) => (rt, u32::from(r[rs]? < near)),
+                (0, 0) if word == 0 => continue,
+                (0, 0x20 | 0x21) => (rd, r[rs]?.wrapping_add(r[rt]?)),
+                (0, 0x22 | 0x23) => (rd, r[rs]?.wrapping_sub(r[rt]?)),
+                (0, 0x25) => (rd, r[rs]? | r[rt]?),
+                (0, 0x2b) => (rd, u32::from(r[rs]? < r[rt]?)),
+                _ => return None,
+            };
+            if to != 0 {
+                (r[to], loaded[to]) = (Some(value), None);
+            }
+        }
+        // A round that copies nothing never ends by what it copied.
+        copy?;
+        if !again {
+            return copy;
+        }
+    }
+}
+
 #[cfg(test)]
 mod bios_tests {
     use super::Bios;
@@ -280,6 +353,35 @@ mod bios_tests {
         put(0x7100, &[0x3c05_bfc2, 0x3c06_0000, 0x34c6_0800, 0x0ff0_0000, 0x3c04_8001]);
         assert_eq!(Bios::copies(&rom), [(0x1_0000, 0x8000_0500, 0x8bf0), (0x1_8000, 0x8003_0000, 0x6_7ff0)]);
         assert_eq!(Bios::copies(&self::rom()), [], "a ROM without a copy");
+    }
+
+    #[test]
+    fn a_compilers_copy_loop_is_read_by_what_it_does() {
+        let mut rom = rom();
+        // The end of the bytes in a0 and the way from them to the RAM in v1: lui v0, 0xbfc1;
+        // lui v1, 0xe03f; addiu v1, v1, 0x500; ori a0, v0, 0x8bf0; lw a2, 0(v0); addu a1, v0, v1;
+        // addiu v0, v0, 4; sw a2, 0(a1); bne v0, a0; lui t9, 0xa000; addiu t9, t9, 0x500; jr t9.
+        let words = [
+            0x3c02_bfc1u32,
+            0x3c03_e03f,
+            0x2463_0500,
+            0x3444_8bf0,
+            0x8c46_0000,
+            0x0043_2821,
+            0x2442_0004,
+            0xaca6_0000,
+            0x1444_fffb,
+            0x3c19_a000,
+            0x2739_0500,
+            0x0320_0008,
+        ];
+        for (i, word) in words.iter().enumerate() {
+            rom[0x5c1c + 4 * i..0x5c20 + 4 * i].copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(Bios::copies(&rom), [(0x1_0000, 0x8000_0500, 0x8bf0)]);
+        // One that adds to the words as it goes is no copy: addiu a2, a2, 1 in the place of the move on.
+        rom[0x5c34..0x5c38].copy_from_slice(&0x24c6_0001u32.to_le_bytes());
+        assert_eq!(Bios::copies(&rom), []);
     }
 
     #[test]

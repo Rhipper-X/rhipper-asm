@@ -44,7 +44,7 @@ fn ras_names_the_platform_of_the_ps2_hello_ps2() {
         "machine        mips",
         "format         ELF32",
         "platform       ps2",
-        "abi            n32, mips3, r5900, $gp 0x1290f0",
+        "abi            n32, mips3, r5900, $gp 0x128ff0",
         "image base     0x00100000",
         "entry point    0x00100b48",
     ] {
@@ -54,11 +54,11 @@ fn ras_names_the_platform_of_the_ps2_hello_ps2() {
     assert_eq!((json["platform"].as_str(), json["format"].as_str()), (Some("ps2"), Some("elf32")));
 }
 
-/// The table of the ps2sdk hello lists each kernel stub's `syscall` as a call on the EE kernel's
+/// The table of the ps2sdk RPC program lists each kernel stub's `syscall` as a call on the EE kernel's
 /// function by its name.
 #[test]
-fn ras_lists_the_ee_kernel_calls_of_the_ps2_hello() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ps2/hello.elf");
+fn ras_lists_the_ee_kernel_calls_of_the_ps2_rpc() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ps2/rpc.elf");
     let json: serde_json::Value = serde_json::from_str(&ras_on(&path, &["--json", "functions"])).unwrap();
     let rows = json["functions"].as_array().unwrap();
     let syscalls = |symbol: &str| {
@@ -214,15 +214,15 @@ fn ras_prints_the_psp_module_at_its_load_address() {
         "IoFileMgrForUser (9)",
         "LoadExecForUser (1)",
         "image base     0x08804000",
-        "entry point    0x088040ec",
-        "43 imports",
+        "entry point    0x08804150",
+        "47 imports",
     ] {
         assert!(info.contains(line), "no `{line}` in:\n{info}");
     }
     let json: serde_json::Value = serde_json::from_str(&ras_on(&path, &["--json", "info"])).unwrap();
     assert_eq!(json["elf"]["prx"]["name"], "hello");
     assert_eq!(json["elf"]["prx"]["load"], "0x08804000");
-    assert_eq!(json["elf"]["prx"]["relocations"], 3421);
+    assert_eq!(json["elf"]["prx"]["relocations"], 3835);
 
     // Every import by the name its NID stands for, none by the NID itself.
     let imports = ras_on(&path, &["imports"]);

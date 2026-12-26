@@ -28,8 +28,9 @@
 //!   module is the one the run laid out ([`crate::record::GLOBALS`]), and at the promoted level
 //!   when the replayer is told where the run laid them out ([`Replayer::with_recorded`]);
 //!   without that it lies elsewhere, so a function that touches one differs there. The ABI level
-//!   keeps its own elsewhere, and told where the run laid them out it reads a lifted callee's
-//!   float off the recorded x87 stack and leaves that stack out of what it compares;
+//!   keeps its own elsewhere but for the registers a MIPS lift keeps in a global, and told where
+//!   the run laid them out it reads a lifted callee's float off the recorded x87 stack and leaves
+//!   that stack out of what it compares;
 //! - a vector that left by a stop does not say whether its last call stopped or returned: an
 //!   exit is always the call's, a trap is read both ways and replays when one way does;
 //! - the promoted level passes no flag across a call or a return, so the flags of the exit are
@@ -49,6 +50,8 @@
 //! - the record was made over a state, where a callee reads its arguments itself, so a call of a
 //!   lifted function or an import is compared by its callee and its place in the order alone; a
 //!   call through a pointer is compared by the address called;
+//! - the stack pointer a `PlayStation` BIOS call takes past its registers is the replay's frame,
+//!   so it is not compared, nor the arguments the call reads above it;
 //! - the frame is the replay's own, elsewhere than the recorded one, so what a callee wrote into
 //!   the function's frame through a pointer it was handed is not seen by the function;
 //! - what an x86 callee that is no lifted function popped, and the float an x86 import left on
@@ -63,7 +66,10 @@ use anyhow::{Result, anyhow, bail};
 use ra_asm_ir::interp::memory::Access;
 use ra_asm_ir::interp::{Host, Memory, Observer, Region, Stop, Value, Vm, mask};
 use ra_asm_ir::{BlockId, Const, Declaration, FnType, Module, Type};
+use ra_asm_lift::data::DeviceCall;
+use ra_asm_lift::port::SHARED_GLOBALS;
 use ra_asm_lift::raise::abi::{Kind, Signature};
+use ra_asm_lift::raise::prototypes::psx_bios_calls;
 use ra_asm_lift::state::{X87_STACK, X87_TMP, X87_TOP};
 use ra_asm_lift::{Lifted, RaiseLevel, import_of_wrapper};
 use ra_asm_pe::Image;
@@ -340,10 +346,10 @@ impl Laid {
 
     /// Gives the globals of `module` the recorded run laid out the addresses a vector has them
     /// at, and the pages they take from [`GLOBALS`]; none when `module` has none of them. A
-    /// global the raise added stays where the replay lays it out.
-    fn place(&self, module: &mut Module) -> Option<(u64, u64)> {
+    /// global the raise added stays where the replay lays it out, and so does one `keep` refuses.
+    fn place(&self, module: &mut Module, keep: impl Fn(&str) -> bool) -> Option<(u64, u64)> {
         let mut end = None;
-        for g in module.globals.iter_mut().filter(|g| g.address.is_none()) {
+        for g in module.globals.iter_mut().filter(|g| g.address.is_none() && keep(&g.name)) {
             let Some(&(address, last)) = self.globals.get(&g.name) else { continue };
             g.address = Some(address);
             end = end.max(Some(last));
@@ -423,6 +429,14 @@ fn targets(vector: &Vector) -> impl Iterator<Item = u64> + '_ {
     vector.calls.iter().filter(|call| call.callee == RA_CALL && call.args.len() == 2).map(|call| call.args[1])
 }
 
+/// The argument of the runtime function `callee` (from zero) that is its caller's stack pointer:
+/// a `PlayStation` BIOS call's past its registers, where it reads the arguments past `a3`.
+fn stack_argument(callee: &str) -> Option<usize> {
+    let name = callee.strip_prefix("ra_bios_")?;
+    let call = psx_bios_calls().into_iter().find(|call| call.name == name)?;
+    (call.params > call.registers()).then_some(usize::from(call.registers()))
+}
+
 /// The ranges of a replay's machine that are not the program's.
 struct Ranges {
     /// The state a function of the machine or the promoted level runs over.
@@ -473,14 +487,19 @@ impl<'a> Replayer<'a> {
     /// promoted level they lie there, as at the machine level, so a function reads and writes
     /// them where the vector has them. At the ABI level a lifted x86 callee's float is answered
     /// out of the `st(0)` it left, and the bytes of the x87 stack, on which no function of this
-    /// level hands a float, are not what outlives an activation. The machine level is as it was.
+    /// level hands a float, are not what outlives an activation; the registers a MIPS lift keeps in
+    /// a global at every level (the R3000's `gp`, the GTE's, the N64's `cop0`) lie where the vector
+    /// has them, as at the other levels. The machine level is as it was.
     #[must_use]
     pub fn with_recorded(mut self, laid: &Laid) -> Self {
         if let Some(abi) = &mut self.abi {
             let at = |name: &str| laid.globals.get(name).copied();
             abi.x87 = at(X87_STACK).zip(at(X87_TOP)).map(|(stack, top)| X87 { stack, top, scratch: at(X87_TMP) });
+            if self.globals.is_none() {
+                self.globals = laid.place(&mut self.module, |name| SHARED_GLOBALS.contains(&name));
+            }
         } else if self.globals.is_none() {
-            self.globals = laid.place(&mut self.module);
+            self.globals = laid.place(&mut self.module, |_| true);
         }
         self
     }
@@ -622,7 +641,11 @@ impl<'a> Replayer<'a> {
             },
         };
         let fault = |stop: Stop| setup(vector, stop);
-        let (mut vm, ranges) = self.machine(vector)?;
+        let caller = match level {
+            Some((abi, signature)) if signature.variadic => Some(abi.convention.entry_stack_pointer(vector)?),
+            _ => None,
+        };
+        let (mut vm, ranges) = self.machine(vector, caller)?;
         let state = ranges.state.0;
 
         // The entry: the registers into the state, or the arguments the signature reads of them.
@@ -767,8 +790,11 @@ impl<'a> Replayer<'a> {
     }
 
     /// The machine `vector` replays in, with the bytes of its `memory in` loaded: the image, the
-    /// pages of the vector, and a range the vector does not touch for the interpreter.
-    fn machine(&self, vector: &Vector) -> Result<(Vm<'_>, Ranges)> {
+    /// pages of the vector, and a range the vector does not touch for the interpreter. A variadic
+    /// function of the ABI level entered with the stack pointer `caller` copies its caller's
+    /// argument block above it whole, words the vector never read among them: the pages there
+    /// are the program's too, zero but for the vector's bytes.
+    fn machine(&self, vector: &Vector, caller: Option<u64>) -> Result<(Vm<'_>, Ranges)> {
         let fault = |stop: Stop| setup(vector, stop);
         let base = self.image.image_base();
         let mapped = self.image.mapped();
@@ -776,6 +802,15 @@ impl<'a> Replayer<'a> {
         // The bytes of the vector there are the image's, or the globals'.
         let laid: Vec<(u64, u64)> = std::iter::once(image).chain(self.globals).collect();
         let mut taken = pages(vector, &laid);
+        if let Some(sp) = caller {
+            for page in (sp / PAGE..sp / PAGE + 2).map(|page| page * PAGE) {
+                let overlaps = |&(start, end): &(u64, u64)| start < page + PAGE && page < end;
+                if !taken.iter().chain(&laid).any(overlaps) {
+                    taken.push((page, page + PAGE));
+                }
+            }
+            taken.sort_unstable();
+        }
         let mut memory = Memory::new();
         memory.add_region(Region::owned(base, image.1 - base, "image"));
         if let Some((start, end)) = self.globals {
@@ -1079,12 +1114,21 @@ impl Answers<'_> {
     }
 
     /// Compares the arguments of a call with the record's. A function over the state has none
-    /// in a vector, and a pointer into the state is the interpreter's.
+    /// in a vector, and a pointer into the state is the interpreter's. At the ABI level a 32-bit
+    /// function's argument is the low half of the record's register, and the stack pointer a BIOS
+    /// call takes is the replay's frame, not the record's.
     fn check(&mut self, index: usize, call: &Call, ty: &FnType, args: &[Value]) -> Result<(), Stop> {
         let over_state = ty.params == [Type::Ptr] && ty.ret == Type::Void;
         let replayed: Vec<u64> = if over_state { Vec::new() } else { args.iter().map(Value::as_u64).collect() };
+        let (width, stacked) = match self.abi {
+            Some(abi) => (mask(abi.convention.target().bits), stack_argument(&call.callee)),
+            None => (u128::MAX, None),
+        };
         let mut same = replayed.len() == call.args.len();
         for (n, (mine, theirs)) in replayed.iter().zip(&call.args).enumerate() {
+            if stacked == Some(n) {
+                continue;
+            }
             if ty.params.get(n) == Some(&Type::Ptr) {
                 if (self.state.0..self.state.1).contains(mine) {
                     continue;
@@ -1093,7 +1137,7 @@ impl Answers<'_> {
                     return Err(self.differ(Difference::Pointer { index, callee: call.callee.clone(), argument: n + 1 }));
                 }
             }
-            same &= mine == theirs;
+            same &= (u128::from(*mine) & width) == (u128::from(*theirs) & width);
         }
         if same {
             Ok(())
@@ -1132,6 +1176,11 @@ impl Answers<'_> {
                 return Err(self.differ(Difference::Unanswered { index: self.next, callee, register }));
             };
             return Ok(Value::Int(u128::from(pops)));
+        }
+        // The raise named a device register's load or store; the record has it as the memory access
+        // it was.
+        if let Some(access) = DeviceCall::parse(name) {
+            return named_access(vm, vector, &access, args);
         }
         let called = abi.called(name);
         let recorded = vector.calls.get(self.next);
@@ -1194,6 +1243,27 @@ impl Answers<'_> {
             Err(register) => Err(self.differ(Difference::Unanswered { index, callee: call.callee.clone(), register })),
         }
     }
+}
+
+/// A device register's access the raise made a call, as the load or store it was. The call names
+/// the register by its physical address, the record by the address the program used: the mirror
+/// of it, in the uncached or the cached segment, that the vector holds.
+fn named_access(vm: &mut Vm<'_>, vector: &Vector, access: &DeviceCall<'_>, args: &[Value]) -> Result<Value, Stop> {
+    let register = args.first().map_or(0, Value::as_u64);
+    let len = usize::from(access.bits / 8);
+    let held = |address: u64| {
+        let mut runs = vector.memory_in.iter().chain(&vector.memory_out);
+        runs.any(|(start, bytes)| (*start..*start + bytes.len() as u64).contains(&address))
+    };
+    let address = [0, 0xa000_0000, 0x8000_0000].map(|segment| segment | register).into_iter().find(|a| held(*a)).unwrap_or(register);
+    let mut bytes = [0u8; 8];
+    if access.write {
+        bytes = args.get(1).map_or(0, Value::as_u64).to_le_bytes();
+        vm.memory.write(address, &bytes[..len])?;
+        return Ok(Value::Int(0));
+    }
+    vm.memory.read(address, &mut bytes[..len])?;
+    Ok(Value::Int(u128::from(u64::from_le_bytes(bytes))))
 }
 
 impl Host for Answers<'_> {

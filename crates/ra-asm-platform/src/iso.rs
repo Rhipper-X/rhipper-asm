@@ -103,6 +103,44 @@ impl<R: Read + Seek> Iso<R> {
         let extent = self.locate(path)?;
         self.extent(extent)
     }
+
+    /// The files of every directory that open with `magic` and are no longer than `most`, each
+    /// path with its bytes, in the disc's order. What cannot be read is passed over.
+    pub fn files_opening_with(&mut self, magic: &[u8], most: u32) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (path, extent) in self.files() {
+            if (magic.len() as u32..=most).contains(&extent.1)
+                && self.sector(extent.0).is_some_and(|sector| sector.starts_with(magic))
+                && let Some(bytes) = self.extent(extent)
+            {
+                out.push((path, bytes));
+            }
+        }
+        out
+    }
+
+    /// The files of every directory in the disc's order, each path with its first sector and its
+    /// length.
+    pub fn files(&mut self) -> Vec<(String, (u32, u32))> {
+        let mut out = Vec::new();
+        let mut directories = vec![(String::new(), self.root)];
+        let mut n = 0;
+        while let Some((path, extent)) = directories.get(n).cloned() {
+            n += 1;
+            for (name, directory, extent) in self.entries(extent).unwrap_or_default() {
+                let path = if path.is_empty() { name } else { format!("{path}/{name}") };
+                if directory {
+                    // A directory that names one above it is not gone through again.
+                    if directories.iter().all(|(_, seen)| seen.0 != extent.0) {
+                        directories.push((path, extent));
+                    }
+                } else {
+                    out.push((path, extent));
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +192,14 @@ pub(crate) mod tests {
         assert_eq!(iso.locate("DATA/HELLO.TXT"), Some((20, 6)));
         assert_eq!(iso.file("DATA"), None, "a directory is no file");
         assert_eq!(iso.file("NONE.TXT"), None);
+    }
+
+    #[test]
+    fn the_files_that_open_with_a_magic_are_found_in_every_directory() {
+        let mut iso = Iso::open(std::io::Cursor::new(image())).expect("a volume descriptor");
+        assert_eq!(iso.files_opening_with(b"hel", 64), [("DATA/HELLO.TXT".to_owned(), b"hello\n".to_vec())]);
+        assert_eq!(iso.files_opening_with(b"hel", 5), [], "a longer file is none");
+        assert_eq!(iso.files_opening_with(b"PS-X EXE", 64), []);
     }
 
     #[test]

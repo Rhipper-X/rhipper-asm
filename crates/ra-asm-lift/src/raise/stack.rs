@@ -54,6 +54,10 @@ pub struct StackInfo {
     /// or added to a register. A `va_list`, or a pointer to the arguments: the function reads
     /// them through it, not only by their slots.
     pub argument_address_escapes: bool,
+    /// The address of a home slot (o32's `a0` to `a3` words the caller reserves below its stack
+    /// arguments) leaves the stack arithmetic: a variadic function hands on its entry stack
+    /// pointer, as a `printf` stub does to the BIOS, which reads the fifth argument 16 bytes above.
+    pub home_address_escapes: bool,
     /// The function stores into a stack argument's slot: a parameter changed in place, or a dead
     /// parameter's slot reused for a local (MSVC does, and takes its address), not a `va_list`.
     pub argument_area_written: bool,
@@ -271,17 +275,25 @@ fn analyze_with(
             let mut sp_moves: Vec<(Option<u64>, Option<i64>)> = Vec::new();
             for (ii, i) in f.blocks[bi].instrs.iter().enumerate() {
                 let first = target.first_stack_arg();
-                let symbolic_arg = |o: &Operand| matches!(o, Operand::Local(v) if symbolic.get(v).is_some_and(|&k| k >= first));
-                let escapes = match &i.inst {
-                    Inst::Store { ptr, value, .. } => !matches!(ptr, Operand::Local(p) if pointers.contains_key(p)) && symbolic_arg(value),
-                    Inst::Bin { op: BinOp::Add | BinOp::Sub, lhs, rhs, .. } => {
-                        matches!((lhs, rhs), (Operand::Local(_), Operand::Local(_))) && (symbolic_arg(lhs) || symbolic_arg(rhs))
+                let escapes = |at: &dyn Fn(i64) -> bool| {
+                    let symbolic_arg = |o: &Operand| matches!(o, Operand::Local(v) if symbolic.get(v).is_some_and(|&k| at(k)));
+                    match &i.inst {
+                        Inst::Store { ptr, value, .. } => {
+                            !matches!(ptr, Operand::Local(p) if pointers.contains_key(p)) && symbolic_arg(value)
+                        }
+                        Inst::Bin { op: BinOp::Add | BinOp::Sub, lhs, rhs, .. } => {
+                            matches!((lhs, rhs), (Operand::Local(_), Operand::Local(_))) && (symbolic_arg(lhs) || symbolic_arg(rhs))
+                        }
+                        Inst::Load { .. } | Inst::Cast { .. } | Inst::ICmp { .. } | Inst::Bin { .. } => false,
+                        other => other.uses().iter().any(|v| symbolic.get(v).is_some_and(|&k| at(k))),
                     }
-                    Inst::Load { .. } | Inst::Cast { .. } | Inst::ICmp { .. } | Inst::Bin { .. } => false,
-                    other => other.uses().iter().any(|v| symbolic.get(v).is_some_and(|&k| k >= first)),
                 };
-                if escapes {
+                if escapes(&|k| k >= first) {
                     info.argument_address_escapes = true;
+                }
+                let pushed = target.pushed_return();
+                if pushed < first && escapes(&|k| (pushed..first).contains(&k)) {
+                    info.home_address_escapes = true;
                 }
                 match &i.inst {
                     // A register read: symbolic when the register holds a stack offset. A frame
@@ -681,8 +693,11 @@ fn analyze_with(
     // it popped what its callee says) still pops what its own instruction says: the `N` of
     // `ret N`. Without it a method that calls a virtual function with an argument and ends in
     // `ret 8` popped nothing by its signature, its universal entry point recorded nothing
-    // popped, and the caller that asked what it popped read its own locals eight bytes off.
-    if !target.is_64() {
+    // popped, and the caller that asked what it popped read its own locals eight bytes off. A
+    // return that pops no return address (ARM's, MIPS's) pops none of its caller's arguments
+    // either: what moves the stack pointer with it (the `addiu sp` in the delay slot of `jr ra`)
+    // is the function's own frame.
+    if !target.is_64() && pushed != 0 {
         for (bi, block) in f.blocks.iter().enumerate() {
             let unwinding = block.name.starts_with("eh.") && !block.name.starts_with("eh.ok.");
             if matches!(block.terminator, Terminator::Ret(_))

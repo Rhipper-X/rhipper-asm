@@ -1,0 +1,45 @@
+about = "Chocolate Quake 2.1.0 (GPL-3.0), with the free data of LibreQuake 0.09"
+
+[[source]]
+git = "https://github.com/Henrique194/chocolate-quake"
+rev = "8ee22175e3a5613e94ad2f9776aadc428b948cf3" # chocolate-quake-2.1.0
+into = "src"
+
+# MSVC has no arithmetic on a `void*`, which GCC and clang take as a byte pointer's.
+[[source.edit]]
+file = "src/common/src/com_sizebuf.c"
+from = "dest = SZ_GetSpace(buf, len - 1) - 1;"
+to = "dest = (char*) SZ_GetSpace(buf, len - 1) - 1;"
+
+[[data]]
+url = "https://github.com/lavenderdotpet/LibreQuake/releases/download/v0.09-beta/lite.zip"
+sha256 = "428e736b2f01d953e09a08c60bee975bdc4a0ac2219e97fa095c8af41754da83"
+into = "data"
+
+[vcpkg]
+rev = "9eec002df1cd109f8f104cd966a763daf9751489" # 2026.10.16
+packages = ["sdl2", "sdl2-net", "libogg", "libvorbis", "libmad", "libflac"]
+reference = "x86-windows"
+port = "x64-windows"
+
+[reference]
+source = "src"
+arch = "Win32"
+config = "RelWithDebInfo"
+target = "chocolate-quake"
+
+[reference.options]
+# The linker's thunks of an incremental link stand between a call and its function.
+CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO = "/debug /INCREMENTAL:NO"
+
+[port]
+name = "ChocolateQuake"
+exe = "{dir}/reference/src/RelWithDebInfo/chocolate-quake.exe"
+
+[port.build]
+dlls = ["{dir}/dlls/x64-windows/bin"]
+
+[port.run]
+# Without the music: ras has no prototypes yet for the FLAC and Vorbis calls that play it, and the
+# port crashes in them.
+args = ["-basedir", "{dir}/data/lite", "-window", "-nocdaudio"]

@@ -211,13 +211,15 @@ pub fn psx_return_type() -> FnType {
 /// contexts), so the frames of the run are left as they stand and the processor goes on there.
 pub const PSX_JUMP: &str = "ra_psx_jump";
 
-/// `ra_psx_status(state)`: the status register of coprocessor 0 was written. The run reads what
-/// the write changes for the machine: the data cache cut off from the memory, in which the
-/// stores that flush it reach no memory, and an interrupt the write lets through.
+/// `ra_psx_status()`: the status register of coprocessor 0 was written. The run reads what the
+/// write changes for the machine: the data cache cut off from the memory, in which the stores
+/// that flush it reach no memory, and an interrupt the write lets through. The register is in
+/// the [`N64_COP0`] global, so the call takes no state, which a function at the ABI level has
+/// none of.
 pub const PSX_STATUS: &str = "ra_psx_status";
 
 pub fn psx_status_type() -> FnType {
-    FnType::new(Type::Void, vec![Type::Ptr])
+    FnType::new(Type::Void, Vec::new())
 }
 
 /// The VR4300's coprocessor 0 registers, register `n` in the `n`th 64-bit slot: a global of the
@@ -1128,6 +1130,13 @@ impl Machine<'_> {
     pub fn load(&mut self, block: BlockId, ty: Type, address: impl Into<Operand>, hint: &str) -> ValueId {
         let p = self.ptr(block, address, &format!("{hint}.p"));
         self.b.value(block, ra_asm_ir::Inst::Load { ty, ptr: p.into(), align: 1, volatile: false }, hint)
+    }
+
+    /// A load of the word a merging load (`lwl`, `lwr`) keeps part of: volatile, the bus access of
+    /// its instruction alone, which a console's clock times by the part the bus fetches.
+    pub fn load_part(&mut self, block: BlockId, ty: Type, address: impl Into<Operand>, hint: &str) -> ValueId {
+        let p = self.ptr(block, address, &format!("{hint}.p"));
+        self.b.value(block, ra_asm_ir::Inst::Load { ty, ptr: p.into(), align: 1, volatile: true }, hint)
     }
 
     /// A store to machine memory, unaligned like [`Self::load`].

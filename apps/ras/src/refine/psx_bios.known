@@ -1,0 +1,401 @@
+# What is known of the PlayStation's BIOS (the kernel of 1995 on): the structures of its tables as
+# the public descriptions of the hardware have them, and its functions by their entries in the
+# tables A0, B0 and C0.
+
+enum EvStatus 0 EvStFREE 0x1000 EvStDISABLED 0x2000 EvStENABLED 0x4000 EvStREADY
+enum EvMode 0x1000 EvMdCALL 0x2000 EvMdMARK
+enum EvSpec 0x1 EvSpCOUNT 0x2 EvSpINTERRUPT 0x4 EvSpIOEND 0x8 EvSpDMAEND 0x10 EvSpACK 0x20 EvSpCOMPLETE 0x40 EvSpDATAREADY 0x80 EvSpDATAEND 0x100 EvSpTIMEOUT 0x200 EvSpUNKNOWN 0x400 EvSpBUFFEREND 0x800 EvSpBUFFERDRQ 0x1000 EvSpTRAP 0x2000 EvSpNEW 0x4000 EvSpSYSCALL 0x8000 EvSpERROR 0x301 EvSpEDOM 0x302 EvSpERANGE
+enum TcbStatus 0x1000 TcbStFREE 0x4000 TcbStACTIVE
+enum Errno 0 ENONE 1 EPERM 2 ENOENT 6 ENXIO 9 EBADF 16 EBUSY 19 ENODEV 22 EINVAL 24 EMFILE
+
+struct EvCB event 28
+  0 u32 class
+  4 u32:EvStatus status
+  8 u32:EvSpec spec
+  12 u32:EvMode mode
+  16 u32 (*)(void) handler
+
+struct TCB thread 192
+  0 u32:TcbStatus status
+  4 u32 mode
+  8 u32[32] regs
+  136 u32 epc
+  140 u32 hi
+  144 u32 lo
+  148 u32 sr
+  152 u32 cause
+
+struct SIO sio 16
+  0 u8 data
+  4 u16 status
+  8 u16 mode
+  10 u16 control
+  14 u16 baud
+
+struct IRQ irq 8
+  0 u32 stat
+  4 u32 mask
+
+struct RCnt counter 16
+  0 u16 value
+  4 u16 mode
+  8 u16 target
+
+struct PCB process 4
+  0 TCB* thread
+
+struct IntRP handler 16
+  0 IntRP* next
+  4 u32 second
+  8 u32 first
+
+struct IntChain chain 8
+  0 IntRP* first
+
+struct DCB device 80
+  0 u32 name
+  4 u32 flags
+  8 u32 block_size
+  12 u32 description
+  16 u32 (*)(void) init
+  20 u32 (*)(FCB *, u32, u32) open
+  24 u32 (*)(FCB *, u32) in_out
+  28 u32 (*)(FCB *) close
+  32 u32 (*)(FCB *, u32, u32) ioctl
+  36 u32 (*)(FCB *, u32, u32) read
+  40 u32 (*)(FCB *, u32, u32) write
+  44 u32 (*)(FCB *, u32) erase
+  48 u32 (*)(FCB *, u32) undelete
+  52 u32 (*)(FCB *, u32, u32) firstfile
+  56 u32 (*)(FCB *, u32) nextfile
+  60 u32 (*)(FCB *, u32) format
+  64 u32 (*)(FCB *, u32) chdir
+  68 u32 (*)(FCB *, u32, FCB *, u32) rename
+  72 u32 (*)(void) remove
+  76 u32 (*)(FCB *, u32) testdevice
+
+struct FCB file 44
+  0 u32 mode
+  4 u32 unit
+  8 u32 address
+  12 u32 length
+  16 u32 position
+  20 u32 flags
+  24 u32:Errno error
+  28 DCB* device
+  32 u32 size
+  36 u32 block
+  40 u32 number
+
+struct EXEC program 60
+  0 u32 pc
+  4 u32 gp
+  8 u32 text
+  12 u32 text_size
+  16 u32 data
+  20 u32 data_size
+  24 u32 bss
+  28 u32 bss_size
+  32 u32 stack
+  36 u32 stack_size
+  40 u32 saved_sp
+  44 u32 saved_fp
+  48 u32 saved_gp
+  52 u32 saved_ra
+  56 u32 saved_s0
+
+# The table of tables at 0x100, which the kernel reads past the cache.
+global 0xa0000100 IntChain* int_chains
+global 0xa0000104 u32 int_chains_size
+global 0xa0000108 PCB* processes
+global 0xa000010c u32 processes_size
+global 0xa0000110 TCB* threads
+global 0xa0000114 u32 threads_size
+global 0xa0000120 EvCB* events
+global 0xa0000124 u32 events_size
+global 0xa0000140 FCB* files
+global 0xa0000144 u32 files_size
+global 0xa0000150 DCB* devices
+global 0xa0000154 u32 devices_size
+global 0x8640 u32:Errno last_error
+global 0x8648 FCB[16] file_table
+
+# The kernel's own variables.
+global 0x6d30 u32 heap_ready
+global 0x6d40 IRQ* irq_registers
+global 0x6d44 RCnt* counters
+global 0x6d48 u32[4] counter_irqs
+global 0x6d58 IntRP[4] counter_handlers
+global 0x6d98 IntRP fault_handler
+global 0x6ee0 DCB[10] device_table
+global 0x7200 u32 devices_max
+global 0x7258 SIO* sio_registers
+global 0x725c IRQ* sio_irq_registers
+global 0x7264 u8 card_slot
+global 0x72f0 u32 fast_copy_done
+global 0x7460 u32 heap_end
+global 0x7464 u32 heap_grow_by
+global 0x7468 u32 heap_limit
+global 0x7480 FCB* search_file
+global 0x74a0 u32 sio_select
+global 0x74a4 u32 card_position
+global 0x74a8 IntRP pad_card_handler
+global 0x74b8 u32 pads_on
+global 0x74bc u32 cards_on
+global 0x74c0 u32 card_is_new
+global 0x74c4 u32 old_pad_buttons
+global 0x74c8 u32[2] pad_buffers
+global 0x74d0 u32[2] pad_outputs
+global 0x74d8 u32[2] pad_buffer_sizes
+global 0x74e0 u32[2] pad_output_sizes
+global 0x7500 u32[2] card_ports
+global 0x7508 u32[2] card_sectors
+global 0x7514 u32 card_step
+global 0x751c u32 card_last_slot
+global 0x7520 u32 card_failed
+global 0x7528 u32[2] card_steps
+global 0x7540 IntRP card_handler
+global 0x7550 u32[2] card_buffers
+global 0x755a u8 card_busy
+global 0x7560 u32[2] card_checksums
+global 0x7568 u8[2] card_states
+global 0x756c u32 card_flag
+global 0x7570 u8[34] old_pad_first
+global 0x7598 u8[34] old_pad_second
+global 0x75c0 u32 fast_copy_state
+global 0x75c4 u32 fast_copy_buffer
+global 0x75c8 u32 fast_copy_card_state
+global 0x75cc u32 fast_copy_checksum
+global 0x75d0 u32 exception_exit
+global 0x85f8 u32 heap_first
+global 0x85fc u32 heap_at
+global 0x8600 u32[4] counter_irq_acks
+global 0x8610 u32[11] irq_acks
+global 0x863c u32 bus_scratch
+global 0x8644 u32 card_find_mode
+global 0x8908 u32 tty_kind
+global 0x890c u32 tty_device
+global 0x8910 u32 tty_column
+global 0x8914 u32 pad_irq_ack
+
+# The interrupt controller and the timers.
+global 0x1f801070 u32 I_STAT
+global 0x1f801074 u32 I_MASK
+global 0x1f802041 u8 POST
+global 0x1f801810 u32 GP0
+global 0x1f801814 u32 GP1
+global 0x1f8010f0 u32 DPCR
+global 0x1f8010f4 u32 DICR
+
+function SysEnqIntRP u32 (u32 priority, IntRP* handler)
+function SysDeqIntRP u32 (u32 priority, IntRP* handler)
+function DeliverEvent u32 (u32 class, u32:EvSpec spec, u32 a2, u32 a3)
+function UnDeliverEvent u32 (u32 class, u32:EvSpec spec)
+function OpenEvent u32 (u32 class, u32:EvSpec spec, u32:EvMode mode, u32 handler)
+function CloseEvent u32 (u32 handle)
+function WaitEvent u32 (u32 handle)
+function TestEvent u32 (u32 handle)
+function EnableEvent u32 (u32 handle)
+function DisableEvent u32 (u32 handle)
+function OpenTh u32 (u32 pc, u32 sp, u32 gp)
+function CloseTh u32 (u32 handle)
+function ChangeTh u32 (u32 handle)
+function SetRCnt u32 (u32 counter, u32 target, u32 mode)
+function GetRCnt u32 (u32 counter)
+function StartRCnt u32 (u32 counter)
+function StopRCnt u32 (u32 counter)
+function ResetRCnt u32 (u32 counter)
+function ChangeClearRCnt u32 (u32 counter, u32 clear)
+function ChangeClearPad u32 (u32 clear)
+function SysInitMemory void (u32 start, u32 size)
+function alloc_kernel_memory u32 (u32 size)
+function free_kernel_memory void (u32 block)
+function FileOpen u32 (u32 name, u32 mode, u32 a2, u32 a3)
+function FileSeek u32 (u32 fd, u32 offset, u32 whence)
+function FileRead u32 (u32 fd, u32 to, u32 length)
+function FileWrite u32 (u32 fd, u32 from, u32 length)
+function FileClose u32 (u32 fd)
+function FileIoctl u32 (u32 fd, u32 command, u32 argument)
+function FileIsatty u32 (u32 fd)
+function FileGetc u32 (u32 fd)
+function FilePutc u32 (u32 c, u32 fd)
+function exit void (u32 code)
+function find_free_file FCB* (u32 a0, u32 a1, u32 a2, u32 a3)
+function file_of FCB* (u32 fd)
+function std_out_putchar u32 (u32 c)
+function std_out_puts u32 (u32 text)
+function std_in_gets u32 (u32 to)
+function AddDevice u32 (DCB* device)
+function RemoveDevice u32 (u32 name)
+function _card_read u32 (u32 port, u32 sector, u32 to)
+function _card_write u32 (u32 port, u32 sector, u32 from)
+function _card_info_subfunc u32 (u32 port)
+function _card_status u32 (u32 slot)
+function _card_wait u32 (u32 slot)
+function InitCard u32 (u32 with_pads)
+function InitPad u32 (u32 first, u32 first_size, u32 second, u32 second_size)
+function Krom2RawAdd u32 (u32 code)
+function Krom2Offset u32 (u32 code)
+
+function parse_path u32 (u32 path, DCB** device, u32* unit, u32 a3)
+function find_device DCB* (u32 name, u32 unused, u32 a2, u32 a3)
+
+rename F_80001030 grow_heap
+rename F_80002114 copy_bytes
+rename F_80002150 clear_bytes
+rename F_800027a0 settle_bus
+rename F_80003060 find_free_file
+rename F_800030c8 file_of
+rename F_80003108 find_device
+rename F_800031e8 parse_path
+rename F_80004360 set_post
+rename F_800043e8 reset_sio
+rename F_8000445c sio_delay
+rename F_80004498 read_pad
+rename F_800049bc pad_card_irq
+rename F_80004a4c is_pad_card_irq
+rename F_80004a94 set_pad_card_irq
+rename F_80004b70 set_pad_output
+rename F_80004c54 enable_pads
+rename F_80004c64 disable_pads
+rename F_80004d4c swap_card_flag
+rename F_80004d6c card_irq
+rename F_80004f90 is_card_irq
+rename F_80005000 start_card
+rename F_800051f4 card_write_step
+rename F_80005688 card_read_step
+rename F_80005b64 card_info_step
+rename F_80006380 end_fast_copy
+rename F_80006390 begin_fast_copy
+rename F_800063bc install_fast_copy
+rename F_800063f8 is_fast_copy_done
+rename F_80006b80 kernel_EnterCriticalSection
+rename F_80006b90 kernel_ExitCriticalSection
+
+source table.c 0x80000500 0x80000c7f
+source exception.c 0x80000c80 0x8000102f
+source memory.c 0x80001030 0x8000141f
+source interrupt.c 0x80001420 0x80001507
+source timer.c 0x80001508 0x800019ff
+source syscall.c 0x80001a00 0x80001b43
+source event.c 0x80001b44 0x80001f87
+source thread.c 0x80001f88 0x80002457
+source fault.c 0x80002458 0x8000278b
+source device.c 0x8000278c 0x80002957
+source file.c 0x80002958 0x80003e7f
+source tty.c 0x80003e80 0x800043cf
+source pad.c 0x800043d0 0x80005da7
+source card.c 0x80005da8 0x800065df
+source font.c 0x800065e0 0x80006a6f
+source stubs.c 0x80006a70 0x80006fff
+
+# The ROM, by the numbers its functions have in the table of calls.
+rename F_bfc008a0 parse_config
+rename F_bfc00944 config_number
+rename F_bfc00b7c config_boot
+rename F_bfc00da0 format
+rename F_bfc0227c longjmp
+rename F_bfc02324 strtod
+rename F_bfc02590 atof
+rename F_bfc02b10 atob
+rename F_bfc02d20 lsearch
+rename F_bfc02dac bsearch
+rename F_bfc03098 qsort
+rename F_bfc039b0 LoadExeHeader
+rename F_bfc03a18 LoadExeFile
+rename F_bfc03aa4 LoadAndExecute
+rename F_bfc03d80 GPU_dw
+rename F_bfc03ea0 gpu_send_dma
+rename F_bfc03f8c SendGP1Command
+rename F_bfc03fe0 GPU_cwp
+rename F_bfc0403c gpu_send_list
+rename F_bfc040ec gpu_abort_dma
+rename F_bfc04120 GetGPUStatus
+rename F_bfc04138 gpu_sync
+rename F_bfc04260 gpu_timeout
+rename F_bfc042a0 init_vectors
+rename F_bfc04678 setup_events
+rename F_bfc0472c setup_threads
+rename F_bfc04850 EnqueueCdIntr
+rename F_bfc048d0 DequeueCdIntr
+rename F_bfc04910 cd_init
+rename F_bfc04aa0 CdGetErrorCode
+rename F_bfc04abc CdAsyncSeekL
+rename F_bfc04bc4 CdAsyncGetStatus
+rename F_bfc04c38 CdAsyncReadSector
+rename F_bfc04d50 CdAsyncSetMode
+rename F_bfc04dec cd_io_irq
+rename F_bfc04fbc cd_dma_irq
+rename F_bfc0506c is_cd_io_irq
+rename F_bfc050a4 is_cd_dma_irq
+rename F_bfc050dc SetCdromIrqAutoAbort
+rename F_bfc06728 GetConf
+rename F_bfc06750 SetConf
+rename F_bfc06784 boot_disc
+rename F_bfc067e8 boot
+rename F_bfc06ca4 WarmBoot
+rename F_bfc06f28 setup_kernel
+rename F_bfc07148 run_pio_shell
+rename F_bfc07410 iso_read_volume
+rename F_bfc078a4 dev_cd_open
+rename F_bfc079f8 dev_cd_close
+rename F_bfc07a04 dev_cd_read
+rename F_bfc07b88 CdGetLbn
+rename F_bfc07c1c CdReadSector
+rename F_bfc07f28 CdGetStatus
+rename F_bfc08098 dev_cd_nextfile
+rename F_bfc081fc dev_cd_firstfile
+rename F_bfc08354 dev_cd_chdir
+rename F_bfc085b0 AddCDROMDevice
+rename F_bfc086b0 AddDummyTtyDevice
+rename F_bfc0996c dev_card_open
+rename F_bfc09cdc dev_card_close
+rename F_bfc09d3c dev_card_read
+rename F_bfc0a080 dev_card_write
+rename F_bfc0a4b4 dev_card_nextfile
+rename F_bfc0a5e4 dev_card_firstfile
+rename F_bfc0a8bc dev_card_erase
+rename F_bfc0ab60 dev_card_rename
+rename F_bfc0ad08 dev_card_undelete
+rename F_bfc0b0c4 dev_card_clear_error
+rename F_bfc0b0d0 dev_card_format
+rename F_bfc0c1fc AddMemCardDevice
+rename F_bfc0c220 card_callback_0
+rename F_bfc0c248 card_callback_1
+rename F_bfc0c270 card_callback_2
+rename F_bfc0c298 card_callback_3
+rename F_bfc0c2c0 card_callback_4
+rename F_bfc0c890 dev_tty_init
+rename F_bfc0c9cc dev_tty_open
+rename F_bfc0cab4 dev_tty_in_out
+rename F_bfc0cc68 dev_tty_ioctl
+rename F_bfc0d4cc AddDuartTtyDevice
+
+source rom_config.c 0xbfc00000 0xbfc00d9f
+source rom_printf.c 0xbfc00da0 0xbfc01a8f
+source rom_libc.c 0xbfc01a90 0xbfc0398f
+source rom_load.c 0xbfc03990 0xbfc03d7f
+source rom_gpu.c 0xbfc03d80 0xbfc0429f
+source rom_setup.c 0xbfc042a0 0xbfc0484f
+source rom_cdrom.c 0xbfc04850 0xbfc0667f
+source rom_boot.c 0xbfc06680 0xbfc0719f
+source rom_iso9660.c 0xbfc071a0 0xbfc0871f
+source rom_card_files.c 0xbfc08720 0xbfc0c88f
+source rom_duart.c 0xbfc0c890 0xbfc0d4ef
+source rom_system.c 0xbfc0d4f0 0xbfc1ffff
+source menu_main.c 0x80030000 0x800323b7
+source menu_cd_player.c 0x800323b8 0x800394af
+source menu_cards.c 0x800394b0 0x8003d38f
+source menu_screen.c 0x8003d390 0x8003d92b
+source menu_cursor.c 0x8003d92c 0x8003ec0f
+source menu_disc.c 0x8003ec10 0x8003f90f
+source menu_sounds.c 0x8003f910 0x8004048f
+source menu_logo.c 0x80040490 0x800424df
+source menu_unpack.c 0x800424e0 0x80043eff
+source menu_sprites.c 0x80043f00 0x80047cc3
+source menu_3d.c 0x80047cc4 0x8004ed1b
+source lib_gpu.c 0x8004ed1c 0x800522bf
+source lib_sound.c 0x800522c0 0x80056e7f
+source lib_cd.c 0x80056e80 0x80059c7f
+source lib_system.c 0x80059c80 0x8005a85f
+source menu_calls.c 0x8005a860 0x8005ffff

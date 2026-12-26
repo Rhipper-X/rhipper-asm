@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn the_controller_reads_the_host_s_pad() {
-        let pressed = pad::State { buttons: pad::CROSS | pad::L1 | pad::R1 | pad::L2, sticks: [0x80, 0x80, 0x10, 0xf0] };
+        let pressed = pad::State { buttons: pad::CROSS | pad::L1 | pad::R1 | pad::L2, sticks: [0x80, 0x80, 0x10, 0xf0], mode: false };
         let capture = Capture::new().press(0, 0, pressed);
         let (mut psp, mut ram) = (Psp::new(Host::headless(&capture)), Ram::new(0x1000, 0x100));
         assert_eq!(value(&mut psp, &mut ram, "sceCtrlSetSamplingMode", &[1]), 0);

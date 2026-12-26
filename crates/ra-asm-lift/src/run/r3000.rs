@@ -19,13 +19,22 @@
 //! the exception was taken. Its interrupts are the level of the console's interrupt line, looked
 //! at between two instructions.
 
-use ra_asm_ir::Type;
 use ra_asm_ir::interp::memory::UNMAPPED;
 use ra_asm_ir::interp::{Stop, Symbol, Value, Vm};
+
+use ra_asm_platform::psx::boot;
 
 use super::host::Runtime;
 use crate::raise::prototypes::{PSX_SETJMP, psx_bios, psx_syscall};
 use crate::state::{MIPS_HI, MIPS_LO, N64_COP0, PSX_GP, PSX_GTE};
+
+/// The programs earlier runs recorded and `lifted` has not are compiled as the run starts.
+pub(super) fn resume(lifted: &crate::Lifted) {
+    loaded::resume(lifted);
+}
+
+/// What is known of addresses of the program's code, which a call looks up.
+type Addresses<T> = std::collections::HashMap<u64, T, std::hash::BuildHasherDefault<ra_asm_ir::interp::memory::Spread>>;
 
 /// What ends the run of an exception's handler from inside a lifted function it called: the
 /// jump back to where the exception was taken, as a fault the exception's own frame reads.
@@ -55,23 +64,56 @@ const BUS_DATA: u32 = 7;
 const SYSCALL: u32 = 8;
 const BREAK: u32 = 9;
 const RESERVED: u32 = 10;
+const UNUSABLE: u32 = 11;
 const OVERFLOW: u32 = 12;
+/// The cause register's field of the coprocessor an unusable one's exception names: an exception
+/// code carries it in the same bits.
+const UNIT: u32 = 0x3000_0000;
+/// The bits of an exception code that are the code itself.
+const CODE: u32 = 0x1f;
+/// The RAM's exception vector, and the words of it a kernel puts there: a jump to its handler
+/// built in a register, and the jump's slot.
+const VECTOR: u32 = 0x8000_0080;
+const VECTOR_WORDS: usize = 4;
+
+/// An exception being handled: the addresses its handler returns to when the code it was taken
+/// in goes on (the instruction it was taken at, the one after it, or both, by what that code can
+/// go on from), and the stack pointer that code had. Threads that wait at one instruction of a
+/// kernel's leave the same address, and only their stacks tell a handler's return to the one
+/// from its switch to another.
+#[derive(Clone, Copy)]
+struct Taken {
+    returns: [Option<u32>; 2],
+    sp: u32,
+}
+
+impl Taken {
+    /// Whether a jump to `target` with the stack pointer `sp` goes back to the code.
+    fn goes_on(self, target: u32, sp: u32) -> bool {
+        self.sp == sp && self.returns.contains(&Some(target))
+    }
+}
 
 /// What a run keeps of the processor beside the `%State`.
 pub(super) struct Processor {
     /// The program is the console's own kernel: exceptions are taken, nothing is answered.
     pub(super) kernel: bool,
-    /// The exceptions being handled, innermost last: the addresses each one's handler returns
-    /// to when the code the exception was taken in goes on (the instruction it was taken at,
-    /// the one after it, or both, by what that code can go on from).
-    exceptions: Vec<[Option<u32>; 2]>,
+    /// The exceptions being handled, innermost last.
+    exceptions: Vec<Taken>,
     /// Where the handler that last returned through a lifted function went.
     returned: u32,
     /// The program a ROM is beside was entered in the shell's stead.
     booted: bool,
-    /// For each run of code the program copies into RAM ([`crate::Resident`]): the watch of its
-    /// range, and the functions whose bytes the RAM was found to hold since the last write there.
-    resident: Vec<(usize, std::collections::HashSet<u64>)>,
+    /// For each run of code the program copies into RAM ([`crate::Resident`]): which of its
+    /// functions the RAM holds.
+    resident: Vec<Held>,
+    /// The programs compiled while the run ran ([`loaded::Program`]), after the lift's own in
+    /// `resident`; one compiled a few functions at a time is one of them, which grows.
+    late: Vec<&'static crate::Resident>,
+    /// Whether an address is inside a function of the resident program of a tag, past its entry.
+    inside: std::collections::HashMap<(u64, u64), bool>,
+    /// Whether any resident program has an address inside a function, or goes on there.
+    landings: Addresses<bool>,
     /// The calls and jumps of lifted code through the run that are open, innermost last: each
     /// one's target and the block it was made from.
     nest: Vec<(u32, u32)>,
@@ -85,6 +127,9 @@ pub(super) struct Processor {
     cop0: u64,
     gp: Option<u64>,
     gte: u64,
+    /// The words at the RAM's vector as the run began, which the answered kernel leaves there:
+    /// a program that writes others there has its own handler at the vector.
+    vector: [u32; VECTOR_WORDS],
 }
 
 impl Processor {
@@ -93,19 +138,93 @@ impl Processor {
         // The processor's identity, as a program reads it.
         vm.memory.write_u64(cop0 + 15 * 8, 2).ok()?;
         let gte = vm.symbol(PSX_GTE)?;
+        let vector = std::array::from_fn(|n| fetch(vm, VECTOR + 4 * n as u32).unwrap_or(0));
+        loaded::begin();
         Some(Self {
             kernel,
             exceptions: Vec::new(),
             returned: 0,
             booted: false,
             resident: Vec::new(),
+            late: Vec::new(),
+            inside: std::collections::HashMap::new(),
+            landings: Addresses::default(),
             nest: Vec::new(),
             left_by_rfe: false,
             isolated: None,
             cop0,
             gp: vm.symbol(PSX_GP),
             gte,
+            vector,
         })
+    }
+}
+
+/// The functions of a run of code the program copied into RAM ([`crate::Resident`]) whose bytes
+/// the RAM was looked at for, each with whether it holds them and kept until a write lands in its
+/// own instructions (one another program was loaded over is asked about as often as one that is
+/// there): a program that patches one function of a kernel leaves the others lifted, and the patched one is lifted
+/// again once its bytes are back.
+struct Held {
+    /// The watch of the range the program's functions lie in.
+    watch: usize,
+    functions: Addresses<bool>,
+    /// The first address of the range, and a bit for each word of it that is an instruction of a
+    /// function: a kernel writes its own variables, which lie among its functions, all the time.
+    start: u64,
+    code: Vec<u64>,
+}
+
+impl Held {
+    fn new(memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident) -> Self {
+        let watch = memory.watch(0, 0);
+        Self::of(memory, watch, part)
+    }
+
+    /// The same for `part` with more functions than it had.
+    fn grew(&mut self, memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident) {
+        *self = Self::of(memory, self.watch, part);
+    }
+
+    fn of(memory: &mut ra_asm_ir::interp::Memory, watch: usize, part: &crate::Resident) -> Self {
+        let (start, len) = part.code();
+        memory.watch_again(watch, start, len);
+        let mut code = vec![0u64; (len / 4) as usize / 64 + 1];
+        for &(from, to) in part.functions.values().flatten() {
+            for word in (from - start) / 4..(to - start).div_ceil(4) {
+                if let Some(bits) = code.get_mut(word as usize / 64) {
+                    *bits |= 1 << (word % 64);
+                }
+            }
+        }
+        Self { watch, functions: Addresses::default(), start, code }
+    }
+
+    /// Whether an instruction of a function lies in the bytes from `from` to `to`.
+    fn is_code(&self, from: u64, to: u64) -> bool {
+        let first = (from.saturating_sub(self.start) / 4) as usize;
+        let last = (to.saturating_sub(self.start).div_ceil(4) as usize).min(self.code.len() * 64);
+        if first >= last {
+            return false;
+        }
+        // Sixty-four words at a time: many writes are told of as one span over them all.
+        let (low, high) = (first / 64, (last - 1) / 64);
+        self.code[low..=high].iter().enumerate().any(|(n, &bits)| {
+            let from_first = if n == 0 { !0 << (first % 64) } else { !0 };
+            let to_last = if low + n == high { !0 >> (63 - (last - 1) % 64) } else { !0 };
+            bits & from_first & to_last != 0
+        })
+    }
+
+    /// Whether the RAM holds the bytes the function of `part` at `at` was lifted from.
+    fn holds(&mut self, memory: &mut ra_asm_ir::interp::Memory, part: &crate::Resident, at: u64) -> bool {
+        for (from, to) in memory.take_writes(self.watch) {
+            if !self.is_code(from, to) {
+                continue;
+            }
+            self.functions.retain(|&entry, _| !part.touches(entry, from, to));
+        }
+        *self.functions.entry(at).or_insert_with(|| part.holds(at, |start, len| memory.read_vec(start, len).ok()))
     }
 }
 
@@ -115,19 +234,146 @@ pub mod stats {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    static RUNS: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
+    /// Why the processor ran the code at an address and no compiled function did.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Why {
+        /// Code the program put in RAM as it ran, which no program the port was made with has
+        /// there.
+        Loaded,
+        /// A lifted function the program wrote over: its entry, or code of it whose bytes are
+        /// no longer the ones it was lifted from.
+        Patched,
+        /// The middle of a lifted function, where a jump or a return came in.
+        Middle,
+        /// Code of a program the port was made with that no lifted function starts or holds.
+        Unfound,
+        /// A lifted function as it was lifted, which the processor ran all the same: the code an
+        /// exception's handler runs from, which the processor takes wherever it lies.
+        Taken,
+    }
 
-    fn on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("RA_RUN_STATS").is_some())
+    impl Why {
+        pub fn name(self) -> &'static str {
+            match self {
+                Why::Loaded => "loaded at run time",
+                Why::Patched => "patched",
+                Why::Middle => "entered in the middle",
+                Why::Unfound => "never found",
+                Why::Taken => "an exception's, compiled",
+            }
+        }
+    }
+
+    /// A program the port was made with that lies at an address, as the RAM has it there.
+    pub struct There<'a> {
+        pub part: &'a crate::Resident,
+        /// The RAM holds the bytes the function starting there was lifted from (and holds no
+        /// function's bytes to check where none starts).
+        pub holds: bool,
+        /// The RAM's word at the address is the program's.
+        pub same: bool,
+    }
+
+    /// Why the code at `at` (the address it was lifted at) was the processor's, by the programs
+    /// the port was made with that lie there and, where none does, `image`: whether a lifted
+    /// function of the image starts at `at`, when the image's code holds it. The image keeps no
+    /// ranges of its functions, so an address in it no function starts at is never found.
+    pub fn why(there: &[There<'_>], image: Option<bool>, at: u64) -> Why {
+        let inside = |part: &crate::Resident| part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at));
+        for there in there {
+            if there.part.functions.contains_key(&at) {
+                return if there.holds && there.same { Why::Taken } else { Why::Patched };
+            }
+        }
+        for there in there {
+            match (inside(there.part), there.same) {
+                (true, true) => return Why::Middle,
+                (true, false) => return Why::Patched,
+                (false, _) => {}
+            }
+        }
+        match (there.iter().any(|there| there.same), image) {
+            (true, _) | (false, Some(false)) => Why::Unfound,
+            (false, Some(true)) => Why::Taken,
+            (false, None) => Why::Loaded,
+        }
+    }
+
+    /// What `--stats` counts of the processor: the instructions it ran from each address a run
+    /// of it started at, why the code there was the processor's, and the crossings between it
+    /// and the compiled code.
+    #[derive(Clone, Default)]
+    pub struct Counts {
+        runs: HashMap<u32, u64>,
+        why: HashMap<u32, Why>,
+        /// Into the processor from compiled code, and out of it into compiled code.
+        pub crossings: [u64; 2],
+    }
+
+    impl Counts {
+        /// A run of the processor starts at `entry`, the code there the processor's for `why`.
+        pub fn start(&mut self, entry: u32, why: Why) {
+            self.why.insert(entry, why);
+        }
+
+        /// The run that started at `entry` ran `instructions` more.
+        pub fn add(&mut self, entry: u32, instructions: u64) {
+            *self.runs.entry(entry).or_default() += instructions;
+        }
+
+        /// Compiled code handed control to the processor (`into`), or the processor to it.
+        pub fn cross(&mut self, into: bool) {
+            self.crossings[usize::from(!into)] += 1;
+        }
+
+        /// The processor's instructions in all, and the `most` addresses its runs started at
+        /// that hold the most of them, most first, each with why the code there was its own.
+        pub fn report(&self, most: usize) -> (u64, Vec<(u32, u64, Option<Why>)>) {
+            let total = self.runs.values().sum();
+            let mut entries: Vec<(u32, u64, Option<Why>)> =
+                self.runs.iter().map(|(&entry, &count)| (entry, count, self.why.get(&entry).copied())).collect();
+            entries.sort_by_key(|&(entry, count, _)| (std::cmp::Reverse(count), entry));
+            entries.truncate(most);
+            (total, entries)
+        }
+    }
+
+    static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
+
+    pub(super) fn on() -> bool {
+        ra_asm_platform::profile::on()
+    }
+
+    fn count(what: impl FnOnce(&mut Counts)) {
+        if on()
+            && let Ok(mut counts) = COUNTS.lock()
+        {
+            what(counts.get_or_insert_with(Counts::default));
+        }
     }
 
     pub(super) fn add(entry: u32, instructions: u64) {
-        if on()
-            && let Ok(mut runs) = RUNS.lock()
-        {
-            *runs.get_or_insert_with(HashMap::new).entry(entry).or_default() += instructions;
-        }
+        count(|counts| counts.add(entry, instructions));
+        ra_asm_platform::profile::processed(entry, instructions);
+        ra_asm_platform::meter::add(ra_asm_platform::psx::meters::INTERPRETED, instructions);
+    }
+
+    /// Whether a run of the processor started at `entry` before.
+    pub(super) fn started(entry: u32) -> bool {
+        COUNTS.lock().is_ok_and(|counts| counts.as_ref().is_some_and(|counts| counts.why.contains_key(&entry)))
+    }
+
+    pub(super) fn start(entry: u32, why: Why) {
+        count(|counts| counts.start(entry, why));
+    }
+
+    pub(super) fn cross(into: bool) {
+        count(|counts| counts.cross(into));
+    }
+
+    /// What the run counted so far.
+    pub fn counts() -> Counts {
+        COUNTS.lock().ok().and_then(|counts| counts.clone()).unwrap_or_default()
     }
 
     static TRAIL: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -143,11 +389,15 @@ pub mod stats {
             if trail.len() >= 4000 {
                 trail.drain(..2000);
             }
-            trail.push(what());
+            // A loop that waits crosses over and over at one place: once is enough of it.
+            let line = what();
+            if !trail.iter().rev().take(4).any(|last| *last == line) {
+                trail.push(line);
+            }
         }
     }
 
-    pub(super) fn dump_trail(last: usize) {
+    pub(in crate::run) fn dump_trail(last: usize) {
         if let Ok(trail) = TRAIL.lock() {
             for line in trail.iter().skip(trail.len().saturating_sub(last)) {
                 eprintln!("trail: {line}");
@@ -239,14 +489,13 @@ pub mod stats {
 
     /// The processor's instructions in all, and the entries it ran the most from, most first.
     pub fn report(most: usize) -> (u64, Vec<(u32, u64)>) {
-        let runs = RUNS.lock().ok().and_then(|runs| runs.clone()).unwrap_or_default();
-        let total = runs.values().sum();
-        let mut entries: Vec<(u32, u64)> = runs.into_iter().collect();
-        entries.sort_by_key(|&(entry, count)| (std::cmp::Reverse(count), entry));
-        entries.truncate(most);
-        (total, entries)
+        let (total, entries) = counts().report(most);
+        (total, entries.into_iter().map(|(entry, count, _)| (entry, count)).collect())
     }
 }
+
+pub mod loaded;
+pub mod shadow;
 
 /// What a run of the processor is the run of.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,6 +520,8 @@ enum Arrival {
     Register(usize),
     /// `jr` with `rfe` in its slot: the return of an exception's handler.
     Exception,
+    /// A branch or a `j` back to where a loop starts, which has gone round often.
+    Loop,
 }
 
 struct Cpu {
@@ -329,6 +580,35 @@ impl Cpu {
     }
 }
 
+/// How often the processor went round the loops it is in, by where each starts.
+#[derive(Default)]
+struct Loops([(u32, u32); 8]);
+
+impl Loops {
+    /// The rounds after which a loop is worth a look for a compiled function of it.
+    const ROUNDS: u32 = 256;
+
+    /// Another round of the loop at `at`: whether it is time for the look.
+    fn round(&mut self, at: u32) -> bool {
+        let (start, rounds) = &mut self.0[(at >> 2) as usize % 8];
+        if *start != at {
+            (*start, *rounds) = (at, 0);
+        }
+        *rounds += 1;
+        rounds.is_multiple_of(Self::ROUNDS)
+    }
+}
+
+/// Whether the word at `at` is a command of the GTE's.
+fn is_gte_command(vm: &mut Vm<'_>, at: u32) -> bool {
+    fetch(vm, at).is_ok_and(|word| word >> 25 == 0x25)
+}
+
+/// Whether `word` is a `syscall`.
+fn is_syscall(word: u32) -> bool {
+    word >> 26 == 0 && word & 0x3f == 12
+}
+
 /// Whether `word` is a branch or a jump: an instruction with a delay slot.
 fn is_branch(word: u32) -> bool {
     match word >> 26 {
@@ -338,24 +618,79 @@ fn is_branch(word: u32) -> bool {
     }
 }
 
+/// Whether the code at `entry` is a short loop back to it: the first branch or jump of its next
+/// few instructions that goes back goes to `entry` itself.
+fn loops_to(vm: &mut Vm<'_>, entry: u32) -> bool {
+    const LONGEST: u32 = 16;
+    for at in (0..LONGEST).map(|n| entry.wrapping_add(4 * n)) {
+        let Ok(word) = fetch(vm, at) else { return false };
+        let target = match word >> 26 {
+            1 | 4..=7 => at.wrapping_add(4).wrapping_add_signed(i32::from(word as u16 as i16) << 2),
+            2 => (at.wrapping_add(4) & 0xf000_0000) | ((word & 0x03ff_ffff) << 2),
+            // A jump through a register leaves the function.
+            0 if word & 0x3f == 8 => return false,
+            _ => continue,
+        };
+        if target <= at {
+            return target == entry;
+        }
+    }
+    false
+}
+
+/// Whether `pc` is in the scratchpad, through whatever segment names it.
+fn in_scratchpad(pc: u32) -> bool {
+    (pc & 0x1fff_ffff) >> 10 == 0x1f80_0000 >> 10
+}
+
 fn sext(word: u32) -> u64 {
     i64::from(word.cast_signed()).cast_unsigned()
 }
 
+/// The register and the address of a stub's four words: `lui r, high`, `addiu` or `ori r, r, low`,
+/// `jr r` and a `nop`.
+fn stub(words: [u32; 4]) -> Option<(u32, u32)> {
+    let [high, low, jump, slot] = words;
+    let register = (high >> 16) & 31;
+    let same = (low >> 21) & 31 == register && (low >> 16) & 31 == register;
+    if high >> 21 != 0x0f << 5 || !same || matches!(register, 0 | 28) || jump != (register << 21) | 8 || slot != 0 {
+        return None;
+    }
+    let base = high << 16;
+    match low >> 26 {
+        0x09 => Some((register, base.wrapping_add(low as u16 as i16 as u32))),
+        0x0d => Some((register, base | (low & 0xffff))),
+        _ => None,
+    }
+}
+
 /// The instruction word at `pc`: from the RAM where the run mapped it, whatever segment the
-/// address names it through, or from the memory as a load reads it.
-fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
+/// address names it through, or from the memory where a load reads it, though as no load: the
+/// clock counts the processor's instructions as the lifted code's, which fetches none.
+pub(super) fn fetch(vm: &mut Vm<'_>, pc: u32) -> Result<u32, Stop> {
     let physical = pc & 0x1fff_ffff;
-    if pc & 3 == 0 && physical < 0x80_0000 && matches!(pc >> 29, 0 | 4 | 5) {
+    if pc.trailing_zeros() >= 2 && physical < 0x80_0000 && matches!(pc >> 29, 0 | 4 | 5) {
         let at = super::PSX_RAM + u64::from(physical & 0x1f_ffff);
         // SAFETY: the run mapped and committed the console's RAM at `PSX_RAM`, and the address
         // is a word inside it.
         return Ok(unsafe { std::ptr::read_unaligned(at as usize as *const u32) });
     }
-    vm.memory.read_u32(u64::from(pc))
+    vm.memory.fetch_u32(u64::from(pc))
 }
 
-impl Runtime<'_> {
+/// Tells the memory how many of the instructions after the load `word` at `current` run while it
+/// takes its time, as the lift tells it of its own loads ([`crate::mips::overlap`]): none for a
+/// load in a delay slot, after which the branch's target runs. The load is the program's, which
+/// waits for the write queue.
+fn overlap(vm: &mut Vm<'_>, word: u32, current: u32, in_slot: bool) {
+    if !in_slot {
+        let window = crate::mips::overlap(word, |k| fetch(vm, current.wrapping_add(4 * k)).ok());
+        vm.memory.load_window = window;
+    }
+    vm.memory.program = true;
+}
+
+impl<'a> Runtime<'a> {
     /// Whether the run has the processor for the code the lift has no function for.
     pub(super) fn r3000(&self) -> bool {
         self.machine.as_ref().is_some_and(|machine| machine.r3000.is_some())
@@ -365,13 +700,26 @@ impl Runtime<'_> {
         self.machine.as_mut().and_then(|machine| machine.r3000.as_mut()).ok_or_else(|| Stop::fault("the run has no R3000"))
     }
 
-    /// Whether a jump to `target` is the return of the exception being handled.
-    fn returns_exception(&self, target: u32) -> bool {
+    /// Whether a program over the answered kernel has put code of its own at the RAM's vector,
+    /// as one does that takes the processor's exceptions itself: they come there then, as over
+    /// the console's kernel, and the runtime calls none of the program's handlers.
+    pub(super) fn psx_own_vector(&mut self, vm: &mut Vm<'_>) -> bool {
+        let Ok(processor) = self.processor() else { return false };
+        if processor.kernel {
+            return false;
+        }
+        let left = processor.vector;
+        (0u32..).zip(left).any(|(n, word)| fetch(vm, VECTOR + 4 * n).is_ok_and(|now| now != word))
+    }
+
+    /// Whether a jump to `target` with the stack pointer `sp` is the return of the exception
+    /// being handled.
+    fn returns_exception(&self, target: u32, sp: u32) -> bool {
         self.machine
             .as_ref()
             .and_then(|machine| machine.r3000.as_ref())
             .and_then(|processor| processor.exceptions.last())
-            .is_some_and(|returns| returns.contains(&Some(target)))
+            .is_some_and(|taken| taken.goes_on(target, sp))
     }
 
     /// The lifted function the code at `target` is, by its address in the module: the address
@@ -380,41 +728,117 @@ impl Runtime<'_> {
     /// lifted function only while the RAM holds the bytes it was lifted from; other code there
     /// is the processor's.
     pub(super) fn psx_lifted(&mut self, vm: &mut Vm<'_>, target: u64) -> Result<Option<u64>, Stop> {
+        if shadow::on() {
+            return Ok(None);
+        }
         let physical = target & 0x1fff_ffff;
         let at = match target >> 29 {
             0 | 4 | 5 if physical < 0x80_0000 => 0x8000_0000 | (physical & 0x1f_ffff),
             0 | 4 | 5 if (0x1fc0_0000..0x1fc8_0000).contains(&physical) => 0xa000_0000 | physical,
             _ => target,
         };
-        if !matches!(vm.symbol_at(at), Some(Symbol::Function(_))) {
-            return Ok(None);
-        }
+        self.psx_late(vm)?;
         let lifted = self.lifted;
-        let Some(index) = lifted.resident.iter().position(|part| at.wrapping_sub(part.start) < part.bytes.len() as u64) else {
-            return Ok(Some(at));
-        };
-        let Ok(processor) = self.processor() else { return Ok(Some(at)) };
-        while processor.resident.len() < lifted.resident.len() {
-            let (start, len) = lifted.resident[processor.resident.len()].code();
-            processor.resident.push((vm.memory.watch(start, len), std::collections::HashSet::new()));
-        }
-        let (watch, held) = &mut processor.resident[index];
-        if vm.memory.take_written(*watch) {
-            held.clear();
-        }
-        if held.contains(&at) {
-            return Ok(Some(at));
-        }
-        let part = &lifted.resident[index];
-        for &(start, end) in part.functions.get(&at).map_or(&[][..], Vec::as_slice) {
-            let from = (start - part.start) as usize;
-            let expected = part.bytes.get(from..from + (end - start) as usize);
-            if expected.is_none_or(|bytes| vm.memory.read_vec(start, end - start).is_ok_and(|now| now != bytes)) {
-                return Ok(None);
+        let known = |vm: &Vm<'_>, at: u64| matches!(vm.symbol_at(at), Some(Symbol::Function(_) | Symbol::Compiled(_)));
+        let late = self.processor().map_or(0, |processor| processor.late.len());
+        for n in (0..late).rev() {
+            let part = self.processor()?.late[n];
+            let index = lifted.resident.len() + n;
+            if part.functions.contains_key(&at) && known(vm, part.tag | at) && self.psx_holds(vm, index, at)? {
+                return Ok(Some(part.tag | at));
             }
         }
-        self.processor()?.resident[index].1.insert(at);
-        Ok(Some(at))
+        let found = lifted.resident_function(at, |index, tagged| Ok::<_, Stop>(known(vm, tagged) && self.psx_holds(vm, index, at)?))?;
+        Ok(found.filter(|&found| known(vm, found)))
+    }
+
+    /// Takes the programs that were compiled since the last look: their functions are called
+    /// from here on where the processor ran their code.
+    fn psx_late(&mut self, vm: &mut Vm<'_>) -> Result<(), Stop> {
+        while let Some(program) = loaded::compiled() {
+            let lifted = self.lifted;
+            let processor = self.processor()?;
+            // More functions of a program the run has some of join them.
+            let of = &program.resident;
+            let same = processor.late.iter().position(|part| part.start == of.start && part.bytes == of.bytes);
+            let number = same.unwrap_or(processor.late.len());
+            let tag = crate::DISPLACED * (lifted.resident.len() + number + 1) as u64;
+            for (at, code) in program.functions {
+                vm.add_compiled(tag | (at & u64::from(u32::MAX)), code);
+            }
+            vm.memory.overlap_more(program.windows);
+            let mut part = crate::Resident { tag, ..program.resident };
+            if same.is_some() {
+                let before = processor.late[number];
+                let more = std::mem::take(&mut part.functions);
+                part.functions = before.functions.clone();
+                part.functions.extend(more);
+                part.continuations.extend(&before.continuations);
+                processor.late[number] = Box::leak(Box::new(part));
+                if let Some(held) = processor.resident.get_mut(lifted.resident.len() + number) {
+                    held.grew(&mut vm.memory, processor.late[number]);
+                }
+            } else {
+                processor.late.push(Box::leak(Box::new(part)));
+            }
+            // What was found out about an address was so without the program.
+            processor.landings.clear();
+            processor.inside.clear();
+        }
+        Ok(())
+    }
+
+    /// The programs in RAM the run has functions of: the lift's, then those compiled since.
+    fn psx_programs(&self) -> impl Iterator<Item = &'a crate::Resident> + '_ {
+        let late = self.machine.as_ref().and_then(|machine| machine.r3000.as_ref()).map_or(&[][..], |processor| &processor.late);
+        self.lifted.resident.iter().chain(late.iter().copied())
+    }
+
+    /// Whether the RAM holds the bytes the function at `at` of the resident program `index` was
+    /// lifted from.
+    fn psx_holds(&mut self, vm: &mut Vm<'_>, index: usize, at: u64) -> Result<bool, Stop> {
+        let lifted = self.lifted;
+        let Ok(processor) = self.processor() else { return Ok(true) };
+        let Processor { late, resident, .. } = processor;
+        let part = |index: usize| lifted.resident.get(index).unwrap_or_else(|| late[index - lifted.resident.len()]);
+        while resident.len() <= index {
+            resident.push(Held::new(&mut vm.memory, part(resident.len())));
+        }
+        Ok(resident[index].holds(&mut vm.memory, part(index), at))
+    }
+
+    /// The resident programs `at` is in that count there: a program another is loaded over while
+    /// the RAM holds its bytes at `at`, and the other once it does not.
+    fn psx_residents(&self, vm: &mut Vm<'_>, at: u64) -> Vec<&'a crate::Resident> {
+        let over: Vec<_> = self.psx_programs().filter(|part| part.covers(at)).collect();
+        let displaced = over.iter().copied().find(|part| {
+            let from = (at - part.start) as usize;
+            let bytes = &part.bytes[from..part.bytes.len().min(from + 32)];
+            part.tag != 0 && vm.memory.read_vec(at, bytes.len() as u64).is_ok_and(|now| now == bytes)
+        });
+        displaced.map_or_else(|| over.into_iter().filter(|part| part.tag == 0).collect(), |part| vec![part])
+    }
+
+    /// Why the code at `target` is the processor's and no compiled function's, by the address it
+    /// was lifted at, as [`Self::psx_lifted`] folds it.
+    fn psx_why(&self, vm: &mut Vm<'_>, target: u32) -> stats::Why {
+        let physical = u64::from(target) & 0x1fff_ffff;
+        let at = match target >> 29 {
+            0 | 4 | 5 if physical < 0x80_0000 => 0x8000_0000 | (physical & 0x1f_ffff),
+            0 | 4 | 5 if (0x1fc0_0000..0x1fc8_0000).contains(&physical) => 0xa000_0000 | physical,
+            _ => u64::from(target),
+        };
+        let mut there = Vec::new();
+        for part in self.psx_residents(vm, at) {
+            let from = (at - part.start) as usize;
+            let same = part.bytes.get(from..from + 4).is_some_and(|bytes| vm.memory.read_vec(at, 4).is_ok_and(|now| now == bytes));
+            let holds = part.holds(at, |start, len| vm.memory.read_vec(start, len).ok());
+            there.push(stats::There { part, holds, same });
+        }
+        let base = self.image.image_base() & 0x1fff_ffff;
+        let in_image = there.is_empty() && (at & 0x1fff_ffff).wrapping_sub(base) < u64::from(self.image.size_of_image());
+        let image = in_image.then(|| matches!(vm.symbol_at(at), Some(Symbol::Function(_))));
+        stats::why(&there, image, at)
     }
 
     /// The run of a kernel from its first frame: the lifted function `name`, or the code at
@@ -430,26 +854,35 @@ impl Runtime<'_> {
                     let processor = self.processor()?;
                     processor.exceptions.clear();
                     let target = processor.returned;
+                    // An interrupt switches threads between any two instructions, so where the
+                    // other goes on is an entry only when it left of its own accord: anywhere
+                    // else is another place each time, and the next loop there is one.
+                    let entry = !processor.left_by_rfe || fetch(vm, target.wrapping_sub(4)).is_ok_and(is_syscall);
                     stats::trail(|| format!("elsewhere: the processor goes on at {target:#x}"));
                     result = match self.psx_lifted(vm, u64::from(target))? {
                         // The run has a function for where it goes on: that function, and
                         // when it returns, the processor from where it returned to.
-                        Some(at) => {
-                            let name = vm.name_at(at).unwrap_or_default().to_owned();
-                            vm.call_named(self, &name, vec![Value::Int(u128::from(state))]).and_then(|_| {
-                                let link = vm.memory.read_u64(state + 8 * 31)? as u32;
-                                self.r3000_run(vm, state, link, Frame::Bottom).map(|_| ())
-                            })
+                        Some(at) => vm.call_lifted(self, at, state).and_then(|()| {
+                            let link = vm.memory.read_u64(state + 8 * 31)? as u32;
+                            self.r3000_run(vm, state, link, Frame::Bottom).map(|_| ())
+                        }),
+                        None => {
+                            if entry {
+                                loaded::meet(target, true);
+                            }
+                            self.r3000_run(vm, state, target, Frame::Bottom).map(|_| ())
                         }
-                        None => self.r3000_run(vm, state, target, Frame::Bottom).map(|_| ()),
                     };
                 }
                 // Lifted code reached memory nothing answers at: the processor's bus error at
                 // the instruction, whose handler says where the processor goes on.
                 Err(Stop::Fault(message)) if message.contains(UNMAPPED) && !message.ends_with(')') && vm.site.is_some() => {
                     let site = vm.site.unwrap_or(0) as u32;
-                    let slot = fetch(vm, site.wrapping_sub(4)).is_ok_and(is_branch);
-                    let address = if slot { site.wrapping_sub(4) } else { site };
+                    // A block of a slot's own has the branch's address.
+                    let at_branch = fetch(vm, site).is_ok_and(is_branch);
+                    let after_branch = !at_branch && fetch(vm, site.wrapping_sub(4)).is_ok_and(is_branch);
+                    let slot = at_branch || after_branch;
+                    let address = if after_branch { site.wrapping_sub(4) } else { site };
                     result = self.psx_exception(vm, state, BUS_DATA, address, slot, [None, None]).map(|_| ());
                 }
                 other => return other,
@@ -465,6 +898,12 @@ impl Runtime<'_> {
             eprintln!("> the processor at {target:#x}");
         }
         let link = vm.memory.read_u64(state + 8 * 31)? as u32;
+        if let Some(at) = self.psx_stub(vm, state, target)? {
+            vm.call_lifted(self, at, state)?;
+            return self.psx_returned(vm, state, link);
+        }
+        loaded::meet(target, false);
+        stats::cross(true);
         let returned = self.r3000_run(vm, state, target, Frame::Function)?;
         // A function of a kernel returns where it was called from, or leaves through a jump
         // buffer for where the buffer was filled: the lifted frames up to there are left as
@@ -472,7 +911,7 @@ impl Runtime<'_> {
         // itself is the rest of a lifted function, which returns where that function does.)
         let physical = u64::from(target) & 0x1fff_ffff;
         let image = (self.image.image_base() & 0x1fff_ffff, u64::from(self.image.size_of_image()));
-        let resident = self.lifted.resident.iter().any(|part| physical.wrapping_sub(part.start & 0x1fff_ffff) < part.bytes.len() as u64);
+        let resident = physical < 0x80_0000 && !self.psx_residents(vm, 0x8000_0000 | (physical & 0x1f_ffff)).is_empty();
         let outside = physical.wrapping_sub(image.0) >= image.1 && !resident;
         stats::trail(|| format!("lifted -> processor {target:#x} link {link:#x} returned {returned:#x} outside {outside}"));
         let processor = self.processor()?;
@@ -484,21 +923,74 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// The lifted function a kernel's stub at `target` jumps to, when the code there is one: an
+    /// address made in a register, a jump through it and an empty slot, which is how a kernel's
+    /// tables of functions are entered (`0xa0`, `0xb0`, `0xc0`). A program calls them thousands of
+    /// times a frame, too often to start the processor for four instructions. They are counted
+    /// and their register written as the processor would have; an interrupt due is taken in the
+    /// function.
+    fn psx_stub(&mut self, vm: &mut Vm<'_>, state: u64, target: u32) -> Result<Option<u64>, Stop> {
+        if !self.processor()?.kernel || target & 0x1fff_ffff >= 0x80_0000 {
+            return Ok(None);
+        }
+        let Some((register, to)) = stub([0, 4, 8, 12].map(|n| fetch(vm, target.wrapping_add(n)).unwrap_or(!0))) else {
+            return Ok(None);
+        };
+        let Some(at) = self.psx_lifted(vm, u64::from(to))? else { return Ok(None) };
+        if !vm.is_lifted(at) {
+            return Ok(None);
+        }
+        if matches!(target & 0x1fff_ffff, 0xa0 | 0xb0) {
+            let mut r = [0; 32];
+            for n in [4, 5, 6, 9] {
+                r[n] = vm.memory.read_u64(state + 8 * n as u64)? as u32;
+            }
+            self.psx_tty(vm, &r, target & 0xff)?;
+        }
+        vm.memory.write_u64(state + 8 * u64::from(register), sext(to))?;
+        vm.instructions += 4;
+        vm.steps += 4;
+        vm.memory.instructions = vm.instructions;
+        Ok(Some(at))
+    }
+
     /// A lifted function's jump through a register to `target` (`ra_psx_jump`): into the middle
     /// of a function the run has lifted from RAM it is no call, and the processor goes on there
     /// from the run's first frame; anywhere else the jump is made as a call is.
-    pub(super) fn psx_jump(&mut self, target: u64) -> Result<(), Stop> {
+    pub(super) fn psx_jump(&mut self, vm: &mut Vm<'_>, target: u64) -> Result<(), Stop> {
         let physical = target & 0x1fff_ffff;
         if !matches!(target >> 29, 0 | 4 | 5) || physical >= 0x80_0000 {
             return Ok(());
         }
         let at = 0x8000_0000 | (physical & 0x1f_ffff);
-        let inside = self.lifted.resident.iter().any(|part| {
-            !part.functions.contains_key(&at) && part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at))
-        });
+        // A program makes such jumps thousands of times a frame, to few places: whether a place is
+        // inside a function of a program is looked for once, and which program is there only where
+        // one has something at it.
+        let programs: Vec<&crate::Resident> = match self.processor()?.landings.get(&at) {
+            Some(false) => Vec::new(),
+            _ => self.psx_programs().collect(),
+        };
+        let processor = self.processor()?;
+        if processor.landings.get(&at) == Some(&false) {
+            return Ok(());
+        }
+        let known = &mut processor.inside;
+        let mut inside = |part: &crate::Resident| {
+            *known.entry((part.tag, at)).or_insert_with(|| {
+                !part.functions.contains_key(&at) && part.functions.values().flatten().any(|&(start, end)| (start..end).contains(&at))
+            })
+        };
+        let lands = programs.iter().any(|part| part.covers(at) && (inside(part) || part.continuations.contains(&at)));
+        processor.landings.insert(at, lands);
+        if !lands {
+            return Ok(());
+        }
+        let residents = self.psx_residents(vm, at);
+        let known = &self.processor()?.inside;
+        let inside = residents.iter().any(|part| known.get(&(part.tag, at)) == Some(&true));
         // Where an earlier run saw such a jump land, the lift has an entry: the jump is still
         // no call, and the function there is entered from the run's first frame.
-        let continues = self.lifted.resident.iter().any(|part| part.continuations.contains(&at));
+        let continues = residents.iter().any(|part| part.continuations.contains(&at));
         if !inside && !continues {
             return Ok(());
         }
@@ -558,8 +1050,9 @@ impl Runtime<'_> {
     /// A lifted handler's return from its exception to `target` (`ra_psx_return`): to the code
     /// the exception was taken in, whose frame reads the address, or to somewhere else, where
     /// the processor goes on from the run's first frame.
-    pub(super) fn psx_returns(&mut self, target: u32) -> Result<(), Stop> {
-        let within = self.returns_exception(target);
+    pub(super) fn psx_returns(&mut self, vm: &mut Vm<'_>, state: u64, target: u32) -> Result<(), Stop> {
+        let sp = vm.memory.read_u64(state + 8 * 29)? as u32;
+        let within = self.returns_exception(target, sp);
         let processor = self.processor()?;
         (processor.returned, processor.left_by_rfe) = (target, true);
         stats::trail(|| format!("lifted rfe to {target:#x}, within {within}"));
@@ -568,8 +1061,9 @@ impl Runtime<'_> {
 
     /// Whether a lifted function's jump to `target` leaves the handler of the exception being
     /// handled; the address is kept for the exception's frame.
-    pub(super) fn r3000_leaves(&mut self, target: u32) -> Result<bool, Stop> {
-        if !self.returns_exception(target) {
+    pub(super) fn r3000_leaves(&mut self, vm: &mut Vm<'_>, state: u64, target: u32) -> Result<bool, Stop> {
+        let sp = vm.memory.read_u64(state + 8 * 29)? as u32;
+        if !self.returns_exception(target, sp) {
             return Ok(false);
         }
         self.processor()?.returned = target;
@@ -636,7 +1130,12 @@ impl Runtime<'_> {
         let mut jumped: Option<Arrival> = None;
         let mut slot = false;
         let mut count = 0u64;
+        let mut loops = Loops::default();
         let kernel = self.processor()?.kernel;
+        if stats::on() && !stats::started(entry) {
+            let why = self.psx_why(vm, entry);
+            stats::start(entry, why);
+        }
         loop {
             if !slot {
                 if let Some(arrival) = arrived.take()
@@ -669,24 +1168,43 @@ impl Runtime<'_> {
                     self.r3000_load(vm, state, &mut cpu)?;
                     cpu.load = in_flight;
                 }
-                // The processor looks at its interrupts before each instruction.
-                if vm.boundary && self.psx_interrupt_due(vm)? {
+                // The processor looks at its interrupts before each instruction, but for a
+                // command of the GTE's, which it has started by then: a kernel steps over the one
+                // an interrupt came at, so the command runs first and the next instruction waits.
+                if vm.boundary && !is_gte_command(vm, cpu.pc) && self.psx_interrupt_due(vm)? {
                     self.r3000_flush(vm, state, &mut cpu)?;
                     let target = self.psx_exception(vm, state, INTERRUPT, cpu.pc, false, [Some(cpu.pc), Some(cpu.pc)])?;
                     self.r3000_load(vm, state, &mut cpu)?;
                     (cpu.pc, cpu.next) = (target, target.wrapping_add(4));
                 }
             }
+            if shadow::on() && !slot {
+                // The load in the slot of a call or a return has landed for the one that reads it.
+                let mut r = cpu.r;
+                if let Some((n, value)) = cpu.load {
+                    r[n] = value;
+                }
+                let was = r;
+                shadow::at(vm, cpu.pc, &mut r);
+                // A result made the same, or the return address of a call put in between.
+                for n in [2, 31] {
+                    if r[n] != was[n] {
+                        cpu.r[n] = r[n];
+                        cpu.load = cpu.load.filter(|&(to, _)| to != n);
+                    }
+                }
+            }
             let current = cpu.pc;
             if kernel && matches!(current & 0x1fff_ffff, 0xa0 | 0xb0) {
-                self.psx_tty(vm, &cpu, current & 0xff)?;
+                self.psx_tty(vm, &cpu.r, current & 0xff)?;
             }
             let word = match fetch(vm, current) {
-                Ok(word) if current & 3 == 0 || !kernel => word,
+                Ok(word) if (current.trailing_zeros() >= 2 && !in_scratchpad(current)) || !kernel => word,
                 // Over a kernel, an address that holds no instruction is the processor's
-                // exception: an address error for one that is no word's, a bus error else.
+                // exception: an address error for one that is no word's, a bus error else. The
+                // scratchpad is the data cache's, which the instruction fetch does not reach.
                 Ok(_) | Err(Stop::Fault(_)) if kernel => {
-                    let code = if current & 3 == 0 { BUS_CODE } else { ADDRESS_LOAD };
+                    let code = if current.trailing_zeros() >= 2 { BUS_CODE } else { ADDRESS_LOAD };
                     self.r3000_bad(vm, state, &mut cpu, code, current, current, false)?;
                     (slot, jumped, arrived) = (false, None, None);
                     continue;
@@ -700,6 +1218,8 @@ impl Runtime<'_> {
             cpu.resumed = false;
             cpu.rfe = false;
             count += 1;
+            // A device read brings the clock up to this instruction, as the lifted code's does.
+            vm.memory.instructions = vm.instructions + count;
             let jump = self.r3000_exec(vm, state, &mut cpu, word, current, slot).map_err(|stop| match stop {
                 Stop::Fault(message) if !message.starts_with(RETURNED) && !message.starts_with(ELSEWHERE) && !message.ends_with(')') => {
                     Stop::Fault(format!("{message} at {current:#x} (the processor)"))
@@ -717,6 +1237,7 @@ impl Runtime<'_> {
             if slot {
                 arrived = match jumped.take() {
                     Some(Arrival::Register(_)) if cpu.rfe => Some(Arrival::Exception),
+                    None | Some(Arrival::Jump) if cpu.pc < current && loops.round(cpu.pc) => Some(Arrival::Loop),
                     other => other,
                 };
             }
@@ -754,7 +1275,7 @@ impl Runtime<'_> {
             }
             // A handler returns through a register of the kernel's, never through `ra`: to the
             // code its exception was taken in, which goes on, in this frame or in one below.
-            Arrival::Register(_) | Arrival::Exception if self.returns_exception(target) => {
+            Arrival::Register(_) | Arrival::Exception if self.returns_exception(target, cpu.r[29]) => {
                 let processor = self.processor()?;
                 if frame == Frame::Handler(processor.exceptions.len() - 1) {
                     return Ok(Some(target));
@@ -771,6 +1292,7 @@ impl Runtime<'_> {
                 self.r3000_flush(vm, state, cpu)?;
                 return Err(Stop::fault(ELSEWHERE));
             }
+            Arrival::Loop => return self.r3000_loop(vm, state, cpu, depth, frame),
             Arrival::Call => *depth += 1,
             Arrival::Register(_) | Arrival::Exception | Arrival::Jump => {}
         }
@@ -784,6 +1306,7 @@ impl Runtime<'_> {
             Arrival::Jump => "j",
             Arrival::Register(_) => "jr",
             Arrival::Exception => "rfe",
+            Arrival::Loop => "loop",
         };
         let entry = target & 0x1fff_ffff;
         let answered = !self.processor()?.kernel && matches!(entry, 0xa0 | 0xb0 | 0xc0);
@@ -791,12 +1314,12 @@ impl Runtime<'_> {
             self.r3000_bios(vm, state, cpu, entry)?;
         } else if let Some(at) = self.psx_lifted(vm, u64::from(target))? {
             stats::trail(|| format!("processor -> lifted {at:#x} ({arrival_name}) ra {link:#x} sp {:#x} t1 {:#x}", cpu.r[29], cpu.r[9]));
-            let name = vm.name_at(at).unwrap_or_default().to_owned();
-            if !vm.function(&name).is_some_and(|f| f.ty.params == [Type::Ptr] && f.ty.ret == Type::Void) {
+            if !vm.is_lifted(at) {
                 return Ok(None);
             }
             self.r3000_flush(vm, state, cpu)?;
-            let called = vm.call_named(self, &name, vec![Value::Int(u128::from(state))]);
+            stats::cross(false);
+            let called = vm.call_lifted(self, at, state);
             ra_asm_platform::profile::phase(2);
             called?;
             self.psx_returned(vm, state, link)?;
@@ -805,6 +1328,7 @@ impl Runtime<'_> {
             stats::enter(target);
             if arrival == Arrival::Call {
                 stats::call(target);
+                loaded::meet(target, false);
             }
             return Ok(None);
         }
@@ -819,13 +1343,40 @@ impl Runtime<'_> {
         Ok(None)
     }
 
+    /// The processor goes round the loop at `cpu.pc` again and again: it came into a function
+    /// past its entry, as a context that was switched away from does. Where the lift has the rest
+    /// of the function from there it runs that to the function's end; where it has not, the
+    /// loop is an entry of the next one.
+    fn r3000_loop(&mut self, vm: &mut Vm<'_>, state: u64, cpu: &mut Cpu, depth: &mut u32, frame: Frame) -> Result<Option<u32>, Stop> {
+        let Some(at) = self.psx_lifted(vm, u64::from(cpu.pc))?.filter(|&at| vm.is_lifted(at)) else {
+            loaded::meet(cpu.pc, true);
+            return Ok(None);
+        };
+        stats::trail(|| format!("processor -> lifted {at:#x} (loop) sp {:#x}", cpu.r[29]));
+        self.r3000_flush(vm, state, cpu)?;
+        stats::cross(false);
+        let called = vm.call_lifted(self, at, state);
+        ra_asm_platform::profile::phase(2);
+        called?;
+        self.r3000_load(vm, state, cpu)?;
+        // The function read its return address back from its frame: `ra` is where it went.
+        let target = cpu.r[31];
+        if *depth == 0 && frame == Frame::Function {
+            return Ok(Some(target));
+        }
+        *depth = depth.saturating_sub(1);
+        (cpu.pc, cpu.next) = (target, target.wrapping_add(4));
+        Ok(None)
+    }
+
     /// A kernel's TTY is a serial port of a development board, which no console has: what a
     /// program prints is taken where it enters the kernel, at the table `entry` (`0xa0` or
     /// `0xb0`) with the number of `putchar`, `puts` or a `write` to the standard output in `t1`.
-    /// The kernel's own function runs after as it would.
-    fn psx_tty(&mut self, vm: &mut Vm<'_>, cpu: &Cpu, entry: u32) -> Result<(), Stop> {
-        let [a0, a1, a2] = [cpu.r[4], cpu.r[5], cpu.r[6]].map(u64::from);
-        let text = match (entry, cpu.r[9] & 0xff) {
+    /// The kernel's own function runs after as it would. The functions a kernel or a program
+    /// gives up through are here too, and what they are told goes to the kernel's log.
+    fn psx_tty(&mut self, vm: &mut Vm<'_>, r: &[u32; 32], entry: u32) -> Result<(), Stop> {
+        let [a0, a1, a2] = [r[4], r[5], r[6]].map(u64::from);
+        let text = match (entry, r[9] & 0xff) {
             (0xa0, 0x3c) | (0xb0, 0x3d) => vec![a0 as u8],
             (0xa0, 0x3e) | (0xb0, 0x3f) => {
                 let mut text = Vec::new();
@@ -836,6 +1387,26 @@ impl Runtime<'_> {
                     }
                 }
                 text
+            }
+            (0xa0, 0xa1) => {
+                boot::say(&boot::failure(r[4], r[5]));
+                return Ok(());
+            }
+            // The registers are the thread's, as the kernel's handler saved them.
+            (0xa0, 0x40) => {
+                let mut word = |at: u32| vm.memory.read_u32(u64::from(at)).unwrap_or(0);
+                let process = word(0x8000_0108);
+                let thread = word(process);
+                boot::say(&boot::unresolved(
+                    word(thread.wrapping_add(0x98)),
+                    word(thread.wrapping_add(0x88)),
+                    word(thread.wrapping_add(0x84)),
+                ));
+                return Ok(());
+            }
+            (0xa0, 0x3a) => {
+                boot::say(&format!("{}the program ended itself with code {}", boot::FAILED, r[4].cast_signed()));
+                return Ok(());
             }
             (0xa0, 0x03) | (0xb0, 0x35) if a0 == 1 => vm.memory.read_vec(a1, a2.min(1 << 16)).unwrap_or_default(),
             _ => return Ok(()),
@@ -866,7 +1437,8 @@ impl Runtime<'_> {
         let entry = exe.entry();
         self.r3000_flush(vm, state, cpu)?;
         match vm.name_at(entry).map(str::to_owned) {
-            Some(name) if matches!(vm.symbol_at(entry), Some(Symbol::Function(_))) => {
+            // A machine another is held against runs on its processor alone.
+            Some(name) if !shadow::on() && matches!(vm.symbol_at(entry), Some(Symbol::Function(_))) => {
                 vm.call_named(self, &name, vec![Value::Int(u128::from(state))])?;
             }
             _ => {
@@ -883,7 +1455,10 @@ impl Runtime<'_> {
             return Err(Stop::fault(format!("a BIOS call through {entry:#x} with {number:#x} in t1, which the table does not name")));
         };
         self.r3000_flush(vm, state, cpu)?;
-        let mut args: Vec<Value> = (0..usize::from(call.params)).map(|i| Value::Int(u128::from(sext(cpu.r[4 + i])))).collect();
+        let mut args: Vec<Value> = (0..usize::from(call.registers())).map(|i| Value::Int(u128::from(sext(cpu.r[4 + i])))).collect();
+        if call.params > call.registers() {
+            args.push(Value::Int(u128::from(sext(cpu.r[29]))));
+        }
         if call.name == PSX_SETJMP {
             args[1] = Value::Int(u128::from(state));
         }
@@ -897,9 +1472,10 @@ impl Runtime<'_> {
 
     /// The exception `code` at the instruction at `current`, from the code this module runs: a
     /// kernel takes it at its vector and control goes where its handler returns; a program whose
-    /// kernel is answered has only the `syscall` the kernel answers.
+    /// kernel is answered has only the `syscall` the kernel answers, until it puts a handler of
+    /// its own at the vector, which then takes it as a kernel's does.
     fn r3000_raise(&mut self, vm: &mut Vm<'_>, state: u64, cpu: &mut Cpu, code: u32, current: u32, in_slot: bool) -> Result<(), Stop> {
-        if !self.processor()?.kernel {
+        if !self.processor()?.kernel && !self.psx_own_vector(vm) {
             if code == SYSCALL {
                 let call = psx_syscall();
                 self.r3000_flush(vm, state, cpu)?;
@@ -944,8 +1520,9 @@ impl Runtime<'_> {
         self.r3000_raise(vm, state, cpu, code, current, in_slot)
     }
 
-    /// The processor takes the exception `code` at `address` (`slot` when the instruction is in
-    /// a branch's delay slot and `address` is the branch): the cause and the return address into
+    /// The processor takes the exception `code` (with the unusable coprocessor's number in its
+    /// [`UNIT`] bits) at `address` (`slot` when the instruction is in a branch's delay slot and
+    /// `address` is the branch): the cause and the return address into
     /// coprocessor 0, the status register's mode pushed, and the code at the vector run until it
     /// jumps back to one of `returns`, the addresses the code the exception was taken in goes on
     /// from. The result is the one it jumped back to; a handler that leaves for another address
@@ -959,6 +1536,7 @@ impl Runtime<'_> {
         slot: bool,
         returns: [Option<u32>; 2],
     ) -> Result<u32, Stop> {
+        let (code, unit) = (code & CODE, code & UNIT);
         stats::trail(|| format!("exception {code} at {address:#x} slot {slot} returns {returns:x?}"));
         if ra_asm_platform::tracing() && !matches!(code, INTERRUPT | SYSCALL) {
             eprintln!("psx: the exception {code} at {address:#x}{}", if slot { ", in a delay slot" } else { "" });
@@ -969,17 +1547,21 @@ impl Runtime<'_> {
         let cop0 = self.processor()?.cop0;
         let status = vm.memory.read_u64(cop0 + 8 * SR)? as u32;
         let cause = vm.memory.read_u64(cop0 + 8 * CAUSE)? as u32;
-        vm.memory.write_u64(cop0 + 8 * CAUSE, sext((cause & 0xff00) | (code << 2) | (u32::from(slot) << 31)))?;
+        vm.memory.write_u64(cop0 + 8 * CAUSE, sext((cause & 0xff00) | (code << 2) | unit | (u32::from(slot) << 31)))?;
         vm.memory.write_u64(cop0 + 8 * EPC, sext(address))?;
         vm.memory.write_u64(cop0 + 8 * SR, sext((status & !0x3f) | ((status << 2) & 0x3f)))?;
         // The vectors of a kernel that has not set up the RAM's yet are the ROM's.
-        let vector = if status & (1 << 22) == 0 { 0x8000_0080 } else { 0xbfc0_0180 };
+        let vector = if status & (1 << 22) == 0 { VECTOR } else { 0xbfc0_0180 };
         if ra_asm_platform::tracing() && code != INTERRUPT {
             eprintln!("psx: exception {code} at {address:#x}");
         }
+        let sp = vm.memory.read_u64(state + 8 * 29)? as u32;
         let processor = self.processor()?;
         let index = processor.exceptions.len();
-        processor.exceptions.push(returns);
+        processor.exceptions.push(Taken { returns, sp });
+        if shadow::on() {
+            shadow::exception(code, address);
+        }
         let mut result = self.r3000_run(vm, state, vector, Frame::Handler(index));
         // A handler that leaves through a jump buffer (its kernel's way out of an interrupt) is
         // still this exception's handler where the buffer was filled: it goes on there, in this
@@ -994,6 +1576,9 @@ impl Runtime<'_> {
             let target = processor.returned;
             result = self.r3000_run(vm, state, target, Frame::Handler(index));
         }
+        if shadow::on() {
+            shadow::over();
+        }
         let processor = self.processor()?;
         processor.exceptions.truncate(index);
         match result {
@@ -1003,13 +1588,15 @@ impl Runtime<'_> {
     }
 
     /// The exception `code` lifted code raised at `address`: `code`'s ninth bit says the
-    /// instruction is in the delay slot of the branch at `address`. Lifted code goes on after
-    /// the instruction alone, and after one in a slot not at all: a handler that returns to
-    /// the instruction itself, or into a slot's branch, has the processor run it.
+    /// instruction is in the delay slot of the branch at `address`, and its [`UNIT`] bits name
+    /// an unusable coprocessor. Lifted code goes on after the instruction alone, and after one
+    /// in a slot not at all: a handler that returns to the instruction itself, or into a slot's
+    /// branch, has the processor run it.
     pub(super) fn psx_raised(&mut self, vm: &mut Vm<'_>, state: u64, code: u32, address: u32) -> Result<(), Stop> {
         let slot = code & 0x100 != 0;
         let returns = if slot { [None, None] } else { [Some(address.wrapping_add(4)), None] };
-        self.psx_exception(vm, state, code & 0x1f, address, slot, returns).map(|_| ())
+        stats::cross(true);
+        self.psx_exception(vm, state, code & (UNIT | CODE), address, slot, returns).map(|_| ())
     }
 
     /// The interrupt line's level into the cause register of a kernel's run, and whether the
@@ -1047,19 +1634,22 @@ impl Runtime<'_> {
         })
     }
 
-    /// Whether the status register lets an interrupt the cause register holds through.
+    /// Whether the status register lets an interrupt the cause register holds through, to a
+    /// handler at the vector: a kernel's, or over the answered kernel a program's own.
     fn psx_interrupt_due(&mut self, vm: &mut Vm<'_>) -> Result<bool, Stop> {
-        let cop0 = self.processor()?.cop0;
+        let processor = self.processor()?;
+        let (cop0, kernel) = (processor.cop0, processor.kernel);
         let status = vm.memory.read_u64(cop0 + 8 * SR)? as u32;
         let cause = vm.memory.read_u64(cop0 + 8 * CAUSE)? as u32;
-        Ok(status & 1 != 0 && status & cause & 0xff00 != 0)
+        Ok(status & 1 != 0 && status & cause & 0xff00 != 0 && (kernel || self.psx_own_vector(vm)))
     }
 
     /// Before the instruction at `to` of lifted code, after the one at `from`: the processor
     /// takes the interrupt it has, where the code can be left and come back to. Not between a
     /// branch and its slot, nor between the slot and what the branch does after it (its call,
     /// which the lift places there, and what follows the call's return), nor at a function's
-    /// entry, which a handler's return to would read as a call of it.
+    /// entry, which a handler's return to would read as a call of it; but at the entry of one
+    /// that loops back to it, where a program that waits for an interrupt may stand for good.
     pub(super) fn psx_boundary(
         &mut self,
         vm: &mut Vm<'_>,
@@ -1069,7 +1659,11 @@ impl Runtime<'_> {
         state: Option<u64>,
     ) -> Result<(), Stop> {
         let Some(state) = state else { return Ok(()) };
-        if !self.r3000() || !self.psx_interrupt_due(vm)? || vm.symbol_at(to).is_some() {
+        if !self.r3000() || !self.psx_interrupt_due(vm)? {
+            return Ok(());
+        }
+        let entry = vm.symbol_at(to).is_some() || self.psx_programs().any(|part| part.tag != 0 && vm.symbol_at(part.tag | to).is_some());
+        if entry && !loops_to(vm, to as u32) {
             return Ok(());
         }
         let branch = |vm: &mut Vm<'_>, at: u64| fetch(vm, at as u32).map(is_branch);
@@ -1081,6 +1675,13 @@ impl Runtime<'_> {
         if !start && from != Some(to.wrapping_sub(4)) && branch(vm, to)? {
             return Ok(());
         }
+        // Nor at a command of the GTE's, which the processor has started by the time it takes the
+        // interrupt: a kernel returns past it, and one that goes on in another thread comes back
+        // there long after, with nothing left to run the command. The next block's start does.
+        if is_gte_command(vm, to as u32) {
+            return Ok(());
+        }
+        stats::cross(true);
         self.psx_exception(vm, state, INTERRUPT, to as u32, false, [Some(to as u32), None]).map(|_| ())
     }
 
@@ -1100,6 +1701,25 @@ impl Runtime<'_> {
             unsafe { std::ptr::copy_nonoverlapping(kept.as_ptr(), ram.0, ram.1) };
         }
         self.psx_line(vm)
+    }
+
+    /// The command word of a lifted `cop2`, `lifted` as the lift read it: a program may write
+    /// the command into its code before it runs it, so on the console's processor the command
+    /// is the word the memory holds at the instruction. Code rewritten into anything but a
+    /// command is no longer the lifted function's to run.
+    pub(super) fn psx_gte_word(&mut self, vm: &mut Vm<'_>, lifted: u32) -> Result<u32, Stop> {
+        let Some(site) = vm.site.filter(|_| self.r3000()) else { return Ok(lifted) };
+        let Ok(word) = fetch(vm, site as u32) else { return Ok(lifted) };
+        if word != lifted && word >> 25 != 0x25 {
+            return Err(Stop::fault(format!("the GTE command at {site:#x} was rewritten into {word:#010x}, which is no command")));
+        }
+        Ok(word)
+    }
+
+    /// Coprocessor 0's status register.
+    fn r3000_status(&mut self, vm: &mut Vm<'_>) -> Result<u32, Stop> {
+        let cop0 = self.processor()?.cop0;
+        Ok(vm.memory.read_u64(cop0 + 8 * SR)? as u32)
     }
 
     fn gte_slot(&mut self, vm: &mut Vm<'_>, slot: u32) -> Result<u32, Stop> {
@@ -1182,6 +1802,13 @@ impl Runtime<'_> {
         let simm = i32::from(word as u16 as i16).cast_unsigned();
         let address = s.wrapping_add(simm);
         let at = u64::from(address);
+        // Beside another machine, each store is told.
+        let sp = cpu.r[29];
+        let tell = |at: u32, size: u32, value: u32| {
+            if shadow::on() {
+                shadow::store(at, size, value, current, sp);
+            }
+        };
         // An access of the instruction to memory: over a kernel, one nothing answers is the
         // processor's bus error.
         macro_rules! bus {
@@ -1195,6 +1822,22 @@ impl Runtime<'_> {
                     Err(stop) => return Err(stop),
                 }
             };
+        }
+        // An instruction of a coprocessor (`cop0` to `cop3`, their loads and stores) of a unit
+        // the status register's `CU` bits leave off raises coprocessor unusable with the unit's
+        // number, before anything it would do; coprocessor 0's own moves run in the kernel mode
+        // whatever its bit says. Of a unit left on that the console lacks (1 and 3, and the loads
+        // and stores of 0) the instruction does nothing.
+        if matches!(op, 16..=19 | 48..=51 | 56..=59) && self.processor()?.kernel {
+            let unit = op & 3;
+            let on = self.r3000_status(vm)? & (1 << (28 + unit)) != 0;
+            if !on && op != 16 {
+                self.r3000_raise(vm, state, cpu, UNUSABLE | (unit << 28), current, in_slot)?;
+                return Ok(None);
+            }
+            if unit & 1 == 1 || matches!(op, 48 | 56) {
+                return Ok(None);
+            }
         }
         match op {
             0 => match funct {
@@ -1319,6 +1962,8 @@ impl Runtime<'_> {
                         vm.memory.write_u64(cop0 + 8 * SR, sext((status & !0xf) | ((status >> 2) & 0xf)))?;
                         cpu.rfe = true;
                     }
+                    // An operation coprocessor 0 does not have, with the unit on, does nothing.
+                    _ if self.r3000_status(vm)? & (1 << 28) != 0 => {}
                     _ => self.r3000_raise(vm, state, cpu, RESERVED, current, in_slot)?,
                 }
             }
@@ -1347,16 +1992,19 @@ impl Runtime<'_> {
                 self.r3000_bad(vm, state, cpu, code, address, current, in_slot)?;
             }
             32 => {
+                overlap(vm, word, current, in_slot);
                 let value = i32::from(bus!(vm.memory.read_u8(at)).cast_signed()).cast_unsigned();
                 cpu.delay(rt, value);
             }
             33 => {
+                overlap(vm, word, current, in_slot);
                 let value = i32::from(bus!(vm.memory.read_u16(at)).cast_signed()).cast_unsigned();
                 cpu.delay(rt, value);
             }
             34 | 38 => {
                 let held = cpu.merged(rt);
-                let memory = bus!(vm.memory.read_u32(at & !3));
+                overlap(vm, word, current, in_slot);
+                let memory = bus!(vm.memory.read_part_u32(at & !3));
                 let value = match (op, address & 3) {
                     (34, 0) => (held & 0x00ff_ffff) | (memory << 24),
                     (34, 1) => (held & 0x0000_ffff) | (memory << 16),
@@ -1369,19 +2017,33 @@ impl Runtime<'_> {
                 cpu.delay(rt, value);
             }
             35 => {
+                overlap(vm, word, current, in_slot);
                 let value = bus!(vm.memory.read_u32(at));
                 cpu.delay(rt, value);
             }
             36 => {
+                overlap(vm, word, current, in_slot);
                 let value = u32::from(bus!(vm.memory.read_u8(at)));
                 cpu.delay(rt, value);
             }
             37 => {
+                overlap(vm, word, current, in_slot);
                 let value = u32::from(bus!(vm.memory.read_u16(at)));
                 cpu.delay(rt, value);
             }
-            40 => bus!(vm.memory.write_u8(at, t as u8)),
-            41 => bus!(vm.memory.write_u16(at, t as u16)),
+            // A store joins the write queue.
+            40 => {
+                self.psx_drive(at, t);
+                vm.memory.program = true;
+                bus!(vm.memory.write_u8(at, t as u8));
+                tell(address, 0, t & 0xff);
+            }
+            41 => {
+                self.psx_drive(at, t);
+                vm.memory.program = true;
+                bus!(vm.memory.write_u16(at, t as u16));
+                tell(address, 1, t & 0xffff);
+            }
             42 | 46 => {
                 let memory = bus!(vm.memory.read_u32(at & !3));
                 let value = match (op, address & 3) {
@@ -1393,19 +2055,30 @@ impl Runtime<'_> {
                     (46, 3) => (memory & 0x00ff_ffff) | (t << 24),
                     _ => t,
                 };
+                vm.memory.program = true;
                 bus!(vm.memory.write_u32(at & !3, value));
+                tell(address & !3, 2, value);
             }
-            43 => bus!(vm.memory.write_u32(at, t)),
+            43 => {
+                vm.memory.program = true;
+                bus!(vm.memory.write_u32(at, t));
+                tell(address, 2, t);
+            }
             50 => {
                 let value = bus!(vm.memory.read_u32(at));
                 self.set_gte_data(vm, rt as u32, value)?;
             }
             58 => {
                 let value = self.gte_data(vm, rt as u32)?;
+                vm.memory.program = true;
                 bus!(vm.memory.write_u32(at, value));
+                tell(address, 2, value);
             }
             _ => self.r3000_raise(vm, state, cpu, RESERVED, current, in_slot)?,
         }
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests;

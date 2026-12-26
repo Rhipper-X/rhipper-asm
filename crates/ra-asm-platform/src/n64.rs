@@ -762,7 +762,7 @@ mod tests {
 
     #[test]
     fn the_pif_answers_a_controller_s_status_and_its_buttons() {
-        let pressed = pad::State { buttons: pad::CROSS | pad::START | pad::UP, sticks: [0x80, 0x80, 0xff, 0x00] };
+        let pressed = pad::State { buttons: pad::CROSS | pad::START | pad::UP, sticks: [0x80, 0x80, 0xff, 0x00], mode: false };
         let capture = Capture::new().press(0, 0, pressed);
         let (mut n64, mut ram) = (N64::new(Host::headless(&capture)), Ram::new(RDRAM, 0x1000));
         // A status request and a read on the first port, a read on the empty second, the end.

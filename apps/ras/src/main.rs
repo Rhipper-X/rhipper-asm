@@ -3,14 +3,19 @@
 
 mod annotations;
 mod bisect;
+mod bootstrap;
 mod cards;
 mod case;
 mod diff;
 mod disasm;
+mod disc_boot;
+mod disc_with;
 mod doctor;
 mod emit;
+mod export;
 mod functions;
 mod java;
+mod kernel_c;
 mod lift;
 mod lockstep;
 mod machines;
@@ -19,12 +24,16 @@ mod plugins;
 mod port;
 mod preflight;
 mod project;
+mod real_c;
+mod refine;
 mod report;
 mod run;
 mod score;
 mod serve;
+mod shadow;
 mod signatures;
 mod smoke;
+mod source;
 mod trace;
 mod verify;
 mod xrefs;
@@ -56,7 +65,13 @@ struct Options {
 
 /// Loads `pe` and applies the `--signatures` to it.
 fn load(pe: &Path, signatures: &[PathBuf]) -> anyhow::Result<ra_asm_pe::Image> {
-    let mut image = ra_asm_pe::load(pe)?;
+    // A disc image is the program its `SYSTEM.CNF` boots: the executable is read off the disc.
+    let mut image = if disc_boot::is_disc(pe) {
+        let (name, bytes) = disc_boot::boot_exe(pe)?;
+        ra_asm_pe::Image::parse(bytes).with_context(|| format!("{name} on {} is not an executable this loader reads", pe.display()))?
+    } else {
+        ra_asm_pe::load(pe)?
+    };
     if !signatures.is_empty() {
         signatures::apply_files(&mut image, signatures)?;
     }
@@ -74,6 +89,20 @@ struct Cut {
     /// Stop after this many lines and print how many were left out.
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
+    /// Keep the lines that hold an IR call, with or without a result: one more alternative beside
+    /// the `--match` texts. Only `ras lift` sets it, from its `--calls`.
+    #[arg(skip)]
+    calls: bool,
+}
+
+/// Whether an IR line is a call instruction, `call` or `tail call`, after its result's name if any.
+fn is_call(line: &str) -> bool {
+    let inst = line.trim_start();
+    let inst = match inst.split_once(" = ") {
+        Some((name, rest)) if name.starts_with('%') && !name.contains(' ') => rest,
+        _ => inst,
+    };
+    inst.starts_with("call ") || inst.starts_with("tail call ")
 }
 
 impl Cut {
@@ -81,15 +110,15 @@ impl Cut {
     fn print(&self, text: &str) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut out = std::io::stdout().lock();
-        if self.matches.is_empty() && self.limit.is_none() {
+        if self.matches.is_empty() && self.limit.is_none() && !self.calls {
             return out.write_all(text.as_bytes());
         }
         let needles: Vec<String> = self.matches.iter().map(|m| m.to_lowercase()).collect();
         let (mut kept, mut left) = (0usize, 0usize);
         for line in text.lines() {
-            if !needles.is_empty() {
+            if !needles.is_empty() || self.calls {
                 let lower = line.to_lowercase();
-                if !needles.iter().any(|n| lower.contains(n.as_str())) {
+                if !(self.calls && is_call(line) || needles.iter().any(|n| lower.contains(n.as_str()))) {
                     continue;
                 }
             }
@@ -223,6 +252,10 @@ enum Command {
         /// writes): those in the image's code are functions of it, though nothing in the image names them.
         #[arg(long, value_name = "FILE")]
         entries: Option<PathBuf>,
+        /// The code a run of the program loaded into RAM (the directory beside its `--entries` file): each record is written as
+        /// source of its own under `<out>/loaded/<address>-<hash>`, its calls into the program by the program's function names.
+        #[arg(long, value_name = "DIR")]
+        loaded: Option<PathBuf>,
         /// Stop the raise once this many seconds have passed since the command began, naming the function and the step it was
         /// at, and exit non-zero.
         #[arg(long, value_name = "SECONDS")]
@@ -266,12 +299,15 @@ enum Command {
         /// at a time.
         #[arg(long)]
         timings: bool,
+        /// Keep each line that holds a call, void or not, beside the lines `--match` keeps; `--limit` counts them too.
+        #[arg(long)]
+        calls: bool,
         #[command(flatten)]
         cut: Cut,
     },
     /// A console's program as a program of this machine: the image lifted whole (a ROM with the
     /// programs it keeps for RAM), compiled, and linked with its console's machine. Writes
-    /// `program.ll`, `port.c` and `image.bin` into `--out`, puts the run's library beside them
+    /// `program.ll`, `port.c`, `image.bin` and `tables.bin` into `--out`, puts the run's library beside them
     /// and builds the executable with clang; it runs as `ras run` does, its functions compiled.
     Port {
         pe: PathBuf,
@@ -291,6 +327,14 @@ enum Command {
         /// programs nothing in them names.
         #[arg(long, value_name = "FILE")]
         entries: Option<PathBuf>,
+        /// The directory of the code a port's run loaded (beside its `--entries` file, `<stem>-loaded`): each record is
+        /// one more program of the port, its functions compiled and run while the RAM holds their bytes.
+        #[arg(long, value_name = "DIR")]
+        loaded: Option<PathBuf>,
+        /// Write the kernel the ROM keeps in RAM as C (`kernel.c`) in place of its IR, compiled with debug information:
+        /// a debugger stops in its exception handler and steps through its source while the console runs.
+        #[arg(long)]
+        kernel_c: bool,
         #[arg(long)]
         quiet: bool,
     },
@@ -354,6 +398,123 @@ enum Command {
         /// Stop the run after this many instructions of the IR; zero for no limit.
         #[arg(long, default_value_t = 0)]
         limit: u64,
+    },
+    /// Writes a PlayStation disc with another program in the place of the one it boots: a raw image,
+    /// and its cue sheet beside it.
+    Disc {
+        disc: PathBuf,
+        /// The program (an executable of the same size) to put on it.
+        #[arg(long)]
+        program: PathBuf,
+        /// The image to write, a `.bin`.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Writes a port as a folder that runs by itself: the program, its library and the disc's data
+    /// as files, so that it needs no disc; and with `--source` what it is made from.
+    Export {
+        /// The port's program, as `ras port` built it.
+        port: PathBuf,
+        /// The disc whose data goes with it.
+        #[arg(long)]
+        disc: Option<PathBuf>,
+        /// The code the port's runs found, the `-loaded` directory beside its `--entries`, to start
+        /// the folder's cache with. The program makes one as it runs otherwise.
+        #[arg(long)]
+        loaded: Option<PathBuf>,
+        /// A PlayStation disc, program or BIOS the port is of: its C goes into the folder with
+        /// what builds it, and a page that says how much of it is C. Repeatable.
+        #[arg(long)]
+        source: Vec<PathBuf>,
+        /// The entries the port's runs found: functions nothing in the program names, for its C.
+        #[arg(long)]
+        entries: Option<PathBuf>,
+        /// The folder to write.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// A console's program and the same one with functions rebuilt, on two machines at the same
+    /// time: every call with its arguments and every result of one is held against the other's,
+    /// and where the two part is told. The exit code is 0 when they never did.
+    Shadow {
+        original: PathBuf,
+        rebuilt: PathBuf,
+        /// The functions, a line each: address, size, name, how many arguments, whether it gives
+        /// a result.
+        #[arg(long)]
+        functions: PathBuf,
+        /// Where the rebuilt functions are, a line each: name, address.
+        #[arg(long)]
+        places: PathBuf,
+        /// How many frames to run.
+        #[arg(long, default_value_t = 700)]
+        frames: u64,
+        /// The disc in both drives.
+        #[arg(long)]
+        disc: Option<PathBuf>,
+        /// The BIOS ROM that loads the two, when they are programs and no ROMs themselves.
+        #[arg(long)]
+        bios: Option<PathBuf>,
+        /// Buttons held in both, as `ras run` takes them. Repeatable.
+        #[arg(long)]
+        pad: Vec<String>,
+        /// A function that reads a clock, which no two builds find at the same time (`<name>`, or
+        /// `<name>:<n>` for its first calls only, where a wait reads the same clock): its result is
+        /// made the same in both. Repeatable.
+        #[arg(long)]
+        same: Vec<String>,
+        /// Stop after this many differences of arguments and results.
+        #[arg(long, default_value_t = 12)]
+        most: usize,
+        /// Hold the RAM of the two against each other at this call or return, and end there.
+        #[arg(long)]
+        ram: Option<u64>,
+        /// Hold all the RAM of the two against each other at every call of these functions, which the
+        /// program's main loop calls once a round (by commas), and tell who stored what differs.
+        #[arg(long)]
+        ram_each: Option<String>,
+        /// Tell every store to this word of the RAM too (hexadecimal; more than once for more).
+        #[arg(long, requires = "ram_each")]
+        watch: Vec<String>,
+        /// Call a function in both as a pass ends: `<pass>:<function>:<argument>`.
+        #[arg(long, requires = "ram_each")]
+        call: Vec<String>,
+        /// Keep the memory cards of the two in `original` and `rebuilt` here.
+        #[arg(long)]
+        files: Option<PathBuf>,
+        /// Put the frames of the two as pictures into `original` and `rebuilt` here.
+        #[arg(long)]
+        frame_dir: Option<PathBuf>,
+    },
+    /// Writes the C of a PlayStation program (its executable, its disc or a BIOS ROM) for the
+    /// console's own compiler: ordinary functions, which built again take the old ones' places.
+    /// `functions.txt` beside it lists every function, with why it is kept if it is.
+    Decompile {
+        pe: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// The entries a run found (what `--entries` of a port writes): functions nothing in the
+        /// program names.
+        #[arg(long)]
+        entries: Option<PathBuf>,
+    },
+    /// Makes the C of a program's functions into what somebody would write: values where they are
+    /// used, the structures of a file of what is known, a source for each part.
+    Refine {
+        /// The directory of the C, with its `bios.h`.
+        from: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// The structures, variables, functions and sources that are known.
+        #[arg(long)]
+        known: Option<PathBuf>,
+        /// The functions that are not to have everything done to them: `<name> <level>` a line, 0
+        /// to 4.
+        #[arg(long)]
+        levels: Option<PathBuf>,
+        /// The image of the program, for the texts its functions name.
+        #[arg(long)]
+        image: Option<PathBuf>,
     },
     /// The program through the IR interpreter: what it prints goes to stdout, its exit code is
     /// the command's. The lift traps and the faults of the machine stop the run with a message
@@ -466,6 +627,15 @@ enum Command {
         /// events` or the first event that differs, with the function that made it on each side.
         #[arg(long, conflicts_with_all = ["structure", "ir"])]
         sessions: bool,
+    },
+    /// Fetches and builds what the `example.toml` of a directory names: an open source program at a
+    /// pinned commit, its reference binary and the `rhipper.json` of a project in `port`, which
+    /// `ras pipeline` then ports.
+    Bootstrap {
+        dir: PathBuf,
+        /// Fetch the sources and the data and build nothing.
+        #[arg(long)]
+        fetch: bool,
     },
     /// The steps from the reference binary to a running port: unpack (of a packed reference),
     /// analyze, lift, emit, build and run, in the project whose `rhipper.json` is in `--project` (the current directory without it).
@@ -746,7 +916,8 @@ fn command() -> anyhow::Result<()> {
         Command::Functions { pe, pdata: true } => report::functions(&load(&pe, sigs)?, true, json),
         Command::Functions { pe, pdata: false } => functions::functions(&load(&pe, sigs)?, json),
         Command::Cfg { pe, address } => functions::cfg(&load(&pe, sigs)?, disasm::parse_address(&address)?, json),
-        Command::Lift { pe, out, quiet, level, standalone, report, x87, only, deadline: _, timings: _, cut } => {
+        Command::Lift { pe, out, quiet, level, standalone, report, x87, only, deadline: _, timings: _, calls, mut cut } => {
+            cut.calls = calls;
             let standalone = standalone || level == ra_asm_lift::RaiseLevel::Abi;
             lift::lift(&load(&pe, sigs)?, out.as_deref(), &lift::Options { level, standalone, quiet, report, json, x87, only, cut })
         }
@@ -777,7 +948,7 @@ fn command() -> anyhow::Result<()> {
             signatures::recognize(&mut image, &from, write.as_deref(), json)
         }
         Command::Signatures { pe, .. } => signatures::signatures(&load(&pe.context("a PE image is required")?, sigs)?, json),
-        Command::Emit { pe, lang, out, quiet, x87, hand, project, checked, only, with, times, entries, deadline: _ } => emit::emit(
+        Command::Emit { pe, lang, out, quiet, x87, hand, project, checked, only, with, times, entries, loaded, deadline: _ } => emit::emit(
             &load(&pe, sigs)?,
             &lang,
             out.as_deref(),
@@ -790,6 +961,7 @@ fn command() -> anyhow::Result<()> {
             &with,
             times,
             entries.as_deref(),
+            loaded.as_deref(),
         ),
         Command::Java { classes, ll, c, main, port, no_build, run, args, limit } => {
             java::java(&classes, &java::Options { ll, c, main, port, no_build, run, args, limit, json })
@@ -797,8 +969,71 @@ fn command() -> anyhow::Result<()> {
         Command::Riscv { program, ll, port, no_build, run, limit } => {
             machines::machine(&program, &machines::Options { ll, port, no_build, run, limit })
         }
-        Command::Port { pe, out, name, no_build, quiet, with, entries } => {
-            port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries })
+        Command::Port { pe, out, name, no_build, quiet, with, entries, loaded, kernel_c } => {
+            port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded, kernel_c })
+        }
+        Command::Decompile { pe, out, entries } => {
+            let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
+            real_c::decompile(&load(&pe, sigs)?, &out, &entries)
+        }
+        Command::Refine { from, out, known, levels, image } => {
+            let read = |path: PathBuf| std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()));
+            refine::refine(&refine::Options { from, out, known: known.map(read).transpose()?, levels, image })
+        }
+        Command::Export { port, disc, loaded, source, entries, out } => {
+            let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
+            let options = export::Options {
+                port: &port,
+                disc: disc.as_deref(),
+                out: &out,
+                loaded: loaded.as_deref(),
+                source: &source,
+                entries: &entries,
+            };
+            println!("{}", export::export(&options)?.display());
+            Ok(())
+        }
+        Command::Disc { disc, program, out } => {
+            println!("{}", disc_with::write(&disc, &program, &out)?.display());
+            Ok(())
+        }
+        Command::Shadow {
+            original,
+            rebuilt,
+            functions,
+            places,
+            frames,
+            disc,
+            bios,
+            pad,
+            same,
+            most,
+            ram,
+            ram_each,
+            watch,
+            call,
+            files,
+            frame_dir,
+        } => {
+            let alike = shadow::shadow(&shadow::Options {
+                original,
+                rebuilt,
+                functions,
+                places,
+                frames,
+                disc,
+                bios,
+                pad,
+                same,
+                most,
+                ram,
+                ram_each,
+                watch,
+                call,
+                files,
+                frame_dir,
+            })?;
+            std::process::exit(i32::from(!alike))
         }
         Command::Run {
             pe,
@@ -828,6 +1063,8 @@ fn command() -> anyhow::Result<()> {
                 image.rom_boots = true;
             }
             let headless = headless || frames.is_some() || frame_dir.is_some() || wav.is_some();
+            // A disc image given as the program is also the disc in the drive.
+            let disc = disc.or_else(|| disc_boot::is_disc(&pe).then(|| pe.clone()));
             let console = run::console(&image, headless, frames, frame_dir, &pad, disc, files)?;
             let limit = limit.unwrap_or(if console.is_some() { 0 } else { 2_000_000_000 });
             let code = run::run(&image, &run::Options { level, x87, trace, limit, args, quiet, facts, record, console, wav })?;
@@ -860,6 +1097,7 @@ fn command() -> anyhow::Result<()> {
             let options = pipeline::Options { from: step(from)?, only: step(only)?, timeout, config, rebuild, stats };
             pipeline::run(&pipeline::project_dir(project.as_deref()), &options)
         }
+        Command::Bootstrap { dir, fetch } => bootstrap::bootstrap(&dir, fetch),
         Command::Plugins { project } => plugins::list(project.as_deref(), json),
         Command::Preflight { path } => preflight::preflight(&path, sigs, json),
         Command::Score { source: Some(source), .. } => score::score(&source, json),

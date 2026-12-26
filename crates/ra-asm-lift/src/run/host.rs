@@ -860,17 +860,20 @@ impl<'a> Runtime<'a> {
             // A console's BIOS, kernel and devices are its machine's.
             n if n.starts_with("ra_bios_") => self.console_call(vm, &n["ra_bios_".len()..], args),
             n if n.starts_with("ra_ee_") => self.console_call(vm, &n["ra_ee_".len()..], args),
-            n if n.starts_with("ra_gte_") => super::console::gte(vm, args),
+            n if n.starts_with("ra_gte_") => {
+                let word = self.psx_gte_word(vm, arg(args, 1) as u32)?;
+                super::console::gte(vm, &[Value::Int(u128::from(arg(args, 0))), Value::Int(u128::from(word))])
+            }
             crate::state::PSX_EXCEPTION => {
                 self.psx_raised(vm, arg(args, 0), arg(args, 1) as u32, arg(args, 2) as u32)?;
                 int(0)
             }
             crate::state::PSX_JUMP => {
-                self.psx_jump(arg(args, 1))?;
+                self.psx_jump(vm, arg(args, 1))?;
                 self.machine_call(vm, arg(args, 0), arg(args, 1))
             }
             crate::state::PSX_RETURN => {
-                self.psx_returns(arg(args, 1) as u32)?;
+                self.psx_returns(vm, arg(args, 0), arg(args, 1) as u32)?;
                 int(0)
             }
             crate::state::PSX_STATUS => {
@@ -1251,7 +1254,7 @@ impl<'a> Runtime<'a> {
     fn machine_call(&mut self, vm: &mut Vm<'_>, state: u64, target: u64) -> Result<Value, Stop> {
         // A jump of a kernel's handler back to where its exception was taken ends the handler,
         // whatever is at the address.
-        if self.r3000() && self.r3000_leaves(target as u32)? {
+        if self.r3000() && self.r3000_leaves(vm, state, target as u32)? {
             return Err(Stop::fault(super::r3000::RETURNED));
         }
         vm.record_call(target);
@@ -1262,9 +1265,8 @@ impl<'a> Runtime<'a> {
             let result = (|| {
                 match self.psx_lifted(vm, target)? {
                     Some(at) => {
-                        let name = vm.name_at(at).unwrap_or_default().to_owned();
                         let link = vm.memory.read_u64(state + 8 * 31)? as u32;
-                        vm.call_named(self, &name, vec![Value::Int(u128::from(state))])?;
+                        vm.call_lifted(self, at, state)?;
                         self.psx_returned(vm, state, link)?;
                     }
                     None => self.r3000_call(vm, state, target)?,
@@ -1276,6 +1278,7 @@ impl<'a> Runtime<'a> {
             return int(0);
         }
         match vm.symbol_at(target).cloned() {
+            Some(Symbol::Compiled(_)) => vm.call_lifted(self, target, state).and_then(|()| int(0)),
             Some(Symbol::Function(_)) => {
                 let name = vm.name_at(target).unwrap_or_default().to_owned();
                 vm.call_named(self, &name, vec![Value::Int(u128::from(state))])?;

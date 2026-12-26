@@ -108,6 +108,15 @@ with defaults for all of them, the directory of the translation, its language, t
 to run the port. Each step logs to `build/pipeline/<step>.log`, the build writes a
 `CMakeLists.txt` for a project that has none, and a regeneration says which functions changed.
 
+`ras bootstrap` makes such a project from an `example.toml`: it fetches an open source program at a
+pinned commit and builds the reference. `examples/` has three.
+
+`ras-gui` is a window over the same command line: open or drop a program, a PS1 BIOS or a disc,
+read what it is, look through its functions, run it from its IR, recompile it and run the result.
+It runs the `ras` beside it, so build them together:
+`cargo build --release -p ras -p ra-asm-port -p ras-gui`. What it recompiles goes to `Rhipper Asm`
+in the user's directory.
+
 ## What the analysis and the raise know
 
 - **Names.** A PDB or a link map beside the image names every function and says which library
@@ -151,13 +160,14 @@ to run the port. Each step logs to `build/pipeline/<step>.log`, the build writes
 | `ra-asm-verify` | Function vectors: the recorder, the replayer at each level, the generator for functions no run entered |
 | `ra-asm-wasm` | A sandboxed WebAssembly interpreter for the engine's plugins |
 | `ras` (app) | The command line and the service |
+| `ras-gui` (app) | The window: titles opened, described, run and recompiled through `ras` |
 
 `runtime/` is what a port links: `driver.c` and `rhipper.h` for C and C++, `rhipper.rs` for Rust,
 `verify.c` and `replay.c` for a port that checks itself against recorded vectors.
 
 ## Tests
 
-`cargo test` is the fast tier and the gate of every change: no tool but cargo, since the fixtures
+`cargo test` is the fast tier and the gate of every milestone: no tool but cargo, since the fixtures
 under `testdata/` are committed as binaries beside their sources. They are small programs built
 by clang for Windows, Linux and macOS, and by the open console SDKs in WSL (PSn00bSDK, ps2dev,
 pspdev, libdragon, KallistiOS); `testdata/README.md` says what each one holds and how it was
@@ -168,13 +178,17 @@ The slow tier is behind the `oracle` feature of `ra-asm-lift`, `ra-asm-emit` and
 every fixture's port with clang at every level and compares its output with the native program's.
 A nightly workflow runs it, and another fuzzes the loaders and the decoders.
 
+On GitHub a pull request gets a quick check: the format, the unit tests and the fixtures' manifest.
+One labelled `milestone` runs both tiers whole, on every push to it while it has the label, and so
+does a tag `milestone-<name>` on the commit it names.
+
 `docs/scoreboard.md` is the state of the fixtures in one table: 59 programs today, with the
 functions lifted at each level, the traps, the functions whose vectors replay, and the gotos and
 casts per thousand lines of the C. `cargo run -p ras -- score --write testdata/bin` rewrites it.
 
 ## Release
 
-A tag `v<version>` that matches the workspace version in `Cargo.toml` runs
+Merging a pull request labelled `milestone` or `release`, or a tag `v<version>` of its commit, runs
 `.github/workflows/release.yml`: the tests on Windows and Linux, a release build of `ras` for each
 host, and a GitHub release with `version.txt` and `ras-<version>-<host>.zip` (the binary with the
 runtime files) with its `.sha256` for `windows-x64`, `linux-x64`, `macos-x64` and `macos-arm64`.

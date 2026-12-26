@@ -20,13 +20,13 @@ The board of the fixtures, written by `ras score --write` over `testdata/bin`. `
 | control32.exe | ok | 15 | 15 | 15 | 0 | 0 | 14 | 14 | 66 | 0 | 133 | 689 | 0.0 | 425.3 |
 | control64-O1.exe | ok | 15 | 15 | 15 | 0 | 0 | 14 | 14 | 32 | 0 | 68 | 343 | 0.0 | 393.6 |
 | control64.exe | ok | 15 | 15 | 15 | 0 | 0 | 14 | 14 | 66 | 0 | 133 | 365 | 0.0 | 397.3 |
-| control_mips | ok | 23 | 23 | 23 | 1 | 1 | 17 | 17 | 11 | 0 | 70 | 577 | 0.0 | 351.8 |
-| control_mipsel | ok | 23 | 23 | 23 | 1 | 1 | 17 | 17 | 11 | 0 | 70 | 547 | 0.0 | 462.5 |
-| cortexm.elf | ok | 6 | 6 | 6 | 0 | 0 | 4 | 4 | 2 | 0 | 4 | 223 | 0.0 | 322.9 |
+| control_mips | ok | 23 | 23 | 23 | 1 | 1 | 17 | 17 | 11 | 0 | 70 | 572 | 0.0 | 353.1 |
+| control_mipsel | ok | 23 | 23 | 23 | 1 | 1 | 17 | 17 | 11 | 0 | 70 | 552 | 0.0 | 456.5 |
+| cortexm.elf | ok | 6 | 6 | 6 | 0 | 0 | 4 | 4 | 2 | 0 | 4 | 209 | 0.0 | 267.9 |
 | crt64.exe | ok | 15 | 15 | 15 | 0 | 0 | 3 | 3 | 4 | 0 | 8 | 1388 | 0.0 | 2792.5 |
 | dispatch32.exe | ok | 8 | 8 | 8 | 0 | 0 | 8 | 8 | 15 | 0 | 33 | 270 | 0.0 | 274.1 |
 | dispatch64.exe | ok | 8 | 8 | 8 | 0 | 0 | 8 | 8 | 15 | 0 | 33 | 153 | 0.0 | 313.7 |
-| draw_psx.exe | timeout | 55 | - | 55 | 0 | 0 | 34 | - | 65 | 0 | 114 | 3580 | 13.1 | 538.0 |
+| draw_psx.exe | ok | 55 | 55 | 55 | 0 | 0 | 44 | 44 | 65 | 0 | 114 | 3526 | 13.3 | 520.1 |
 | exports32.dll | ok | 4 | 4 | 4 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 123 | 0.0 | 154.5 |
 | exports64.dll | ok | 4 | 4 | 4 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 82 | 0.0 | 134.1 |
 | exports_host32.exe | ok | 3 | 3 | 3 | 0 | 0 | 2 | 2 | 8 | 0 | 25 | 314 | 3.2 | 468.2 |
@@ -37,10 +37,10 @@ The board of the fixtures, written by `ras score --write` over `testdata/bin`. `
 | float32.exe | ok | 6 | 6 | 6 | 0 | 0 | 6 | 6 | 27 | 0 | 78 | 621 | 0.0 | 458.9 |
 | float64.exe | ok | 7 | 7 | 7 | 0 | 0 | 7 | 7 | 36 | 0 | 72 | 428 | 0.0 | 415.9 |
 | floata64.exe | ok | 7 | 7 | 7 | 0 | 0 | 7 | 7 | 36 | 0 | 36 | 351 | 0.0 | 487.2 |
-| gte_psx.exe | ok | 8 | 8 | 8 | 0 | 0 | 5 | 5 | 6 | 0 | 28 | 493 | 0.0 | 525.4 |
-| hello32-upx.exe | timeout | 3 | 3 | 3 | 1 | 1 | 2 | 3 | 2 | 0 | 22 | 16916 | 0.4 | 497.3 |
+| gte_psx.exe | ok | 8 | 8 | 8 | 0 | 0 | 8 | 8 | 11 | 0 | 23 | 349 | 0.0 | 607.4 |
+| hello32-upx.exe | ok | 3 | 3 | 3 | 1 | 1 | 2 | 3 | 2 | 0 | 22 | 16916 | 0.4 | 497.3 |
 | hello32.exe | ok | 2 | 2 | 2 | 0 | 0 | 2 | 2 | 1 | 0 | 2 | 163 | 0.0 | 239.3 |
-| hello64-upx.exe | timeout | 6 | 6 | 6 | 0 | 0 | 2 | 2 | 2 | 0 | 22 | 8524 | 0.6 | 1929.7 |
+| hello64-upx.exe | ok | 6 | 6 | 6 | 0 | 0 | 2 | 2 | 2 | 0 | 22 | 8524 | 0.6 | 1929.7 |
 | hello64.exe | ok | 2 | 2 | 2 | 0 | 0 | 2 | 2 | 1 | 0 | 2 | 84 | 0.0 | 226.2 |
 | hello_linux64 | ok | 4 | 4 | 4 | 0 | 0 | 4 | 4 | 2 | 0 | 4 | 134 | 0.0 | 246.3 |
 | hello_linux_a64 | ok | 5 | 5 | 5 | 0 | 0 | 4 | 4 | 2 | 0 | 4 | 160 | 0.0 | 312.5 |
@@ -48,7 +48,7 @@ The board of the fixtures, written by `ras score --write` over `testdata/bin`. `
 | hello_macos_x64 | ok | 4 | 4 | 4 | 0 | 0 | 4 | 4 | 2 | 0 | 4 | 109 | 0.0 | 119.3 |
 | hello_mips | ok | 8 | 8 | 8 | 1 | 1 | 4 | 4 | 3 | 0 | 5 | 150 | 0.0 | 233.3 |
 | hello_mipsel | ok | 8 | 8 | 8 | 1 | 1 | 4 | 4 | 3 | 0 | 5 | 145 | 0.0 | 241.4 |
-| hello_psx.exe | ok | 7 | 7 | 7 | 0 | 0 | 7 | 7 | 6 | 0 | 12 | 178 | 0.0 | 427.0 |
+| hello_psx.exe | ok | 7 | 7 | 7 | 0 | 0 | 7 | 7 | 6 | 0 | 12 | 218 | 0.0 | 357.8 |
 | helloa64.exe | ok | 2 | 2 | 2 | 0 | 0 | 2 | 2 | 1 | 0 | 1 | 87 | 0.0 | 183.9 |
 | inline32.exe | ok | 5 | 5 | 5 | 0 | 0 | 5 | 5 | 38 | 0 | 76 | 261 | 0.0 | 287.4 |
 | inline64.exe | ok | 5 | 5 | 5 | 0 | 0 | 5 | 5 | 38 | 0 | 76 | 180 | 0.0 | 288.9 |
@@ -76,13 +76,13 @@ The board of the fixtures, written by `ras score --write` over `testdata/bin`. `
 | x64sys | ok | 9 | 9 | 9 | 0 | 0 | 9 | 8 | 2 | 0 | 50 | 163 | 0.0 | 184.0 |
 | x86sys | ok | 9 | 9 | 9 | 0 | 0 | 9 | 8 | 18 | 0 | 34 | 280 | 0.0 | 282.1 |
 | xbe32.xbe | ok | 3 | 3 | 3 | 0 | 0 | 3 | 3 | 12 | 0 | 24 | 167 | 0.0 | 467.1 |
-| total | 66/70 ok | 580 | 525 | 580 | 6 | 6 | 481 | 440 | 1227 | 0 | 2516 | 70346 | 1.1 | 679.3 |
+| total | 69/70 ok | 580 | 580 | 580 | 6 | 6 | 494 | 487 | 1232 | 0 | 2511 | 70174 | 1.1 | 678.7 |
 
 | pending list | entries |
 |---|---|
 | testdata/csmith/EMIT_PENDING.txt | 67 |
 | testdata/csmith/PENDING.txt | 42 |
-| testdata/levels/PENDING.txt | 2 |
+| testdata/levels/PENDING.txt | 1 |
 | testdata/vectors/arm32/PENDING.txt | 3 |
 | testdata/vectors/arm64/PENDING.txt | 0 |
 | testdata/vectors/fn/TREE_PENDING.txt | 0 |
@@ -91,7 +91,7 @@ The board of the fixtures, written by `ras score --write` over `testdata/bin`. `
 | testdata/vectors/x86/PENDING.txt | 1 |
 | testdata/vectors/x86_64/PENDING.txt | 0 |
 | testdata/vectors/x87/PENDING.txt | 29 |
-| total | 144 |
+| total | 143 |
 
 | oracle | ignored tests |
 |---|---|

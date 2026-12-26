@@ -44,18 +44,35 @@ pub mod profile {
         Draw,
         Sound,
         Show,
+        Decode,
     }
 
-    static NANOS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    /// How many there are.
+    pub const PARTS: usize = 4;
 
-    fn on() -> bool {
+    static NANOS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+    /// The time counted under each part so far.
+    pub fn nanos() -> [u64; PARTS] {
+        std::array::from_fn(|part| NANOS[part].load(Ordering::Relaxed))
+    }
+
+    /// Whether the times are kept: for the run's end (`RA_RUN_STATS`), or to say of late frames
+    /// as they happen (`RA_SLOW_FRAMES`).
+    pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("RA_RUN_STATS").is_some())
+        *ON.get_or_init(|| std::env::var_os("RA_RUN_STATS").is_some() || says())
     }
 
-    /// The clock's reading, when the times are kept.
+    /// Whether the run says so on stderr when frames were late.
+    fn says() -> bool {
+        static SAYS: OnceLock<bool> = OnceLock::new();
+        *SAYS.get_or_init(|| std::env::var_os("RA_SLOW_FRAMES").is_some())
+    }
+
+    /// The clock's reading, when the times are kept or looked at as the run goes.
     pub fn start() -> Option<Instant> {
-        on().then(Instant::now)
+        (on() || crate::meter::on()).then(Instant::now)
     }
 
     /// Counts the time since `started` under `part`.
@@ -101,9 +118,13 @@ pub mod profile {
         all
     }
 
-    /// Says what the run's thread does from here on, and gives what it did before.
+    /// Says what the run's thread does from here on, and gives what it did before. The run's
+    /// thread alone says so, at every call between the program and the run: a load and a store,
+    /// where a swap would lock the memory each time.
     pub fn phase(now: u8) -> u8 {
-        PHASE.swap(now, Ordering::Relaxed)
+        let before = PHASE.load(Ordering::Relaxed);
+        PHASE.store(now, Ordering::Relaxed);
+        before
     }
 
     /// Starts the sampler, when the times are kept: a thread that notes the phase every
@@ -113,6 +134,8 @@ pub mod profile {
             std::thread::spawn(|| {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(1));
+                    #[cfg(windows)]
+                    code::sample();
                     let phase = PHASE.load(Ordering::Relaxed).min(7);
                     SAMPLES[usize::from(phase)].fetch_add(1, Ordering::Relaxed);
                     if phase >= 5
@@ -126,6 +149,207 @@ pub mod profile {
         }
     }
 
+    /// Where the run's thread stands in the machine's own code, a sample a millisecond: with
+    /// `RA_CODE_SAMPLES` naming a file, a line of the module's file name, the offset in it and
+    /// the phase for each sample, which `llvm-symbolizer --relative-address --obj=<module>` gives the names of.
+    #[cfg(windows)]
+    mod code {
+        use std::ffi::c_void;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Mutex, OnceLock};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+            fn OpenThread(access: u32, inherit: i32, id: u32) -> isize;
+            fn SuspendThread(thread: isize) -> u32;
+            fn ResumeThread(thread: isize) -> u32;
+            fn GetThreadContext(thread: isize, context: *mut Context) -> i32;
+            fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut isize) -> i32;
+            fn GetModuleFileNameW(module: isize, name: *mut u16, size: u32) -> u32;
+        }
+
+        /// The x64 `CONTEXT`: its flags are at 0x30 and `rip` at 0xf8.
+        #[repr(C, align(16))]
+        struct Context([u8; 1232]);
+
+        static THREAD: AtomicU32 = AtomicU32::new(0);
+        static OUT: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+
+        fn out() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+            OUT.get_or_init(|| {
+                let file = std::fs::File::create(std::env::var_os("RA_CODE_SAMPLES")?).ok()?;
+                Some(Mutex::new(std::io::BufWriter::new(file)))
+            })
+            .as_ref()
+        }
+
+        /// The thread this runs on is the run's.
+        pub(super) fn here() {
+            // SAFETY: the call takes nothing.
+            THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+        }
+
+        pub(super) fn sample() {
+            let (Some(out), id @ 1..) = (out(), THREAD.load(Ordering::Relaxed)) else { return };
+            static HANDLE: OnceLock<isize> = OnceLock::new();
+            // SAFETY: the handle is the run's own thread's, for suspending it and reading its
+            // context; between the two calls nothing here allocates or locks. The context is a
+            // local of the size and the alignment the call asks for.
+            let at = unsafe {
+                let thread = *HANDLE.get_or_init(|| OpenThread(0x0002 | 0x0008, 0, id));
+                if thread == 0 || SuspendThread(thread) == u32::MAX {
+                    return;
+                }
+                let mut context = Context([0; 1232]);
+                context.0[0x30..0x34].copy_from_slice(&0x0010_0001u32.to_le_bytes());
+                let read = GetThreadContext(thread, &raw mut context);
+                ResumeThread(thread);
+                if read == 0 {
+                    return;
+                }
+                let mut rip = [0u8; 8];
+                rip.copy_from_slice(&context.0[0xf8..0x100]);
+                u64::from_le_bytes(rip)
+            };
+            let mut module = 0isize;
+            let mut name = [0u16; 260];
+            // SAFETY: the address is only looked up (flag 4) and the module's count left alone
+            // (flag 2); the name's buffer is as long as said.
+            let length = unsafe {
+                if GetModuleHandleExW(6, at as usize as *const c_void, &raw mut module) == 0 {
+                    return;
+                }
+                GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize
+            };
+            let name = String::from_utf16_lossy(&name[..length.min(260)]);
+            let file = name.rsplit('\\').next().unwrap_or_default();
+            if let Ok(mut out) = out.lock() {
+                let _ = writeln!(out, "{file} {:#x} {}", at - module.cast_unsigned() as u64, super::PHASE.load(Ordering::Relaxed));
+                let _ = out.flush();
+            }
+        }
+    }
+
+    /// A frame that took longer than the console's: what `--stats` says of it.
+    #[derive(Clone, Debug, Default)]
+    pub struct Slow {
+        pub frame: u64,
+        /// The milliseconds it took, the wait for its time left out, and those it had.
+        pub took: f64,
+        pub had: f64,
+        /// Of them, drawing, mixing sound and showing the frame before.
+        pub parts: [f64; 3],
+        /// The samples of each phase, about one a millisecond.
+        pub phases: [u64; 8],
+        /// The instructions the processor ran, and the three entries with the most of them.
+        pub processor: u64,
+        pub entries: Vec<(u32, u64)>,
+    }
+
+    impl std::fmt::Display for Slow {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let phases: Vec<String> =
+                PHASES.iter().zip(self.phases).filter(|&(_, n)| n > 0).map(|(name, n)| format!("{name} {n}")).collect();
+            let entries: Vec<String> = self.entries.iter().map(|(entry, n)| format!("{entry:#010x} {n}")).collect();
+            let [draw, sound, show] = self.parts;
+            write!(
+                f,
+                "frame {} took {:.1} of {:.1} ms: {draw:.1} drawing, {sound:.1} sound, {show:.1} showing; {} on the processor ({}); {}",
+                self.frame,
+                self.took,
+                self.had,
+                self.processor,
+                entries.join(", "),
+                phases.join(", ")
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct Frames {
+        began: Option<Instant>,
+        nanos: [u64; 3],
+        samples: [u64; 8],
+        entries: std::collections::HashMap<u32, u64>,
+        count: u64,
+        slow: Vec<Slow>,
+        /// Where in `slow` the late frames in a row that the run has not told of yet begin.
+        told: usize,
+    }
+
+    static FRAMES: std::sync::Mutex<Option<Frames>> = std::sync::Mutex::new(None);
+    /// The nanoseconds the window waited for a frame's time, which are no work of the run's.
+    static WAITED: AtomicU64 = AtomicU64::new(0);
+
+    /// The window waited this long for a frame's time.
+    pub fn waited(time: std::time::Duration) {
+        WAITED.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// The processor ran `instructions` more in a run of it that started at `entry`.
+    pub fn processed(entry: u32, instructions: u64) {
+        if on()
+            && let Ok(mut frames) = FRAMES.lock()
+        {
+            *frames.get_or_insert_with(Frames::default).entries.entry(entry).or_default() += instructions;
+        }
+    }
+
+    /// Frame `frame` is done, which the console shows for `had` seconds: it is kept if it took
+    /// longer than that.
+    pub fn frame(frame: u64, had: f64) {
+        if !on() {
+            return;
+        }
+        let Ok(mut frames) = FRAMES.lock() else { return };
+        let frames = frames.get_or_insert_with(Frames::default);
+        #[cfg(windows)]
+        code::here();
+        let now = Instant::now();
+        let waited = WAITED.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let nanos = [0, 1, 2].map(|part| NANOS[part].load(Ordering::Relaxed));
+        let samples = std::array::from_fn(|n| SAMPLES[n].load(Ordering::Relaxed));
+        frames.count += 1;
+        if let Some(began) = frames.began {
+            let took = (now - began).as_secs_f64() * 1e3 - waited;
+            if took > had * 1e3 {
+                let mut entries: Vec<(u32, u64)> = frames.entries.iter().map(|(&entry, &count)| (entry, count)).collect();
+                entries.sort_unstable_by_key(|&(entry, count)| (std::cmp::Reverse(count), entry));
+                let processor = entries.iter().map(|&(_, count)| count).sum();
+                entries.truncate(3);
+                frames.slow.push(Slow {
+                    frame,
+                    took,
+                    had: had * 1e3,
+                    parts: std::array::from_fn(|n| (nanos[n] - frames.nanos[n]) as f64 / 1e6),
+                    phases: std::array::from_fn(|n| samples[n] - frames.samples[n]),
+                    processor,
+                    entries,
+                });
+            }
+        }
+        // Late frames in a row are told of once, by the longest, when one is on time again or a
+        // second of them has gone by.
+        let late = &frames.slow[frames.told..];
+        if says()
+            && let (Some(first), Some(last)) = (late.first(), late.last())
+            && (last.frame != frame || late.len() >= 60)
+            && let Some(longest) = late.iter().max_by(|a, b| a.took.total_cmp(&b.took))
+        {
+            eprintln!("ra: {} late from frame {} to {}, the longest: {longest}", late.len(), first.frame, last.frame);
+            frames.told = frames.slow.len();
+        }
+        frames.entries.clear();
+        (frames.began, frames.nanos, frames.samples) = (Some(now), nanos, samples);
+    }
+
+    /// The frames of the run and those of them that took longer than the console's.
+    pub fn slow() -> (u64, Vec<Slow>) {
+        FRAMES.lock().ok().and_then(|frames| frames.as_ref().map(|f| (f.count, f.slow.clone()))).unwrap_or_default()
+    }
+
     /// The samples taken in each phase.
     pub fn samples() -> Vec<(&'static str, u64)> {
         PHASES.iter().enumerate().map(|(n, name)| (*name, SAMPLES[n].load(Ordering::Relaxed))).collect()
@@ -137,10 +361,13 @@ pub mod profile {
     }
 }
 
+mod chd;
 pub mod disc;
 pub mod dreamcast;
+pub mod extract;
 pub mod host;
 pub mod iso;
+pub mod meter;
 pub mod n64;
 pub mod pad;
 pub mod png;
@@ -150,6 +377,7 @@ pub mod psp;
 pub mod psx;
 pub mod raster;
 pub mod scanout;
+pub mod sector;
 #[cfg(windows)]
 pub mod window;
 
@@ -472,6 +700,26 @@ pub trait Platform {
     /// The cycles until the machine next does something of its own accord (a vertical blank, an
     /// answer of a device): what a program that only waits can be moved on by.
     fn idle(&self) -> u64;
+
+    /// The cycles of the machine's clock an instruction of its processor takes, when the
+    /// processor has it in its cache: two where a console's time is not counted closer, the mean
+    /// the processors of these consoles come to with their load delays and cache misses.
+    fn instruction_cycles(&self) -> u64 {
+        2
+    }
+
+    /// The cycles a load of `bits` at `address` adds to its instruction's, by what answers it;
+    /// none where [`Platform::instruction_cycles`] is a mean that holds them.
+    fn load_cycles(&self, _address: u64, _bits: u32) -> u64 {
+        0
+    }
+
+    /// The cycles a store of `bits` at `address` holds the bus for once it leaves the processor's
+    /// write queue, the next access waiting past them; none for a processor with no queue to
+    /// wait for.
+    fn store_cycles(&self, _address: u64, _bits: u32) -> u64 {
+        0
+    }
 
     /// Where a program's stack starts when its image names none, and where the stack of the
     /// machine's calls into the program does, with the room each nested call has: both in the

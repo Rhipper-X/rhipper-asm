@@ -23,6 +23,15 @@ oracle = []
 name = "smoke"
 required-features = ["oracle"]
 
+[[test]]
+name = "context"
+path = "tests/context.rs"
+
+[[test]]
+name = "psx_port"
+path = "tests/psx_port.rs"
+required-features = ["oracle"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -41,11 +50,13 @@ ra-asm-msp430.workspace = true
 ra-asm-sh.workspace = true
 ra-asm-lift.workspace = true
 ra-asm-pe.workspace = true
+ra-asm-platform.workspace = true
 ra-asm-verify.workspace = true
 ra-asm-wasm.workspace = true
 ra-asm-x86.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
 ra-asm-testing.workspace = true

@@ -27,15 +27,15 @@ fn mips_function_shows_its_delay_slots() {
     );
 
     // `strlen` of the PlayStation 2 fixture, whose loop closes on a likely branch.
-    let strlen = ras("ps2/hello.elf", &["0x102960", "0x138"]);
+    let strlen = ras("ps2/hello.elf", &["0x102b50", "0x138"]);
     for lines in [
-        "0x001029f4  beql\t$3, $zero, 0x1029d8\n\
-         0x001029f8    addiu\t$5, $5, 0x10   ; delay slot, taken edge only\n\
-         0x001029fc  b\t0x102a74\n",
-        "0x001029fc  b\t0x102a74\n0x00102a00    ",
+        "0x00102be4  beql\t$3, $zero, 0x102bc8\n\
+         0x00102be8    addiu\t$5, $5, 0x10   ; delay slot, taken edge only\n\
+         0x00102bec  b\t0x102c64\n",
+        "0x00102bec  b\t0x102c64\n0x00102bf0    ",
     ] {
         assert!(strlen.contains(lines), "no\n{lines}\nin:\n{strlen}");
     }
     assert!(strlen.lines().any(|l| l.ends_with("; delay slot")), "{strlen}");
-    assert!(!strlen.contains("\n0x001029fc    "), "a branch after a slot is no slot:\n{strlen}");
+    assert!(!strlen.contains("\n0x00102bec    "), "a branch after a slot is no slot:\n{strlen}");
 }

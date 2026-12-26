@@ -15,7 +15,7 @@ fn root() -> PathBuf {
 // region The Allegrex's integer instructions
 
 /// Where the PSP hello's `module_start` loads: the program of the Allegrex's cases overwrites it.
-const PSP_ENTRY: u64 = 0x0880_40ec;
+const PSP_ENTRY: u64 = 0x0880_4150;
 /// The operands: `$9` and `$10`; each case's result goes to `$11`.
 const A: u32 = 0xf0e1_d2c3;
 const B: u32 = 0x1234_5678;

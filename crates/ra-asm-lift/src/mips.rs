@@ -74,10 +74,14 @@ const T1: u8 = 9;
 const GP: u8 = 28;
 /// `sp`, the stack pointer.
 const SP: u8 = 29;
+/// `fp`, a frame's base where a function keeps one.
+const FP: u8 = 30;
 /// The VR4300's `Count`, coprocessor 0's register 9.
 const COUNT: u8 = 9;
 /// Coprocessor 0's status register.
 const STATUS: u8 = 12;
+/// Coprocessor 0's register of the address an address error was taken for.
+const BAD_VADDR: u8 = 8;
 /// The ticks of `Count` between two reads of it: a loop that polls it runs some eight
 /// instructions, a cycle each, and `Count` ticks every other cycle.
 const COUNT_STEP: i64 = 4;
@@ -123,6 +127,7 @@ pub fn lift_function(image: &Image, lifted: &mut Lifted, f: &Function) -> ra_asm
         upper: HashSet::new(),
         uppers: held_uppers(image, f),
         base: None,
+        base_value: None,
         indexed: HashMap::new(),
         base_index: None,
         ends: HashMap::new(),
@@ -221,6 +226,60 @@ fn keeps_registers(w: Word) -> bool {
         17 => (w.0 >> 17) & 1 == 0,
         _ => false,
     }
+}
+
+/// The most instructions after an R3000 load that [`overlap`] looks at: more than the slowest
+/// region's load adds to its instruction.
+const OVERLAP_MOST: u32 = 16;
+
+/// How many of the instructions after the R3000 load `load` run while it takes its time, the
+/// word `k` instructions after it being `after(k)`: the processor stalls for what is left of the
+/// load at the first that reads or writes the loaded register or that accesses memory itself, so
+/// the ones before it hide as many of the load's cycles, but for the load's delay slot: the load
+/// lands at the slot's end, and only the instructions after it run beside what is left. A branch
+/// or a jump ends them too, as an instruction the processor does more than compute with (a system
+/// call, an exception's return) does: a loop that loads and branches back measures each load at
+/// its whole time (`cpu/access-time`). A load of a coprocessor's register has none. The lifted
+/// code and the processor's run count alike by this one count.
+pub(crate) fn overlap(load: u32, mut after: impl FnMut(u32) -> Option<u32>) -> u8 {
+    let loaded = Word(load);
+    if !matches!(loaded.op(), 32..=38) || loaded.rt() == 0 {
+        return 0;
+    }
+    let mut n: u8 = 0;
+    for k in 1..=OVERLAP_MOST {
+        match after(k) {
+            Some(w) if beside(Word(w), loaded.rt()) => n += 1,
+            _ => break,
+        }
+    }
+    n.saturating_sub(1)
+}
+
+/// Whether the R3000 runs `w` while a load of the general register `loaded` takes its time: an
+/// instruction that computes on registers or moves a coprocessor's register, and neither reads
+/// nor writes `loaded` (never `$0`, which pads the registers an instruction names).
+fn beside(w: Word, loaded: u8) -> bool {
+    let (rs, rt, rd) = (w.rs(), w.rt(), w.rd());
+    let registers = match w.op() {
+        0 => match w.funct() {
+            0 | 2 | 3 => [rt, rd, 0],
+            4 | 6 | 7 | 32..=39 | 42 | 43 => [rs, rt, rd],
+            17 | 19 => [rs, 0, 0],
+            16 | 18 => [rd, 0, 0],
+            24..=27 => [rs, rt, 0],
+            _ => return false,
+        },
+        8..=14 => [rs, rt, 0],
+        15 => [rt, 0, 0],
+        16 | 18 => match rs {
+            0 | 2 | 4 | 6 => [rt, 0, 0],
+            16..=31 if w.op() == 18 => [0; 3],
+            _ => return false,
+        },
+        _ => return false,
+    };
+    !registers.contains(&loaded)
 }
 
 /// The general registers `w` may write, `$0` for none: every one a word of the class can write,
@@ -327,6 +386,9 @@ struct Lifter<'a, 'b> {
     /// The constant the base register of the word being lifted held before the word, when it is
     /// built on a `lui`.
     base: Option<u32>,
+    /// The constant the base register of the word being lifted held before the word, however it
+    /// was built: an access on it whose address is aligned needs no check of it.
+    base_value: Option<u32>,
     /// The registers the block set by an `addu` of an upper half and an index, as a table's
     /// element is reached: the half and the index's value.
     indexed: HashMap<u8, (u32, ValueId)>,
@@ -514,7 +576,12 @@ impl Lifter<'_, '_> {
                 self.m.b.terminate(block, Terminator::Ret(None));
             }
             T::TailCall(t) => {
-                self.call_lifted(block, *t);
+                // The run has one the lift was not to make.
+                if self.past_a_blank(last, *t) || (self.r3000 && !self.lifted.functions.contains_key(t)) {
+                    self.runtime_call(block, *t as i64);
+                } else {
+                    self.call_lifted(block, *t);
+                }
                 self.m.b.terminate(block, Terminator::Ret(None));
             }
             T::ImportTailCall(import) => {
@@ -554,6 +621,11 @@ impl Lifter<'_, '_> {
             return b;
         }
         let b = self.m.b.block(&format!("tail_{target:x}"));
+        // The slot of the branch here has run: a thread switched away from in the block goes on
+        // at the target, not at the slot, from where the processor would go past the branch.
+        if self.r3000 {
+            self.m.b.set_block_address(b, target);
+        }
         if self.lifted.functions.contains_key(&target) {
             self.call_lifted(b, target);
             self.m.b.terminate(b, Terminator::Ret(None));
@@ -642,8 +714,16 @@ impl Lifter<'_, '_> {
                     }
                     return self.after_slot(next, ip, cond, jump, call);
                 }
+                let made = self.m.b.block_count();
                 let end = self.lift_instr(block, sw, s.address);
                 self.slot_of = None;
+                // The slot's own blocks (the check of its address) start before it runs: the
+                // code goes on from there at the branch, as the processor's `EPC` has it.
+                if self.r3000 {
+                    for n in made..self.m.b.block_count() {
+                        self.m.b.set_block_address(BlockId(n), ip);
+                    }
+                }
                 if self.vfpu_pending(end) {
                     return end;
                 }
@@ -672,7 +752,9 @@ impl Lifter<'_, '_> {
         self.cond = cond;
         self.jump_target = jump;
         match call {
-            Some(Call::Direct(t)) if self.lifted.functions.contains_key(&t) => self.call_lifted(block, t),
+            Some(Call::Direct(t)) if self.lifted.functions.contains_key(&t) && !self.leaves_its_caller(t) && !self.past_a_blank(ip, t) => {
+                self.call_lifted(block, t);
+            }
             Some(Call::Direct(t)) => self.runtime_call(block, t as i64),
             Some(Call::Register(target)) => self.runtime_call(block, target),
             None => {}
@@ -726,7 +808,10 @@ impl Lifter<'_, '_> {
 
     /// `v0 = ra_bios_<name>(a0, ...)`, its result a word as the BIOS leaves it.
     fn bios_function(&mut self, block: BlockId, call: BiosCall) {
-        let mut args: Vec<(Type, Operand)> = (0..call.params).map(|i| (Type::I64, self.reg64(block, 4 + i).into())).collect();
+        let mut args: Vec<(Type, Operand)> = (0..call.registers()).map(|i| (Type::I64, self.reg64(block, 4 + i).into())).collect();
+        if call.params > call.registers() {
+            args.push((Type::I64, self.reg64(block, SP).into()));
+        }
         // `setjmp` saves the caller's registers, which are the state's: its second argument is
         // where the state is, not `a1`.
         if call.name == crate::raise::prototypes::PSX_SETJMP {
@@ -842,6 +927,48 @@ impl Lifter<'_, '_> {
             _ => return None,
         };
         Some((upper, self.reg32(block, other)))
+    }
+
+    /// Whether the function at `target` may return to another place than its call: one that takes
+    /// `ra` from elsewhere than its stack before it returns, as a routine that saves where it is
+    /// and goes back to its caller's caller does until it is called again, or a jump through a
+    /// buffer. Over a kernel the run makes such a call and goes on where the function returned to.
+    fn leaves_its_caller(&self, target: u64) -> bool {
+        const LONGEST: u64 = 0x1000;
+        if !self.kernel {
+            return false;
+        }
+        for at in (target..target + 4 * LONGEST).step_by(4) {
+            let Some(w) = self.word(at) else {
+                return false;
+            };
+            // `lw ra, offset(base)`; the first `jr ra` ends the look.
+            if w.op() == 0x23 && w.rt() == RA && !matches!(w.rs(), SP | FP) {
+                return true;
+            }
+            if w.op() == 0 && w.funct() == 8 && w.rs() == RA {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether a sector or more of a `PlayStation` program's file is blank between `from` and
+    /// `target`: room the program leaves for code it reads from its disc while it runs, so what
+    /// is at `target` by then may not be what the file has there (blank, or a filler). The run
+    /// makes such a call, which compares the RAM with the bytes the function was lifted from.
+    fn past_a_blank(&self, from: u64, target: u64) -> bool {
+        const SECTOR: usize = 0x800;
+        let base = self.image.image_base();
+        let (low, high) = (from.min(target), from.max(target));
+        if !self.r3000 || low < base {
+            return false;
+        }
+        // The blank a target is in counts too: a module's place starts at its first word.
+        let bytes = self.image.mapped();
+        let (low, high) = ((low - base) as usize, bytes.len().min((high - base) as usize + SECTOR));
+        let between = bytes.get(low.next_multiple_of(SECTOR / 2)..high).unwrap_or(&[]);
+        between.as_chunks::<{ SECTOR / 2 }>().0.windows(2).any(|half| half.as_flattened().iter().all(|&byte| byte == 0))
     }
 
     /// `call F_target(state)`.
@@ -1061,6 +1188,26 @@ impl Lifter<'_, '_> {
         self.m.b.call(block, crate::state::psx_exception_type(), Callee::Direct(crate::state::PSX_EXCEPTION.into()), args, "");
     }
 
+    /// Over a kernel, the R3000's check before an instruction of coprocessor `unit`: with the
+    /// unit's bit of the status register's `CU` clear, the instruction raises coprocessor
+    /// unusable with the unit's number in the cause, and the rest of the function is the
+    /// processor's from the next instruction. The result is the block where the unit is usable.
+    fn usable(&mut self, block: BlockId, unit: u8, ip: u64) -> BlockId {
+        if !self.kernel {
+            return block;
+        }
+        let p = self.cop0_ptr(block, STATUS);
+        let status = self.m.b.load(block, Type::I64, p, "status");
+        let bit = self.m.b.bin(block, BinOp::And, Type::I64, status, 1i64 << (28 + unit), "status.cu");
+        let off = self.m.b.icmp(block, ICond::Eq, Type::I64, bit, 0i64, "unusable");
+        let bad = self.m.b.block(&format!("unusable_{ip:x}"));
+        let ok = self.m.b.block(&format!("usable_{ip:x}"));
+        self.m.b.terminate(block, Terminator::CondBr { cond: off.into(), then: bad, els: ok });
+        self.exception(bad, 0b1011 | (i64::from(unit) << 28), ip);
+        self.give_up(bad, ip.wrapping_add(4));
+        ok
+    }
+
     /// The address a load or a store names: base plus the signed offset, at 32 bits. On a base
     /// built on a `lui`, the offset is the lower half of a constant address, which in standalone
     /// mode is its data global's.
@@ -1093,23 +1240,28 @@ impl Lifter<'_, '_> {
     fn lift_instr(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
         let (rs, rt) = (w.rs(), w.rt());
         self.base = self.upper_value(rs);
+        self.base_value = if rs == 0 { Some(0) } else { self.consts.get(&rs).or(self.uppers.get(&rs)).copied() };
         self.base_index = self.indexed.get(&rs).copied();
         let sum = self.upper_sum(block, w);
         self.track(w);
         if let Some(sum) = sum {
             self.indexed.insert(w.rd(), sum);
         }
-        // `addiu` and `ori` completing an address: its data global's in standalone mode.
+        // `addiu` and `ori` completing an address: its data global's in standalone mode, a word
+        // sign-extended as the `lui` under it left it, so it compares with the words built on it.
         if matches!(w.op(), 9 | 13)
             && let Some(at) = self.upper_value(rt).and_then(|v| self.data_address(v))
         {
-            self.set64(block, rt, at);
+            let at = self.m.b.cast(block, Cast::Trunc, Type::I64, at, Type::I32, "at");
+            self.set32(block, rt, at);
             return block;
         }
         match w.op() {
             0 => return self.special(block, w, ip),
-            // The R3000 has no FPU.
-            17 | 49 | 53 | 57 | 61 if self.r3000 => return self.unsupported(block, w, ip),
+            // The R3000 has no FPU and no coprocessor 3, and coprocessor 0 has no loads and stores:
+            // what those words do is the status register's to say, which the run's processor reads.
+            // The other opcodes of the range are MIPS III's, which it lacks.
+            17 | 19 | 48 | 49 | 51..=57 | 59..=63 if self.r3000 => return self.unsupported(block, w, ip),
             18 | 50 | 58 if self.r3000 => return self.cop2(block, w, ip),
             31 if self.allegrex => return self.special3(block, w, ip),
             // The Allegrex gives coprocessor 2, its loads and stores, and the doubleword opcodes
@@ -1174,7 +1326,7 @@ impl Lifter<'_, '_> {
             }
             15 => self.set64(block, rt, i64::from(((w.0 & 0xffff) << 16) as i32)),
             17 => return self.cop1(block, w, ip),
-            32..=39 | 48 | 52 | 55 => self.load(block, w),
+            32..=39 | 48 | 52 | 55 => return self.load(block, w, ip),
             40 | 41 | 43 | 56 | 60 | 63 => {
                 let ty = match w.op() {
                     40 => Type::I8,
@@ -1183,6 +1335,7 @@ impl Lifter<'_, '_> {
                     _ => Type::I64,
                 };
                 let addr = self.address(block, w);
+                let block = self.aligned(block, w, addr, &ty, true, ip);
                 let v = self.reg64(block, rt);
                 let v = self.m.trunc(block, Type::I64, v, ty.clone(), "st");
                 self.guest_store(block, ty, v, addr);
@@ -1190,6 +1343,7 @@ impl Lifter<'_, '_> {
                 if matches!(w.op(), 56 | 60) {
                     self.set64(block, rt, 1i64);
                 }
+                return block;
             }
             42 | 46 => {
                 let addr = self.address(block, w);
@@ -1245,10 +1399,10 @@ impl Lifter<'_, '_> {
                 };
                 let p = self.cop0_ptr(block, rd);
                 self.m.b.store(block, Type::I64, v, p);
-                // What a write of the R3000's status changes is the machine's to see.
+                // What a write of the R3000's status changes is the machine's to see, in the
+                // coprocessor's global, which every level keeps.
                 if self.r3000 && rd == STATUS {
-                    let args = vec![(Type::Ptr, self.m.state.into())];
-                    self.m.b.call(block, crate::state::psx_status_type(), Callee::Direct(crate::state::PSX_STATUS.into()), args, "");
+                    self.m.b.call(block, crate::state::psx_status_type(), Callee::Direct(crate::state::PSX_STATUS.into()), Vec::new(), "");
                 }
             }
             // The R3000's `rfe`: the status register's mode stack pops, the two older pairs of its
@@ -1274,7 +1428,14 @@ impl Lifter<'_, '_> {
         self.m.b.cast(block, Cast::IntToPtr, Type::I64, at, Type::Ptr, "p.cop0")
     }
 
-    fn load(&mut self, block: BlockId, w: Word) {
+    fn load(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
+        // What runs after a load in a delay slot is the branch's to say.
+        if self.r3000 && self.slot_of.is_none() {
+            let window = overlap(w.0, |k| self.word(ip.wrapping_add(4 * u64::from(k))).map(|w| w.0));
+            if window != 0 {
+                self.lifted.windows.insert(ip, window);
+            }
+        }
         let rt = w.rt();
         let addr = self.address(block, w);
         let (ty, signed) = match w.op() {
@@ -1285,11 +1446,43 @@ impl Lifter<'_, '_> {
             35 | 48 => (Type::I32, true),
             39 => (Type::I32, false),
             52 | 55 => (Type::I64, true),
-            op => return self.unaligned_load(block, addr, rt, op == 34, &Type::I32),
+            op => {
+                self.unaligned_load(block, addr, rt, op == 34, &Type::I32);
+                return block;
+            }
         };
+        let block = self.aligned(block, w, addr, &ty, false, ip);
         let v = self.guest_load(block, ty.clone(), addr, "ld");
         let r = if signed { self.m.sext(block, ty, v, Type::I64, "ld.x") } else { self.m.zext(block, ty, v, Type::I64, "ld.x") };
         self.set64(block, rt, r);
+        block
+    }
+
+    /// Over a kernel, the R3000's check of a load's or a store's address (`w`'s, `addr`) for a
+    /// `ty` wide access: one that is no multiple of the width raises the address error, `AdES`
+    /// for a store and `AdEL` for a load, with the address in `BadVaddr`, the access is not
+    /// made, and the rest of the function is the processor's from the next instruction. An
+    /// address the lift knows the constant of and finds aligned takes no check. The result is
+    /// the block where the access is made.
+    fn aligned(&mut self, block: BlockId, w: Word, addr: ValueId, ty: &Type, store: bool, ip: u64) -> BlockId {
+        let mask = match ty {
+            Type::Int(bits) if *bits > 8 => i64::from(*bits / 8) - 1,
+            _ => return block,
+        };
+        if !self.kernel || self.base_value.is_some_and(|base| i64::from(base.wrapping_add(w.simm() as u32)) & mask == 0) {
+            return block;
+        }
+        let low = self.m.b.bin(block, BinOp::And, Type::I32, addr, mask, "addr.low");
+        let off = self.m.b.icmp(block, ICond::Ne, Type::I32, low, 0i64, "unaligned");
+        let bad = self.m.b.block(&format!("unaligned_{ip:x}"));
+        let ok = self.m.b.block(&format!("aligned_{ip:x}"));
+        self.m.b.terminate(block, Terminator::CondBr { cond: off.into(), then: bad, els: ok });
+        let at = self.m.sext(bad, Type::I32, addr, Type::I64, "badvaddr");
+        let p = self.cop0_ptr(bad, BAD_VADDR);
+        self.m.b.store(bad, Type::I64, at, p);
+        self.exception(bad, if store { 5 } else { 4 }, ip);
+        self.give_up(bad, ip.wrapping_add(4));
+        ok
     }
 
     /// The offset of `addr` in its aligned word (`ty` wide) as a shift of `ty`, in bits, and the
@@ -1311,7 +1504,8 @@ impl Lifter<'_, '_> {
     fn unaligned_load(&mut self, block: BlockId, addr: ValueId, rt: u8, left: bool, ty: &Type) {
         let top = if *ty == Type::I32 { 24i64 } else { 56 };
         let (bits, aligned) = self.unaligned_parts(block, addr, ty);
-        let word = self.guest_load(block, ty.clone(), aligned, "word");
+        let word = self.m.load_part(block, ty.clone(), aligned, "word");
+        let word = self.swap(block, ty.clone(), word);
         let old = self.reg(block, rt, ty);
         let (part, keep) = if left {
             let s = self.m.b.bin(block, BinOp::Sub, ty.clone(), top, bits, "s");
@@ -1998,6 +2192,7 @@ impl Lifter<'_, '_> {
     /// function with the GTE's registers and the command word; `mfc2`, `cfc2`, `mtc2`, `ctc2`,
     /// `lwc2` and `swc2` move a register.
     fn cop2(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
+        let block = self.usable(block, 2, ip);
         let (rt, rd) = (w.rt(), w.rd());
         match (w.op(), w.rs()) {
             (18, 16..=31) => {
@@ -2025,13 +2220,17 @@ impl Lifter<'_, '_> {
             }
             (50, _) => {
                 let addr = self.address(block, w);
+                let block = self.aligned(block, w, addr, &Type::I32, false, ip);
                 let v = self.guest_load(block, Type::I32, addr, "ld");
                 self.set_gte_data(block, rt, v);
+                return block;
             }
             (58, _) => {
                 let addr = self.address(block, w);
+                let block = self.aligned(block, w, addr, &Type::I32, true, ip);
                 let v = self.gte_data(block, rt);
                 self.guest_store(block, Type::I32, v, addr);
+                return block;
             }
             _ => return self.unsupported(block, w, ip),
         }

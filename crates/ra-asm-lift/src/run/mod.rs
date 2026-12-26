@@ -14,6 +14,7 @@ mod f80;
 mod ftz;
 mod host;
 pub(crate) mod os;
+mod peek;
 mod printf;
 mod r3000;
 
@@ -32,10 +33,13 @@ use crate::Lifted;
 use crate::raise::abi::{Kind, Signature};
 pub use console::{Console, Native};
 use host::Runtime;
+pub use r3000::loaded as loaded_code;
+pub use r3000::shadow;
 pub use r3000::stats as processor_stats;
 pub use ra_asm_platform::host::Capture;
 pub use ra_asm_platform::profile::{
-    detail as phase_detail, details as phase_details, phase, sample as phase_sampler, samples as phase_samples, seconds as device_seconds,
+    PHASES, detail as phase_detail, details as phase_details, phase, sample as phase_sampler, samples as phase_samples,
+    seconds as device_seconds, slow as slow_frames,
 };
 pub use ra_asm_platform::psx::gte::command as gte_command;
 
@@ -501,6 +505,8 @@ fn run_here(
     // A console's program runs against its console's machine: headless unless the options say how.
     let headless = Console { capture: Some(Capture::new()), ..Console::default() };
     runtime.machine = console::Machine::attach(image, &mut vm, options.console.as_ref().unwrap_or(&headless), options.live, (start, len));
+    vm.memory.overlap_loads(lifted.windows.iter().map(|(&at, &window)| (at, window)));
+    r3000::resume(lifted);
     // A microcontroller's firmware runs against its core: the system timer and its exception.
     runtime.cortexm = cortexm::Core::attach(image, &mut vm);
     runtime.gba = image.gba;
@@ -700,7 +706,9 @@ fn enter(
             vm.memory.write_u64(state + 28 * 8, gp)?;
         }
         if image.psx_bios.is_some() {
-            runtime.psx_boot(vm, state, Some(&name), entry as u32)?;
+            // A machine another is held against runs on its processor alone.
+            let lifted = (!shadow::on()).then_some(name.as_str());
+            runtime.psx_boot(vm, state, lifted, entry as u32)?;
         } else {
             vm.call_named(runtime, &name, vec![Value::Int(u128::from(state))])?;
         }

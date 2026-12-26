@@ -1,0 +1,76 @@
+# The whole suites, on a milestone: a pull request labelled `milestone`, when it gets the label and
+# on each push to it after, a tag `milestone-<name>`, or a run by hand. They are every test of the
+# workspace, the lint, and nightly.yml's oracles. A pull request without the label skips them.
+#   gh pr edit <number> --add-label milestone
+name: milestone
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  push:
+    tags: ["milestone-*"]
+  workflow_dispatch:
+
+concurrency:
+  # another label's event is a run of its own, which skips: it must not replace the suites' run
+  group: milestone-${{ github.ref }}-${{ github.event.label.name || 'milestone' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: whole suite (windows)
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'milestone') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'milestone'))
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # the machine swaps on a full-parallel build; the runner is smaller than the machine
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the version is the tree's commit count: the whole history, not a shallow one
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-build
+
+      - name: format
+        run: cargo fmt --all -- --check
+
+      - name: build
+        run: cargo build --workspace --locked
+
+      # the fast tier: every test target the default features build, and no tool but cargo
+      - name: test
+        run: cargo test -q --workspace --locked --no-fail-fast
+
+      # the lint reports and does not fail the build
+      - name: clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rhipper-asm-debug-windows
+          path: target/debug/ras.exe
+          retention-days: 7
+
+  slow:
+    name: slow tier
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'milestone') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'milestone'))
+    uses: ./.github/workflows/nightly.yml

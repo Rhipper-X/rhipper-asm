@@ -88,12 +88,34 @@ impl Gte<'_> {
 
     /// `translation * 4096 + matrix * vector`, each row checked as its terms add up.
     fn transform(&mut self, translation: [i64; 3], matrix: usize, vector: [i64; 3]) -> [i64; 3] {
+        let rows = [0, 1, 2].map(|row| self.matrix(matrix, row));
+        self.product(translation, rows, vector, false)
+    }
+
+    /// The rows by the vector with the translation added. With `faulty`, as MVMVA adds the far
+    /// colour: the translation and the first product only set flags, of the `MAC` and of the
+    /// `IR` saturated without the `lm` floor, and the sum is of the last two products alone.
+    fn product(&mut self, translation: [i64; 3], rows: [[i64; 3]; 3], vector: [i64; 3], faulty: bool) -> [i64; 3] {
         [0, 1, 2].map(|row| {
-            let m = self.matrix(matrix, row);
+            let m = rows[row];
             let mut sum = self.wide(row, (translation[row] << 12) + m[0] * vector[0]);
+            if faulty {
+                self.saturate_ir(row, (sum >> self.shift) as i32, false);
+                sum = 0;
+            }
             sum = self.wide(row, sum + m[1] * vector[1]);
             self.wide(row, sum + m[2] * vector[2])
         })
+    }
+
+    /// The matrix MVMVA's fourth choice multiplies by, which is no register's: its first row the
+    /// primary colour's red, negated and not, and `IR0`, its second `RT13` and its third `RT22`
+    /// three times over.
+    fn garbage(&self) -> [[i64; 3]; 3] {
+        let red = i64::from(self.r[RGBC] & 0xff) << 4;
+        let ir0 = i64::from(self.r[IR0] as i16);
+        let (rt13, rt22) = (self.matrix(ROTATION, 0)[2], self.matrix(ROTATION, 1)[1]);
+        [[-red, red, ir0], [rt13; 3], [rt22; 3]]
     }
 
     /// Stores `MAC1..3` from the sums, shifted, and `IR1..3` from them, saturated.
@@ -270,7 +292,13 @@ impl Gte<'_> {
             }
             // MVMVA: a matrix by a vector, with a vector added, as the command's fields pick.
             0x12 => {
-                let matrix = [ROTATION, LIGHT, COLOUR][((command >> 17) & 3).min(2) as usize];
+                let rows = match (command >> 17) & 3 {
+                    3 => self.garbage(),
+                    mx => {
+                        let matrix = [ROTATION, LIGHT, COLOUR][mx as usize];
+                        [0, 1, 2].map(|row| self.matrix(matrix, row))
+                    }
+                };
                 let vector = self.vector(((command >> 15) & 3) as usize);
                 let translation = match (command >> 13) & 3 {
                     0 => self.words(TRANSLATION),
@@ -278,7 +306,7 @@ impl Gte<'_> {
                     2 => self.words(FAR),
                     _ => [0; 3],
                 };
-                let sums = self.transform(translation, matrix, vector);
+                let sums = self.product(translation, rows, vector, (command >> 13) & 3 == 2);
                 self.set_mac_ir(sums, self.floor);
             }
             // NCDS, NCDT: the light of a normal on the primary colour, depth-cued.
@@ -349,6 +377,7 @@ impl Gte<'_> {
 
 /// Runs the GTE command `command`, a `cop2` instruction's word, on the registers.
 pub fn command(registers: &mut [i32; 64], command: u32) {
+    crate::meter::add(super::meters::GEOMETRY, 1);
     let mut gte = Gte { r: registers, flag: 0, shift: if command & (1 << 19) != 0 { 12 } else { 0 }, floor: command & (1 << 10) != 0 };
     gte.run(command);
     // The top bit is the OR of the flags that are errors.
@@ -424,6 +453,126 @@ mod tests {
         command(&mut r, 0x4a78_0010);
         assert_eq!(r[RGB2].cast_unsigned(), 0x2a20_407f);
         assert_eq!(r[FLAG], 0);
+    }
+
+    #[test]
+    fn a_matrix_by_the_far_colour_keeps_the_last_two_products() {
+        let mut r = registers();
+        r[FAR] = 0x7fff_ffff;
+        load(&mut r, 1, [100, 50, 25]);
+        // MVMVA: the rotation by V1, the far colour added, no shift. The far colour and the
+        // first column overflow the first row, whose result is still its other two columns'.
+        command(&mut r, 0x4a00_c012);
+        assert_eq!(&r[MAC1..MAC1 + 3], &[0, 50 << 12, 25 << 12]);
+        assert_eq!(r[FLAG].cast_unsigned(), (1 << 31) | (1 << 30) | (1 << 24) | (1 << 23) | (1 << 22));
+    }
+
+    /// A register written as `mtc2` and `ctc2` write it.
+    fn write(r: &mut [i32; 64], n: usize, value: u32) {
+        let half = i32::from(value as u16 as i16);
+        match n {
+            1 | 3 | 5 | 8..=11 | 36 | 44 | 52 | 58 | 59 | 61 | 62 => r[n] = half,
+            7 | 16..=19 => r[n] = (value & 0xffff).cast_signed(),
+            15 => {
+                r.copy_within(SXY0 + 1..=SXY2, SXY0);
+                r[SXY2] = value.cast_signed();
+            }
+            28 => {
+                for k in 0..3 {
+                    r[IR1 + k] = (((value >> (5 * k)) & 0x1f) << 7).cast_signed();
+                }
+                r[n] = value.cast_signed();
+            }
+            29 | 31 => {}
+            FLAG => r[n] = ((value & 0x7fff_f000) | if value & 0x7f87_e000 != 0 { 1 << 31 } else { 0 }).cast_signed(),
+            _ => r[n] = value.cast_signed(),
+        }
+    }
+
+    /// A register read as `mfc2` and `cfc2` read it.
+    fn read(r: &[i32; 64], n: usize) -> u32 {
+        match n {
+            15 => r[SXY2].cast_unsigned(),
+            28 | 29 => (0..3).map(|k| ((r[IR1 + k] >> 7).clamp(0, 0x1f) as u32) << (5 * k)).sum(),
+            31 => (r[30] ^ (r[30] >> 31)).leading_zeros(),
+            _ => r[n].cast_unsigned(),
+        }
+    }
+
+    /// One of the console's recorded operations: its name, the registers written, the command
+    /// (none for a test of the registers alone) and the registers read back.
+    struct Recorded {
+        name: String,
+        input: Vec<u32>,
+        opcode: u32,
+        output: Vec<u32>,
+    }
+
+    /// The operations `gte/test-all` of ps1-tests recorded on the console, when the suite is in
+    /// the workspace or one of its ancestors, or at `RA_PS1_TESTS`.
+    fn recorded() -> Option<Vec<Recorded>> {
+        let relative = "src/gte/test-all/tests.c";
+        let suite = std::env::var_os("RA_PS1_TESTS").map(std::path::PathBuf::from).or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .map(|a| a.join("var/ps1-tests"))
+                .find(|p| p.join(relative).is_file())
+        })?;
+        let source = std::fs::read_to_string(suite.join(relative)).ok()?;
+        let hex = |text: &str| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok();
+        let mut tests: Vec<Recorded> = Vec::new();
+        let mut into_output = false;
+        for line in source.lines().map(str::trim) {
+            if let Some(name) = line.strip_prefix(".name = \"") {
+                let name = name.split('"').next().unwrap_or_default().to_owned();
+                tests.push(Recorded { name, input: Vec::new(), opcode: u32::MAX, output: Vec::new() });
+            } else if line.starts_with(".input") {
+                into_output = false;
+            } else if line.starts_with(".output") {
+                into_output = true;
+            } else if let (Some(opcode), Some(test)) = (line.strip_prefix(".opcode = "), tests.last_mut()) {
+                test.opcode = hex(opcode.split(',').next().unwrap_or_default())?;
+            } else if let (true, Some(test)) = (line.starts_with("0x"), tests.last_mut()) {
+                let value = hex(line.split(',').next().unwrap_or_default())?;
+                if into_output { test.output.push(value) } else { test.input.push(value) }
+            }
+        }
+        Some(tests)
+    }
+
+    /// Every operation the console recorded, run as the program runs it: each register cleared
+    /// and written in order, the command run as `cop2` with the program's bits, every register
+    /// read back.
+    #[test]
+    fn the_consoles_recorded_operations() {
+        let Some(tests) = recorded() else {
+            eprintln!("skipped: no var/ps1-tests (RA_PS1_TESTS) with gte/test-all in the workspace or its ancestors");
+            return;
+        };
+        assert_eq!(tests.len(), 1150, "the program records 1150 operations");
+        let mut failed = Vec::new();
+        for test in &tests {
+            assert_eq!((test.input.len(), test.output.len()), (64, 64), "{}", test.name);
+            let mut r = [0i32; 64];
+            for n in 0..64 {
+                write(&mut r, n, 0);
+            }
+            for (n, &value) in test.input.iter().enumerate() {
+                write(&mut r, n, value);
+            }
+            if test.opcode != u32::MAX {
+                command(&mut r, (test.opcode & 0x1ff_ffff) | 0x4a00_0000);
+            }
+            let differences: Vec<String> = (0..64)
+                .filter(|&n| read(&r, n) != test.output[n])
+                .map(|n| format!("{n}: {:#010x} for {:#010x}", read(&r, n), test.output[n]))
+                .collect();
+            if !differences.is_empty() {
+                failed.push(format!("{} (opcode {:#010x}): {}", test.name, test.opcode, differences.join(", ")));
+            }
+        }
+        let shown: Vec<&String> = failed.iter().take(10).collect();
+        assert!(failed.is_empty(), "{} of {} operations differ from the console's, the first:\n{shown:#?}", failed.len(), tests.len());
     }
 
     #[test]
