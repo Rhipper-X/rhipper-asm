@@ -75,6 +75,10 @@ pub struct Signature {
     /// calls writes them. MSVC's `__security_check_cookie` keeps `eax`, and a function sets its
     /// result before calling it; the convention alone would have the call clobber it.
     pub preserves: SlotSet,
+    /// Those of them [`Self::preserves`] leaves out, for a function whose callers are not all seen.
+    /// A compiler that knew the callee keeps a value in an argument register over the call, which
+    /// a caller's body has to say; what the caller takes itself is still inferred without them.
+    pub leaves: SlotSet,
     /// An x86 function that reads its stack arguments through their address (a `va_list`): in
     /// place of stack parameters it takes the address of its caller's argument block, as the
     /// trailing parameter `varargs`, and reads every stack argument through it.
@@ -110,6 +114,7 @@ impl Default for Signature {
             dynamic_unmeasured: false,
             pops: 0,
             preserves: NO_SLOTS,
+            leaves: NO_SLOTS,
             variadic: false,
             forwards: false,
             plain_pops: false,
@@ -1027,8 +1032,10 @@ fn infer_from(
                     }
                 }
             }
-            for (kept, written) in preserves.iter_mut().zip(fact.writes) {
-                *kept &= !written;
+            let mut leaves = caller_saved(target);
+            for (n, written) in fact.writes.iter().enumerate() {
+                preserves[n] &= !written;
+                leaves[n] &= !written && !preserves[n];
             }
             // A function that hands the address of its arguments on reads them where its caller
             // wrote them, through that address. One that also writes into their slots does too:
@@ -1068,6 +1075,7 @@ fn infer_from(
                     dynamic_unmeasured: fact.stack.dynamic_unmeasured,
                     pops: if target.is_64() { 0 } else { fact.stack.pops.max(0) as u64 },
                     preserves,
+                    leaves,
                     variadic,
                     forwards: !target.is_64() && fact.stack.forwards,
                     plain_pops: fact.stack.plain,
@@ -1153,7 +1161,8 @@ fn assumed(f: &Function, signatures: &HashMap<String, Signature>, target: Target
 /// and handed on none: the callee wrote through zero. Only there, not in the inference: a
 /// function that makes such a call does not take `edx` as a parameter for it, or every caller
 /// up the chain hands on an `edx` it never set, and the address that happens to lie in it
-/// counts as an escape of its frame.
+/// counts as an escape of its frame. What the callee leaves alone ([`Signature::leaves`]) is
+/// likewise kept here alone.
 pub fn call_model_public(
     inst: &Inst,
     virtual_calls: &HashMap<ValueId, Candidates>,
@@ -1161,7 +1170,14 @@ pub fn call_model_public(
     target: Target,
     summaries: Option<&SummaryCache<'_>>,
 ) -> (SlotSet, SlotSet) {
-    let (mut reads, writes) = call_model(inst, virtual_calls, signatures, target, summaries);
+    let (mut reads, mut writes) = call_model(inst, virtual_calls, signatures, target, summaries);
+    if let Inst::Call { callee: Callee::Direct(name), .. } = inst
+        && let Some(s) = signatures.get(name)
+    {
+        for (w, left) in writes.iter_mut().zip(s.leaves) {
+            *w &= !left;
+        }
+    }
     let through_pointer = matches!(inst, Inst::Call { callee: Callee::Direct(name), .. } if name == "ra_call");
     if through_pointer && !target.register_arguments() && virtual_candidates(inst, virtual_calls).is_none() {
         for slot in target.int_param_slots() {

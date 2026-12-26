@@ -300,6 +300,67 @@ fn a_callback_begins_where_its_address_says() {
     assert!(raised.found.contains(&callback), "{callback:#x} was not found");
 }
 
+/// A `switch` whose index is scaled ahead of the bounds check, for another use, and checked by the
+/// copy the compiler keeps in a saved register, which the function's start puts on the stack.
+#[test]
+fn a_table_whose_index_is_scaled_before_its_check_is_a_switch() {
+    let (at, v1, table) = (1, 3, THIRD);
+    let case = |n: i16| vec![ld(S0, 0), JR_RA, addiu(V0, 0, 100 + n)];
+    let mut code = vec![
+        addiu(SP, SP, -16),
+        sd(S0, 0),
+        or(S0, A1, 0),
+        r(0, A1, A1, 2, 0), // sll $a1, $a1, 2
+        r(A0, A1, v1, 0, 0x21),
+        i(0x23, v1, v1, 0), // lw $v1, 0($v1)
+        i(4, v1, 0, 12),    // beqz $v1, to the first case
+        NOP,
+        i(0x0b, S0, at, 4), // sltiu $at, $s0, 4
+        i(4, at, 0, 9),     // beqz $at, to the first case
+        NOP,
+        i(0x0f, 0, V0, (table >> 16) as u16),
+        i(0x0d, V0, V0, table as u16),
+        r(A1, V0, V0, 0, 0x21),
+        i(0x23, V0, V0, 0),
+        r(V0, 0, 0, 0, 8), // jr $v0
+        NOP,
+        NOP,
+        NOP,
+    ];
+    let first = AT + 4 * code.len() as u64;
+    code.extend((0..4).flat_map(case));
+    let entries = (0..4).map(|n| (first + 12 * n) as u32).collect();
+    let raised = raised(&[(AT, code), (table, entries)]);
+    let body = format!("{:?}", raised.function(AT));
+    assert!(body.contains("Switch") && !body.contains("ra_call"), "{body}");
+    assert!((100..104).all(|n| body.contains(&n.to_string())), "{body}");
+}
+
+/// A value the caller leaves in an argument register over a call that does not touch it is still
+/// there after; after one that writes the register it is gone. Neither makes a parameter of it.
+#[test]
+fn a_value_in_a_register_the_callee_leaves_alone_is_kept() {
+    let t1 = 9;
+    let keeps = vec![
+        addiu(SP, SP, -16),
+        sd(RA, 0),
+        addiu(t1, 0, 77),
+        jal(SECOND),
+        NOP,
+        ld(RA, 0),
+        r(V0, t1, V0, 0, 0x21),
+        JR_RA,
+        addiu(SP, SP, 16),
+    ];
+    for (callee, kept) in [(vec![JR_RA, addiu(V0, A0, 1)], true), (vec![addiu(t1, A0, 1), JR_RA, addiu(V0, t1, 1)], false)] {
+        let raised = raised(&[(AT, keeps.clone()), (SECOND, callee)]);
+        let body = format!("{:?}", raised.function(AT));
+        assert_eq!(body.contains("77"), kept, "{body}");
+        assert_eq!(body.contains("Undef"), !kept, "{body}");
+        assert_eq!(raised.signature(AT).0, "[Int]");
+    }
+}
+
 /// The parameters past the eighth are a register's size apart on the stack, with none between them.
 #[test]
 fn parameters_on_the_stack_are_a_register_apart() {

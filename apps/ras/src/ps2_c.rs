@@ -673,6 +673,47 @@ mod tests {
         with_builder("arguments", script);
     }
 
+    /// A caller that keeps a count in `$t1` over a call of a function that leaves it alone relies on
+    /// that function; not where the function changes it, or where the caller sets it again.
+    #[test]
+    fn a_value_kept_in_a_scratch_register_over_a_call_is_seen() {
+        let script = "import ee, struct\n\
+            class Elf: pass\n\
+            def asks(caller, callee):\n\
+            \x20   memory = struct.pack('<16I', *caller, *[0] * (8 - len(caller)), *callee, *[0] * (8 - len(callee)))\n\
+            \x20   elf = Elf()\n\
+            \x20   elf.read = lambda at, size: memory[at - 0x1000:at - 0x1000 + size]\n\
+            \x20   functions = {'f': {'addr': '0x1000', 'size': 32}, 'g': {'addr': '0x1020', 'size': 32}}\n\
+            \x20   return ee.relies(elf, 0x1000, 32, ee.changed_by(elf, functions))\n\
+            t1, call, reads, back = 0x2409004d, 0x0c000408, 0x01221021, 0x03e00008\n\
+            leaves, changes = [back, 0x24820001], [0x24890001, back, 0]\n\
+            assert asks([t1, call, 0, reads, back, 0], leaves) == {0x1020}\n\
+            assert not asks([t1, call, 0, reads, back, 0], changes)\n\
+            assert not asks([t1, call, 0, t1, reads, back, 0], leaves)\n\
+            assert not asks([t1, call, 0, back, 0], leaves)\n";
+        with_builder("relies", script);
+    }
+
+    /// A function that reads `$t9` before it sets it takes a value there, which C cannot hand it;
+    /// one that sets it first does not, nor does one that reads an argument.
+    #[test]
+    fn a_value_taken_in_a_register_without_arguments_is_seen() {
+        let script = "import ee, struct\n\
+            class Elf: pass\n\
+            def asks(*words):\n\
+            \x20   memory = struct.pack('<4I', *words, *[0] * (4 - len(words)))\n\
+            \x20   elf = Elf()\n\
+            \x20   elf.read = lambda at, size: memory[at - 0x1000:at - 0x1000 + size]\n\
+            \x20   functions = {'f': {'addr': '0x1000', 'size': 16}}\n\
+            \x20   return ee.asks(elf, 0x1000, 16, ee.changed_by(elf, functions))\n\
+            loads, sets, back, argument = 0x8f220000, 0x24190010, 0x03e00008, 0x8c820000\n\
+            assert asks(loads, back, 0) == 1 << 25\n\
+            assert not asks(sets, loads, back, 0)\n\
+            assert not asks(argument, back, 0)\n\
+            assert not asks(0x68820007, 0x6c820000, back, 0)\n";
+        with_builder("asks", script);
+    }
+
     /// The upper half of a register a function hands back is a variable of its C; that of an
     /// argument may hold something, and the function stays as it was.
     #[test]

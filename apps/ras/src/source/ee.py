@@ -540,6 +540,149 @@ def passes(stores):
     return any(r not in KEPT or any(r in its for at, its in stores.items() if at) for r in stores.get(0, ()))
 
 
+def effects(w):
+    """The registers an instruction reads and writes, as bits: the general ones, then the float ones."""
+    op, rs, rt, rd, sa, funct = w >> 26, w >> 21 & 31, w >> 16 & 31, w >> 11 & 31, w >> 6 & 31, w & 63
+    s, t, d = 1 << rs, 1 << rt, 1 << rd
+    fs, ft, fd = d << 32, t << 32, 1 << sa + 32
+    if op == 0:
+        if funct in (0, 2, 3, 56, 58, 59, 60, 62, 63):
+            return t, d
+        if funct in (8, 17, 19, 41):
+            return s, 0
+        if funct in (12, 13, 15):
+            return 0, 0
+        return s | t | (d if funct in (10, 11) else 0), 0 if funct in (26, 27) or funct >= 48 and funct < 56 else d
+    if op in (1, 6, 7, 22, 23, 47, 51, 54, 62):
+        return s, 0
+    if op in (4, 5, 20, 21, 31, *range(40, 47), 63):
+        return s | t, 0
+    if op in (*range(8, 15), *range(24, 28), 30, *range(32, 40), 55):
+        return s, t  # Of an unaligned load each half leaves the other's: together they read nothing.
+    if op == 15:
+        return 0, t
+    if op == 28:
+        return s | t, d
+    if op == 49:
+        return s, ft
+    if op == 57:
+        return s | ft, 0
+    if op in (16, 17, 18) and rs < 8:
+        if rs > 3:
+            return t, fs if op == 17 and rs == 4 else 0
+        return fs if op == 17 and rs == 0 else 0, t
+    if op == 17 and rs == 16:
+        return fs | (0 if funct in (5, 6, 7, 36) else ft), 0 if funct >= 48 or funct in (24, 25, 26, 30, 31) else fd
+    if op == 17 and rs == 20:
+        return fs, fd
+    return 0, 0
+
+
+# What a call may change by the convention, but for where results are: `$v1` and up, `$f1` and up.
+SCRATCH = sum(1 << r for r in (1, 3, *range(4, 16), 24, 25, *range(33, 52)))
+
+
+RESULTS = 1 << 2 | 1 << 32
+
+
+def changed_by(elf, functions):
+    """What a call of the function at an address changes, with all that one calls: address -> bits.
+    What is reached through a register, or is no function here, may change every one."""
+    size = {int(f['addr'], 16): f['size'] for f in functions.values()}
+    known = {}
+
+    def changes(at):
+        reached, work, bits = {at}, [at], RESULTS
+        while work:
+            to = work.pop()
+            if to not in known:
+                if to not in size:
+                    return SCRATCH | RESULTS
+                own, goes = 0, set()
+                for w, in struct.iter_unpack('<I', elf.read(to, size[to] & ~3)):
+                    own |= effects(w)[1]
+                    if w >> 26 == 0 and (w & 63 == 9 or w & 63 == 8 and w >> 21 != 31):
+                        own |= SCRATCH
+                goes = {t for t in targets(elf, to, size[to]) if not to <= t < to + size[to]}
+                known[to] = own, goes
+            own, goes = known[to]
+            bits |= own
+            work += goes - reached
+            reached |= goes
+        return bits
+
+    memo = {}
+    return lambda at: memo[at] if at in memo else memo.setdefault(at, changes(at))
+
+
+# What a caller by the convention hands nothing in: `$at` to `$v1`, `$t4` to `$t7`, `$t8` and `$t9`,
+# and the float registers before the arguments'.
+NO_ARGUMENT = sum(1 << r for r in (1, 2, 3, *range(12, 16), 24, 25, *range(32, 44)))
+
+
+def asks(elf, at, size, changes):
+    """The registers a function reads what its caller left in, though they carry no arguments: the
+    helper that calls through a pointer to a member takes it in `$t9`."""
+    return liveness(elf, at, size, changes)[0][0] & NO_ARGUMENT
+
+
+def relies(elf, at, size, changes):
+    """The functions machine code calls with a value of its own in a register the convention gives to
+    the callee, and reads after, since its compiler knew that the callee `changes` it not."""
+    live, called = liveness(elf, at, size, changes)
+    return {to for ways, to, call in called.values() if call and to is not None and SCRATCH & live[ways[0]] & ~changes(to)}
+
+
+def liveness(elf, at, size, changes):
+    """The registers whose values are still read from each instruction on; and the jumps, by their
+    delay slots: where each goes on in the function, whom it calls, and whether it is a call."""
+    words = struct.unpack(f'<{size // 4}I', elf.read(at, size & ~3))
+    does = [effects(w) for w in words]
+    after, called = [()] * len(words), {}
+    for n, w in enumerate(words):
+        op, link = w >> 26, w >> 26 == 0 and w & 63 == 9
+        to = next(targets(Words(words[n]), at + n * 4, 4), None)
+        if after[n] == 'slot':
+            continue
+        if op == 3 or link or to is not None or op == 0 and w & 63 == 8:
+            inside = [(to - at) // 4] if to is not None and op != 3 and at <= to < at + len(words) * 4 else []
+            always = op in (2,) or op == 0 and w & 63 == 8 or op in (4, 20) and not w >> 16 & 0x3ff
+            ways = inside + ([] if always else [n + 2])
+            after[n] = (n + 1,) + ((n + 2,) if op in (20, 21, 22, 23) or op == 17 and w >> 17 & 1 else ())
+            if n + 1 < len(words):
+                after[n + 1] = 'slot'
+                called[n + 1] = ways, to if op == 3 else None, op == 3 or link
+        else:
+            after[n] = (n + 1,)
+    for n, (ways, _, _) in called.items():
+        after[n] = tuple(ways)
+    live = [0] * (len(words) + 2)
+    changed = True
+    while changed:
+        changed = False
+        for n in range(len(words) - 1, -1, -1):
+            out = 0
+            for k in after[n]:
+                out |= live[k]
+            if n in called and called[n][2]:
+                out &= ~(SCRATCH | RESULTS if called[n][1] is None else changes(called[n][1]))
+            reads, writes = does[n]
+            now = reads | out & ~writes
+            if now != live[n]:
+                live[n], changed = now, True
+    return live, called
+
+
+class Words:
+    """One word of code, for who reads it from a program."""
+
+    def __init__(self, word):
+        self.word = word
+
+    def read(self, _, size):
+        return struct.pack('<I', self.word)[:size]
+
+
 def breaks(body):
     """Whether what the lift has no more of a function for is where the machine code stops too: its
     own `break` (1, and 2 past one), the sum that overflows of an `add` (9), and past the end of a
@@ -586,9 +729,20 @@ def build(directory, path, out, only=None):
             kept.setdefault(name, 'it takes any number of arguments')
         elif passes(stack[name][1]) and lists & set(targets(elf, at, f['size'])):
             kept.setdefault(name, 'it passes arguments on the stack to one that takes any number')
+    # Nor has C a way to hand a value on in a register that carries no arguments: who reads one there
+    # stays, and so does who calls it.
+    changes = changed_by(elf, functions)
+    asking = {int(f['addr'], 16): name for name, f in functions.items()
+              if f['size'] >= 8 and asks(elf, int(f['addr'], 16), f['size'], changes)}
+    for name, f in functions.items():
+        at = int(f['addr'], 16)
+        if at in asking:
+            kept.setdefault(name, 'it takes a value in a register that carries no arguments')
+        elif not asking.keys().isdisjoint(targets(elf, at, f['size'])):
+            kept.setdefault(name, 'it may pass a value in a register that carries no arguments')
     # A function that still names the machine's state takes or leaves something in the upper half of a
     # register, which C has no way to say: it stays, and so does who calls it and whom it calls.
-    calls, quad = {}, set()
+    calls, quad, switches = {}, set(), set()
     for name, (file, start, end, params) in found.items():
         lines = files[file]
         lines[start + 1:end] = upper_halves(lines[start + 1:end], params)
@@ -596,6 +750,8 @@ def build(directory, path, out, only=None):
         calls[name] = {c for c in re.findall(r'\b([A-Za-z_]\w*)\(', body) if c in found}
         if re.search(r'\bstate\b', body):
             quad.add(name)
+        if re.search(r'\bswitch \(', body):
+            switches.add(name)
     for name in quad:
         kept.setdefault(name, 'it takes or leaves a quadword in a register')
         file, start, end, _ = found[name]
@@ -764,7 +920,10 @@ def build(directory, path, out, only=None):
     named_at = {at: name for name, at in address.items()}
 
     def jumps(at):
-        """Whether the function at `at` jumps by a register that is not `$ra`."""
+        """Whether the function at `at` jumps by a register that is not `$ra`, and its C has a `switch`:
+        where the lift found no table, the C still goes through it into the machine code."""
+        if named_at[at] not in switches:
+            return False
         words = struct.iter_unpack('<I', elf.read(at, functions[named_at[at]]['size'] & ~3))
         return any(w & 0xfc1fffff == 8 and w >> 21 != 31 for w, in words)
 
@@ -802,6 +961,31 @@ def build(directory, path, out, only=None):
         for name, *_ in named[0]:
             if needs.pop(name, None):
                 kept[name] = 'it names where the program ends'
+
+    asked, held = set(), set()
+
+    def hold():
+        """Has the functions stay that one that stays calls with a value in a register they are known
+        to leave alone, and all those call: the C of any may change it."""
+        work = [n for n in functions if n not in needs and n not in asked]
+        while work:
+            name = work.pop()
+            if name in asked:
+                continue
+            asked.add(name)
+            for at in relies(elf, address[name], functions[name]['size'], changes):
+                its = [named_at[at]]
+                while its:
+                    other = its.pop()
+                    if other in held:
+                        continue
+                    held.add(other)
+                    if needs.pop(other, None) is not None:
+                        kept[other] = 'who calls it keeps a value in a register over the call'
+                        work.append(other)
+                    its += [named_at[t] for t in targets(elf, address[other], functions[other]['size']) if t in named_at]
+
+    hold()
 
     # In their own places first; the rest where there is room, the largest first.
     align = lambda n, by: (n + by - 1) // by * by
@@ -855,6 +1039,7 @@ def build(directory, path, out, only=None):
         for name in over:
             kept[name] = 'there is no room for it'
             del needs[name]
+        hold()
 
     script = ['OUTPUT_FORMAT("elf32-littlemips") ENTRY(_start) _start = 0;']
     script += [f'{name} = {at:#x};' for name, at in sorted(base.items())]

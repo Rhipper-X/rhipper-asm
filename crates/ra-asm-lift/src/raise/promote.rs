@@ -1088,7 +1088,8 @@ impl Rewriter<'_> {
         } else {
             pop.then(|| self.pop_after_call(f, current, sig.pops as i64, address, out))
         };
-        self.after_call(f, current, sig.returns, result, &sig.preserves, &sig.results, out);
+        let preserves = std::array::from_fn(|n| sig.preserves[n] || sig.leaves[n]);
+        self.after_call(f, current, sig.returns, result, &preserves, &sig.results, out);
         if let Some(popped) = popped {
             current.insert(self.target.sp(), Operand::Local(popped));
         }
