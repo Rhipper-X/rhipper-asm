@@ -891,10 +891,38 @@ fn gap_seeds(image: &Image, state: &State<'_>) -> Vec<(u64, Origin)> {
     seeds
 }
 
+/// The addresses in the code that a `lui` and an `addiu` of the functions make.
+fn pairs(image: &Image, functions: &BTreeMap<u64, Function>) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for block in functions.values().flat_map(|f| &f.blocks) {
+        let mut high = [None; 32];
+        for word in block.instrs.iter().filter_map(|i| image.u32(i.address).ok()) {
+            let (rs, rt, low) = ((word >> 21 & 31) as usize, (word >> 16 & 31) as usize, word & 0xffff);
+            match (word >> 26, high[rs]) {
+                (0x0f, _) => high[rt] = Some(low << 16),
+                (0x09, Some(upper)) => {
+                    let made = u64::from(u32::wrapping_add(upper, i32::from(low as u16 as i16).cast_unsigned()));
+                    if made.is_multiple_of(8) && image.is_code(made) {
+                        out.insert(made);
+                    }
+                    high[rt] = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// The functions between the found ones of a PlayStation 2 program: where a function may begin, 8
 /// bytes aligned as its compilers align one, whose trial build has no warning and reads as code up
 /// to the padding, or the function, after it.
+///
+/// One without a frame that the code names by its address begins there, though what is before it
+/// is no end of a function: a few instructions nothing reaches, which run into it.
 fn ps2_gap_seeds(image: &Image, state: &State<'_>) -> Vec<(u64, Origin)> {
+    let named = pairs(image, &state.functions);
+    let jumps = |word: u32| matches!(word >> 26, 1..=7 | 0x14..=0x17) || (word >> 26 == 0 && matches!(word & 0x3f, 8 | 9));
     let mut seeds = Vec::new();
     for section in image.sections.iter().filter(|s| s.is_code()) {
         let start = image.va(section.virtual_address);
@@ -907,7 +935,13 @@ fn ps2_gap_seeds(image: &Image, state: &State<'_>) -> Vec<(u64, Origin)> {
             va += 8;
             // The word after a jump is its slot, not a function.
             let slot = at > start && matches!(word(at - 4), w if w == 0x03e0_0008 || w >> 26 == 2);
-            if word(at) == 0 || slot || state.cover.covered(at) || state.known_starts.contains(&at) || !state.begins_there(at) {
+            let begins = named.contains(&at) || state.begins_there(at);
+            if word(at) == 0 || slot || state.cover.covered(at) || state.known_starts.contains(&at) || !begins {
+                continue;
+            }
+            // What only runs into a function that is named is none.
+            let next = named.range(at + 4..at + 0x40).next();
+            if !named.contains(&at) && next.is_some_and(|&to| !state.cover.covered(to) && (at..to).step_by(4).all(|a| !jumps(word(a)))) {
                 continue;
             }
             let ranges = state.ranges_of(at);
