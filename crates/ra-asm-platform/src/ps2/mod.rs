@@ -16,6 +16,7 @@ mod draw;
 pub mod drivers;
 pub mod ee;
 mod float;
+pub mod gif;
 pub mod gs;
 pub mod iop;
 mod ipu;

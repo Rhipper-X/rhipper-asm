@@ -31,6 +31,16 @@ pub struct Vif {
     held: u32,
     /// A command asked for an interrupt.
     pub calls: bool,
+    /// What a command asks of the third path, for which the stream stands until it is taken.
+    pub asks: Option<Ask>,
+}
+
+/// What the stream asks of the path to the synthesizer that is not its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    Mask(bool),
+    /// To be waited for, unless it is masked.
+    End,
 }
 
 /// The status register's marks: a `mark` came; the stream was stopped, broken off, or stands
@@ -77,7 +87,16 @@ pub fn kick(gs: &mut Gs, memory: &[u8], at: usize) {
 impl Vif {
     /// Whether the stream stands, until the program lets it go on.
     pub fn waits(&self) -> bool {
-        self.held & (STOPPED | BROKEN | STALLED) != 0
+        self.held & (STOPPED | BROKEN | STALLED) != 0 || self.asks.is_some()
+    }
+
+    /// Takes the words that wait, as far as nothing holds the stream up.
+    pub fn go_on(&mut self, vu: &mut Vu, gs: &mut Gs) {
+        while !self.waits()
+            && let Some(word) = self.queue.pop_front()
+        {
+            self.take(word, vu, gs);
+        }
     }
 
     /// Takes one word of the stream, which waits while the stream stands.
@@ -130,11 +149,7 @@ impl Vif {
                 }
                 if value & 8 != 0 {
                     self.held &= MARKED;
-                    while !self.waits()
-                        && let Some(word) = self.queue.pop_front()
-                    {
-                        self.take(word, vu, gs);
-                    }
+                    self.go_on(vu, gs);
                 }
             }
             0x30 => {
@@ -214,6 +229,8 @@ impl Vif {
             0x03 => self.base = immediate & 0x3ff,
             0x04 => self.itops = immediate & 0x3ff,
             0x05 => self.mode = immediate & 3,
+            0x06 => self.asks = Some(Ask::Mask(immediate & 0x8000 != 0)),
+            0x13 => self.asks = Some(Ask::End),
             0x07 => {
                 self.mark = immediate;
                 self.held |= MARKED;

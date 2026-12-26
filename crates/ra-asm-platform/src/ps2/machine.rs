@@ -11,12 +11,13 @@ use std::time::Instant;
 
 use super::drivers::{self, Drivers, line};
 use super::ee::{self, Ee};
+use super::gif::Third;
 use super::gs::Gs;
 use super::iop::{self, Iop};
 use super::ipu::Ipu;
 use super::meters;
 use super::native::{Native, Processor, Watch};
-use super::vif::Vif;
+use super::vif::{Ask, Vif};
 use super::vu::Vu;
 use super::{NTSC, RAM_SIZE, SCRATCHPAD, Timer, intc};
 use crate::clock::Scheduler;
@@ -55,6 +56,9 @@ const FIFO: usize = 32;
 
 /// The cycles the image unit takes for a macroblock.
 const MACROBLOCK: u64 = 512;
+/// The cycles after its mask is taken off in which the third path sends one packet: a program that
+/// means only that one masks it again at once.
+const ALONE: u64 = 256;
 /// The instructions that pass between the vertical blank's mark and its interrupt. The register is
 /// read past the caches, so a loop that waits for the mark sees it before the handler clears it.
 const HELD: i32 = 12;
@@ -66,6 +70,8 @@ enum Event {
     Dma(usize),
     /// The image unit is done with a macroblock.
     Macroblock,
+    /// The third path to the synthesizer has been without its mask for a while.
+    Open,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -115,6 +121,7 @@ pub struct Hardware {
     scratchpad: Vec<u8>,
     rom: Vec<u8>,
     pub gs: Gs,
+    third: Third,
     pub drivers: Drivers,
     vu0: Vu,
     vu1: Vu,
@@ -198,6 +205,7 @@ impl Machine {
                 scratchpad: vec![0; 0x4000],
                 rom,
                 gs: Gs::new(),
+                third: Third::default(),
                 drivers: Drivers::new(),
                 vu0: Vu::new(0x1000),
                 vu1: Vu::new(0x4000),
@@ -487,6 +495,7 @@ impl Hardware {
                     self.ipu.resume();
                     self.decode();
                 }
+                Event::Open => self.open_third(),
             }
         }
     }
@@ -621,11 +630,47 @@ iop channel {n}: {:x?}",
 
     /// Words for the interface of a vector unit.
     fn feed(&mut self, second: bool, words: &[u32]) {
-        let (vif, vu) = if second { (&mut self.vif[1], &mut self.vu1) } else { (&mut self.vif[0], &mut self.vu0) };
         for word in words {
+            let (vif, vu) = if second { (&mut self.vif[1], &mut self.vu1) } else { (&mut self.vif[0], &mut self.vu0) };
             vif.feed(*word, vu, &mut self.gs);
+            if vif.asks.is_some() {
+                self.answer(usize::from(second));
+            }
         }
         self.vif_interrupt(second);
+    }
+
+    /// Does what the stream of a vector unit asks of the third path, and has the stream go on.
+    fn answer(&mut self, n: usize) {
+        while let Some(ask) = self.vif[n].asks.take() {
+            match ask {
+                Ask::Mask(masked) => {
+                    self.third.mask(masked);
+                    self.clock.cancel(|event| *event == Event::Open);
+                    if !masked {
+                        self.go_on_third();
+                        self.clock.after(ALONE, Event::Open);
+                    }
+                }
+                Ask::End => self.open_third(),
+            }
+            let vu = if n == 1 { &mut self.vu1 } else { &mut self.vu0 };
+            self.vif[n].go_on(vu, &mut self.gs);
+        }
+    }
+
+    /// Lets the third path go on past the first packet since its mask was taken off.
+    fn open_third(&mut self) {
+        self.third.open();
+        self.go_on_third();
+    }
+
+    fn go_on_third(&mut self) {
+        self.third.go_on(&mut self.gs);
+        if self.runs(GIF) && !self.ending(GIF) && !self.third.full(&self.gs) {
+            self.go_on(GIF);
+        }
+        self.gs_interrupt();
     }
 
     fn vif_interrupt(&mut self, second: bool) {
@@ -731,7 +776,7 @@ iop channel {n}: {:x?}",
         while moved < 0x20_0000 {
             let count = self.dma[n].quadwords;
             for left in (0..count).rev() {
-                if n < 2 && self.vif[n].waits() {
+                if n < 2 && self.vif[n].waits() || n == GIF && self.third.full(&self.gs) {
                     return (moved + count - left, false);
                 }
                 self.dma[n].quadwords = left;
@@ -744,7 +789,7 @@ iop channel {n}: {:x?}",
                     }
                     GIF => {
                         let [a, b, c, d] = self.words(address);
-                        self.gs.gif(u64::from(a) | u64::from(b) << 32, u64::from(c) | u64::from(d) << 32);
+                        self.third.feed(u64::from(a) | u64::from(b) << 32, u64::from(c) | u64::from(d) << 32, &mut self.gs);
                     }
                     FROM_SCRATCHPAD | TO_SCRATCHPAD => {
                         let inside = 1 << 31 | self.dma[n].scratchpad;
@@ -998,6 +1043,7 @@ iop channel {n}: {:x?}",
             0x1000_f000 => self.i_stat,
             0x1000_f010 => self.i_mask,
             0x1000_f200..=0x1000_f27f => self.shared_for_ee((at >> 4 & 7) as usize),
+            0x1000_3020 => self.third.status(&self.gs),
             0x1000_3800..=0x1000_3fff => self.vif[usize::from(at & 0x400 != 0)].read(at),
             // The memory's serial line: idle, and what the chips answer.
             0x1000_f410 | 0x1000_f430 => 0,
@@ -1081,11 +1127,20 @@ iop channel {n}: {:x?}",
                 }
             }
             // The reset of the graphics interface drops the packet in it.
-            0x1000_3000 if value & 1 != 0 => self.gs.forget(),
+            0x1000_3000 if value & 1 != 0 => {
+                self.gs.forget();
+                self.third = Third::default();
+                self.go_on_third();
+            }
+            0x1000_3010 => {
+                self.third.set_mode(value);
+                self.go_on_third();
+            }
             0x1000_3800..=0x1000_3fff => {
                 let n = usize::from(at & 0x400 != 0);
                 let vu = if n == 1 { &mut self.vu1 } else { &mut self.vu0 };
                 self.vif[n].write(at, value, vu, &mut self.gs);
+                self.answer(n);
                 self.vif_interrupt(n == 1);
                 if at & 0x1f0 == 0x10 && self.runs(n) && !self.ending(n) && !self.vif[n].waits() {
                     self.go_on(n);
@@ -1291,7 +1346,7 @@ impl ee::Bus for Hardware {
         }
         match at {
             0x1000_6000..=0x1000_6fff => {
-                self.gs.gif(value as u64, (value >> 64) as u64);
+                self.third.feed(value as u64, (value >> 64) as u64, &mut self.gs);
                 self.gs_interrupt();
             }
             0x1000_4000..=0x1000_5fff => {

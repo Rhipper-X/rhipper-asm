@@ -255,13 +255,17 @@ extern "C" fn step(ee: *mut c_void, at: u32, word: u32) -> u32 {
         ee.link.pending |= u32::from(!hardware.watch.written.is_empty());
         return 1;
     }
+    if ee.control_step(word) {
+        ee.link.pending |= u32::from(ee.interrupted(hardware));
+        return 1;
+    }
     ee.stand(at);
     ee.step(hardware);
     // It counts with the block it is in.
     ee.steps -= 1;
     ee.link.stepped += 1;
     // Coprocessor 0 may have let an interrupt in.
-    ee.link.pending |= u32::from(word >> 26 == 16 || !hardware.watch.written.is_empty());
+    ee.link.pending |= u32::from(word >> 26 == 16 && ee.interrupted(hardware) || !hardware.watch.written.is_empty());
     u32::from(ee.straight() && ee.pc == at.wrapping_add(4) && !ee.link.remapped)
 }
 

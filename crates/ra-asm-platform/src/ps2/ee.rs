@@ -843,6 +843,28 @@ impl Ee {
         Ok(())
     }
 
+    /// Runs `word` if it only moves a register of coprocessor 0 that nothing else changes, the most
+    /// of what a kernel does there, without the look around an instruction.
+    pub(super) fn control_step(&mut self, word: u32) -> bool {
+        let (rs, rt, rd) = (word >> 21 & 31, (word >> 16 & 31) as usize, (word >> 11 & 31) as usize);
+        if word >> 26 != 16 || !matches!(rd, STATUS | EPC | ERROR_EPC) || !self.kernel() {
+            return false;
+        }
+        match rs {
+            0 => self.set(rt, sext32(self.cop0[rd])),
+            4 => {
+                let value = self.low(rt) as u32;
+                // The mapping changes with this bit.
+                if rd == STATUS && (self.cop0[STATUS] ^ value) & ERL != 0 {
+                    return false;
+                }
+                self.cop0[rd] = value;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Coprocessor 0.
     fn system(&mut self, bus: &mut impl Bus, word: u32) -> Result<(), Fault> {
         let (rs, rt, rd) = ((word >> 21 & 31) as usize, (word >> 16 & 31) as usize, (word >> 11 & 31) as usize);

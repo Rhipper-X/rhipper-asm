@@ -186,6 +186,8 @@ pub struct Gs {
     split: Vec<u8>,
     /// The GIF tag being worked through: its loops left, its registers, and where in them.
     tag: Option<Tag>,
+    /// The third path's, whose packets can stop halfway while others pass.
+    third: Option<Tag>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +262,7 @@ impl Gs {
             transfer: None,
             split: Vec::new(),
             tag: None,
+            third: None,
         }
     }
 
@@ -575,7 +578,7 @@ impl Gs {
             if low & (1 << 46) != 0 && tag.format == 0 && loops > 0 {
                 self.register(reg::PRIM, field(low, 47, 11));
             }
-            self.tag = (loops > 0).then_some(tag);
+            self.tag = Some(tag);
             return;
         };
         let register = |tag: &Tag| ((tag.registers >> (4 * tag.at)) & 0xf) as u8;
@@ -607,9 +610,21 @@ impl Gs {
         self.tag = Some(tag);
     }
 
-    /// Drops the packet in flight: the next quadword is a tag.
+    /// A quadword of the third path, as [`Self::gif`].
+    pub fn third(&mut self, low: u64, high: u64) {
+        std::mem::swap(&mut self.tag, &mut self.third);
+        self.gif(low, high);
+        std::mem::swap(&mut self.tag, &mut self.third);
+    }
+
+    /// Whether the third path is between two packets.
+    pub fn third_idle(&self) -> bool {
+        self.third.is_none_or(|t| t.loops == 0 && t.end)
+    }
+
+    /// Drops the packets in flight: the next quadword is a tag.
     pub fn forget(&mut self) {
-        self.tag = None;
+        (self.tag, self.third) = (None, None);
     }
 
     /// Whether the path's packet ended: its last tag had the end bit and its data is through.
