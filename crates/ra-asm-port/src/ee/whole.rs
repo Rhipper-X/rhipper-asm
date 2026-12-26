@@ -480,6 +480,16 @@ pub unsafe extern "C" fn ra_ps2_main(program: *const Program, argc: c_int, argv:
     }
 }
 
+/// Where the disc at `built` is now: there still, or under its name next to `beside`, for an
+/// executable that was moved along with it.
+fn moved(built: &str, beside: &Path) -> String {
+    let here = Path::new(built).file_name().map(|name| beside.with_file_name(name));
+    match here {
+        Some(here) if !Path::new(built).is_file() && here.is_file() => here.to_string_lossy().into_owned(),
+        _ => built.to_owned(),
+    }
+}
+
 fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
     let Held { rom, code: kept, programs, disc } = held;
     let headless = args.first().is_some_and(|a| a == "--headless");
@@ -497,7 +507,7 @@ fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
     let disc = if folder.is_dir() {
         Some(folder.join(ra_asm_platform::extract::MAP)).filter(|map| map.is_file()).map(|map| map.to_string_lossy().into_owned())
     } else {
-        disc
+        disc.map(|disc| moved(&disc, &folder))
     };
     if !headless {
         load(&mut machine, args.first().or(disc.as_ref()).map(Path::new))?;
@@ -710,6 +720,17 @@ mod tests {
         let mut entries: Vec<u32> = found.all.iter().map(|r| r.entry).collect();
         entries.sort_unstable();
         assert_eq!(entries, [0x8000_1000, 0x8000_1014, 0x8000_1028]);
+    }
+
+    #[test]
+    fn a_disc_that_moved_along_is_found_beside_the_executable() {
+        let folder = std::env::temp_dir().join(format!("ra-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("game.exe");
+        assert_eq!(moved("gone/disc.iso", &exe), "gone/disc.iso");
+        std::fs::write(folder.join("disc.iso"), []).unwrap();
+        assert_eq!(Path::new(&moved("gone/disc.iso", &exe)), folder.join("disc.iso"));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
