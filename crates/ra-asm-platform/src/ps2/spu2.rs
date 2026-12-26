@@ -181,6 +181,24 @@ impl Spu2 {
         self.cores.iter().flat_map(|core| &core.voices).filter(|voice| voice.phase != Phase::Off).count() as u64
     }
 
+    /// What each core's input does, for a look at what a program waits for.
+    pub fn report(&self) -> String {
+        let core = |n: usize| {
+            let core = &self.cores[n];
+            format!(
+                "core {n} control {:#x} status {:#x} input {:#x} streams {} holds {} wants {:?} watches {:x?}",
+                core.reg(CONTROL),
+                core.status,
+                core.reg(STREAMING),
+                core.streams,
+                core.stream.len(),
+                core.wants,
+                core.watched()
+            )
+        };
+        format!("sound at {:#x}: {}, {}", self.at, core(0), core(1))
+    }
+
     /// Whether the processor raised its interrupt since this was last asked.
     pub fn interrupted(&mut self) -> bool {
         std::mem::take(&mut self.raised)

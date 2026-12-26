@@ -25,12 +25,14 @@ use crate::{meter, profile};
 /// The boot ROM's size, and its physical address on both processors.
 pub const ROM: usize = 4 << 20;
 const ROM_AT: u32 = 0x1fc0_0000;
-/// The Emotion Engine's instructions in a turn, a cycle each, and the I/O processor's in it.
+/// The fewest cycles in a turn, an instruction of the Emotion Engine each.
 const TURN: u32 = 64;
-/// The most cycles that pass in one while both processors wait.
+/// The most of them while a processor runs: how late one can see what the other did. Entering
+/// compiled code costs more than a short turn of it.
+const MOST: u32 = 8 * TURN;
+/// The most while both wait.
 const WAIT: u32 = 16 * TURN;
-/// The most of them while only the I/O processor does: nothing there needs the main one to stop.
-const ALONE: u32 = 8 * TURN;
+/// The Emotion Engine's cycles to one instruction of the I/O processor.
 const RATIO: u32 = 8;
 
 /// The nanoseconds between two looks at the clock with nothing between them, which a part timed
@@ -410,14 +412,10 @@ impl Machine {
         }
         // A processor that waits for an interrupt in a loop of nothing need not go round it.
         let busy = (!self.idle.0 || self.ee.interrupted(&self.hardware), !self.idle.1 || self.iop.interrupted(&self.hardware));
-        // While one waits, or both, the time to the next event passes in larger steps.
-        let cycles = match self.hardware.clock.until_next() {
-            Some(left) if !busy.1 => {
-                let most = if busy.0 { ALONE } else { WAIT };
-                left.next_multiple_of(u64::from(TURN)).clamp(u64::from(TURN), u64::from(most)) as u32
-            }
-            _ => TURN,
-        };
+        // No turn goes past the next event by more than the least of one.
+        let most = if busy.0 || busy.1 { MOST } else { WAIT };
+        let left = self.hardware.clock.until_next().unwrap_or(0);
+        let cycles = left.next_multiple_of(u64::from(TURN)).clamp(u64::from(TURN), u64::from(most)) as u32;
         if busy.0 {
             interpreted += self.run_main(cycles as i32);
             self.idle.0 = self.ee.idles(&mut self.hardware);
@@ -518,9 +516,11 @@ vu1 {:?}  vu0 {:?}  gs {:?}",
             "
 {}
 {}
+{}
 dmac control {:#x} enable {:#x}",
             self.ipu.report(),
             self.drivers.cdvd.report(),
+            self.drivers.spu.report(),
             self.d_control,
             self.d_enable
         );
@@ -532,7 +532,7 @@ channel {n}: {:#x} at {:#x} x{:#x} tag {:#x}",
                 channel.control, channel.address, channel.quadwords, channel.tag
             );
         }
-        for n in [drivers::SIF0, drivers::SIF1] {
+        for n in [drivers::SPU_0, drivers::SPU_1, drivers::SIF0, drivers::SIF1] {
             let _ = write!(
                 out,
                 "
@@ -693,7 +693,7 @@ iop channel {n}: {:x?}",
         if !self.runs(n) {
             return;
         }
-        self.dma[n].last = n == FROM_SCRATCHPAD || self.dma[n].starts_last();
+        self.ready(n);
         match n {
             FROM_IPU | TO_IPU => self.decode(),
             SIF0 | SIF1 => {
@@ -702,6 +702,11 @@ iop channel {n}: {:x?}",
             }
             _ => self.go_on(n),
         }
+    }
+
+    /// Notes whether what channel `n` is about to move is its last.
+    fn ready(&mut self, n: usize) {
+        self.dma[n].last = n == FROM_SCRATCHPAD || self.dma[n].starts_last();
     }
 
     /// Runs channel `n`, from its start or from where its data was held up.
@@ -1036,7 +1041,9 @@ iop channel {n}: {:x?}",
                 match at & 0xf0 {
                     0x00 => {
                         let ran = channel.control & BUSY != 0;
-                        channel.control = value;
+                        // A channel at work can be stopped, and nothing else of it changed: its tag
+                        // stays, by which it goes on when it is started again.
+                        channel.control = if ran { channel.control & !BUSY | value & BUSY } else { value };
                         if value & BUSY == 0 {
                             self.clock.cancel(|event| *event == Event::Dma(n));
                         } else if !ran {
@@ -1061,7 +1068,12 @@ iop channel {n}: {:x?}",
                     self.d_enable = value
                 }
                 if before && !held(self) {
-                    for n in 0..self.dma.len() {
+                    // All of them before the first runs: the image unit's two run together.
+                    let starts: Vec<usize> = (0..self.dma.len()).filter(|&n| self.runs(n) && !self.ending(n)).collect();
+                    for &n in &starts {
+                        self.ready(n);
+                    }
+                    for n in starts {
                         if !self.ending(n) {
                             self.start(n);
                         }
@@ -1399,6 +1411,50 @@ mod tests {
         assert_eq!(hardware.load(0x300, 4), 0, "the other side has not asked for it yet");
         hardware.store(0x1f80_1538, 4, 0x0100_0300);
         assert_eq!(hardware.load(0x300, 4), 5);
+    }
+
+    #[test]
+    fn a_channel_that_is_stopped_keeps_its_tag() {
+        let mut hardware = Machine::new(Vec::new()).hardware;
+        hardware.write32(0x1000_e000, 1);
+        // `ref` of more than the image unit holds.
+        hardware.write32(0x1000, 0x3000_0080);
+        hardware.write32(0x1004, 0x2000);
+        hardware.write32(0x1000_b430, 0x1000);
+        hardware.write32(0x1000_b400, 0x105);
+        assert_eq!(hardware.read32(0x1000_b400), 0x3000_0105);
+        let left = hardware.read32(0x1000_b420);
+        assert!(left > 0 && left < 0x80, "{left:#x} left");
+        hardware.write32(0x1000_b400, 5);
+        assert_eq!(hardware.read32(0x1000_b400), 0x3000_0005);
+        // Stopped, all of it is the program's.
+        hardware.write32(0x1000_b400, 1);
+        assert_eq!(hardware.read32(0x1000_b400), 1);
+    }
+
+    #[test]
+    fn a_chain_started_while_all_are_held_runs_beside_the_image_units_other_channel() {
+        let mut hardware = Machine::new(Vec::new()).hardware;
+        hardware.write32(0x1000_e000, 1);
+        // A chain of one quadword runs to its end.
+        hardware.write32(0x1000, 1);
+        hardware.write32(0x1004, 0x2000);
+        hardware.write32(0x1000_b430, 0x1000);
+        hardware.write32(0x1000_b400, 0x105);
+        for _ in 0..4 {
+            hardware.advance(TURN);
+        }
+        assert_eq!(hardware.read32(0x1000_b400) & BUSY, 0);
+        // The other channel waits for what the unit decodes; the next chain is started while held.
+        hardware.write32(0x1000_b020, 0x30);
+        hardware.write32(0x1000_b000, 0x100);
+        hardware.write32(0x1000_f590, 0x11201);
+        hardware.write32(0x1010, 0x3000_0080);
+        hardware.write32(0x1014, 0x3000);
+        hardware.write32(0x1000_b400, 0x105);
+        hardware.write32(0x1000_f590, 0x1201);
+        assert_eq!(hardware.read32(0x1000_b400), 0x3000_0105);
+        assert!(hardware.read32(0x1000_b410) > 0x3000);
     }
 
     #[test]
