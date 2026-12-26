@@ -13,6 +13,7 @@ use super::drivers::{self, Drivers, line};
 use super::ee::{self, Ee};
 use super::gs::Gs;
 use super::iop::{self, Iop};
+use super::ipu::Ipu;
 use super::meters;
 use super::native::{Native, Processor, Watch};
 use super::vif::Vif;
@@ -38,6 +39,8 @@ static LOOK: LazyLock<u64> = LazyLock::new(|| (0..256).map(|_| Instant::now().el
 
 /// The DMA controller's channels.
 const GIF: usize = 2;
+const FROM_IPU: usize = 3;
+const TO_IPU: usize = 4;
 const SIF0: usize = 5;
 const SIF1: usize = 6;
 const FROM_SCRATCHPAD: usize = 8;
@@ -48,11 +51,19 @@ const BUSY: u32 = 1 << 8;
 /// The words the SIF holds between the two memories.
 const FIFO: usize = 32;
 
+/// The cycles the image unit takes for a macroblock.
+const MACROBLOCK: u64 = 512;
+/// The instructions that pass between the vertical blank's mark and its interrupt. The register is
+/// read past the caches, so a loop that waits for the mark sees it before the handler clears it.
+const HELD: i32 = 12;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
     VBlankStart,
     VBlankEnd,
     Dma(usize),
+    /// The image unit is done with a macroblock.
+    Macroblock,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -63,6 +74,22 @@ struct Channel {
     tag: u32,
     calls: [u32; 2],
     scratchpad: u32,
+    /// Its chain's last tag was read, or it has none.
+    last: bool,
+}
+
+impl Channel {
+    /// It reads tags that say where its data is.
+    fn chained(&self) -> bool {
+        self.control >> 2 & 3 == 1
+    }
+
+    /// Whether its data in hand is its last as it starts: a chain that was stopped in the middle of
+    /// a tag's data goes on with it.
+    fn starts_last(&self) -> bool {
+        let ends = matches!(self.control >> 28 & 7, 0 | 7) || self.control >> 31 != 0 && self.control & 1 << 7 != 0;
+        !self.chained() || self.quadwords > 0 && ends
+    }
 }
 
 /// One direction of the SIF.
@@ -90,6 +117,9 @@ pub struct Hardware {
     vu0: Vu,
     vu1: Vu,
     vif: [Vif; 2],
+    ipu: Ipu,
+    /// The interrupt controller's line is still on its way, for [`HELD`].
+    held: bool,
     i_stat: u32,
     i_mask: u32,
     d_stat: u32,
@@ -170,6 +200,8 @@ impl Machine {
                 vu0: Vu::new(0x1000),
                 vu1: Vu::new(0x4000),
                 vif: [Vif::default(), Vif::default()],
+                ipu: Ipu::default(),
+                held: false,
                 i_stat: 0,
                 i_mask: 0,
                 d_stat: 0,
@@ -356,6 +388,12 @@ impl Machine {
             self.native.collect();
             self.drivers.native.collect();
         }
+        if self.hardware.held {
+            if !self.idle.0 {
+                interpreted = self.run_main(HELD);
+            }
+            self.hardware.held = false;
+        }
         // A processor that waits for an interrupt in a loop of nothing need not go round it.
         let busy = (!self.idle.0 || self.ee.interrupted(&self.hardware), !self.idle.1 || self.iop.interrupted(&self.hardware));
         // While one waits, or both, the time to the next event passes in larger steps.
@@ -367,7 +405,7 @@ impl Machine {
             _ => TURN,
         };
         if busy.0 {
-            interpreted = self.run_main(cycles as i32);
+            interpreted += self.run_main(cycles as i32);
             self.idle.0 = self.ee.idles(&mut self.hardware);
         }
         self.ee.count(cycles);
@@ -419,6 +457,7 @@ impl Hardware {
                     self.frames += 1;
                     self.gs.vblank();
                     self.i_stat |= intc::VBLANK_START;
+                    self.held = true;
                     self.drivers.raise(line::VBLANK_START);
                     self.gs_interrupt();
                     self.clock.after(NTSC / 12, Event::VBlankEnd);
@@ -431,6 +470,10 @@ impl Hardware {
                 Event::Dma(n) => {
                     self.dma[n].control &= !BUSY;
                     self.d_stat |= 1 << n;
+                }
+                Event::Macroblock => {
+                    self.ipu.resume();
+                    self.decode();
                 }
             }
         }
@@ -455,6 +498,15 @@ iop stat {:#x} mask {:#x}",
             "
 vu1 {:?}  vu0 {:?}  gs {:?}",
             self.vu1.ran, self.vu0.ran, self.gs.drawn
+        );
+        let _ = write!(
+            out,
+            "
+{}
+dmac control {:#x} enable {:#x}",
+            self.ipu.report(),
+            self.d_control,
+            self.d_enable
         );
         for (n, channel) in self.dma.iter().enumerate() {
             let _ = write!(
@@ -557,45 +609,111 @@ iop channel {n}: {:x?}",
         for word in words {
             vif.feed(*word, vu, &mut self.gs);
         }
-        if std::mem::take(&mut vif.calls) {
+        self.vif_interrupt(second);
+    }
+
+    fn vif_interrupt(&mut self, second: bool) {
+        if std::mem::take(&mut self.vif[usize::from(second)].calls) {
             self.i_stat |= intc::VIF0 << u32::from(second);
         }
         self.gs_interrupt();
     }
 
+    /// Channel `n` is asked to run and is not held.
+    fn runs(&self, n: usize) -> bool {
+        self.dma[n].control & BUSY != 0 && self.d_control & 1 != 0 && self.d_enable & 1 << 16 == 0
+    }
+
+    /// Has the image unit go on, with the two channels that feed and empty it as far as they can.
+    fn decode(&mut self) {
+        loop {
+            let mut moved = false;
+            while self.runs(TO_IPU) && !self.ending(TO_IPU) {
+                let channel = self.dma[TO_IPU];
+                if channel.quadwords > 0 {
+                    if !self.ipu.room() {
+                        break;
+                    }
+                    let words = self.words(channel.address);
+                    self.ipu.feed(words);
+                    self.dma[TO_IPU].address = channel.address.wrapping_add(16);
+                    self.dma[TO_IPU].quadwords -= 1;
+                    moved = true;
+                } else if channel.last {
+                    self.clock.after(64, Event::Dma(TO_IPU));
+                } else {
+                    self.dma[TO_IPU].last = self.follow(TO_IPU);
+                }
+            }
+            if self.ipu.run() && !self.clock.any(|event| *event == Event::Macroblock) {
+                self.clock.after(MACROBLOCK, Event::Macroblock);
+            }
+            while self.runs(FROM_IPU) && !self.ending(FROM_IPU) {
+                let channel = self.dma[FROM_IPU];
+                if channel.quadwords == 0 {
+                    self.clock.after(64, Event::Dma(FROM_IPU));
+                } else if let Some(words) = self.ipu.drain() {
+                    self.set_words(channel.address, words);
+                    self.dma[FROM_IPU].address = channel.address.wrapping_add(16);
+                    self.dma[FROM_IPU].quadwords -= 1;
+                    moved = true;
+                } else {
+                    break;
+                }
+            }
+            // A command that found too little asks for more than it did before.
+            let asks = self.runs(TO_IPU) && !self.ending(TO_IPU) && self.dma[TO_IPU].quadwords > 0 && self.ipu.room();
+            if !moved && !asks {
+                break;
+            }
+        }
+        if std::mem::take(&mut self.ipu.calls) {
+            self.i_stat |= intc::IPU;
+        }
+    }
+
     /// Starts the channels that are asked to run and are not held.
     fn start(&mut self, n: usize) {
-        if self.dma[n].control & BUSY == 0 || self.d_control & 1 == 0 || self.d_enable & 1 << 16 != 0 {
+        if !self.runs(n) {
             return;
         }
+        self.dma[n].last = n == FROM_SCRATCHPAD || self.dma[n].starts_last();
         match n {
+            FROM_IPU | TO_IPU => self.decode(),
             SIF0 | SIF1 => {
                 self.sif[n - SIF0].ee_last = false;
                 self.pump();
             }
-            _ => {
-                // What of it the synthesizer drew and decoded is counted there.
-                let before = profile::nanos();
-                let started = meter::on().then(Instant::now);
-                let moved = self.transfer(n);
-                if let Some(started) = started {
-                    let spent: u64 = profile::nanos().iter().zip(before).map(|(now, before)| now - before).sum();
-                    meter::add(meters::DMA_NANOS, (started.elapsed().as_nanos() as u64).saturating_sub(spent));
-                }
-                self.clock.after(u64::from(moved.max(1)) * 2 + 16, Event::Dma(n));
-            }
+            _ => self.go_on(n),
         }
     }
 
-    /// Runs channel `n` to its end; the quadwords it moved.
-    fn transfer(&mut self, n: usize) -> u32 {
-        let chained = self.dma[n].control >> 2 & 3 == 1 && n != FROM_SCRATCHPAD;
-        let mut last = !chained;
+    /// Runs channel `n`, from its start or from where its data was held up.
+    fn go_on(&mut self, n: usize) {
+        // What of it the synthesizer drew and decoded is counted there.
+        let before = profile::nanos();
+        let started = meter::on().then(Instant::now);
+        let (moved, done) = self.transfer(n);
+        if let Some(started) = started {
+            let spent: u64 = profile::nanos().iter().zip(before).map(|(now, before)| now - before).sum();
+            meter::add(meters::DMA_NANOS, (started.elapsed().as_nanos() as u64).saturating_sub(spent));
+        }
+        if done {
+            self.clock.after(u64::from(moved.max(1)) * 2 + 16, Event::Dma(n));
+        }
+    }
+
+    /// Runs channel `n` as far as it can: the quadwords it moved, and whether that was all.
+    fn transfer(&mut self, n: usize) -> (u32, bool) {
         let mut moved = 0;
         // A chain that loops would never end: none is longer than the memory.
         while moved < 0x20_0000 {
-            let count = std::mem::take(&mut self.dma[n].quadwords);
-            for _ in 0..count {
+            let count = self.dma[n].quadwords;
+            for left in (0..count).rev() {
+                if n < 2 && self.vif[n].waits() {
+                    return (moved + count - left, false);
+                }
+                self.dma[n].quadwords = left;
                 let address = self.dma[n].address;
                 self.dma[n].address = address.wrapping_add(16);
                 match n {
@@ -618,11 +736,14 @@ iop channel {n}: {:x?}",
                 }
             }
             moved += count + 1;
-            if last {
+            if self.dma[n].last {
                 break;
             }
+            if n < 2 && self.vif[n].waits() {
+                return (moved, false);
+            }
             let tag = self.dma[n].tag;
-            last = self.follow(n);
+            self.dma[n].last = self.follow(n);
             // The tag's upper half goes along where the channel says so.
             if n < 2 && self.dma[n].control & 0x40 != 0 {
                 let words = self.words(tag);
@@ -633,7 +754,7 @@ iop channel {n}: {:x?}",
             self.gs_interrupt();
         }
         meter::add(meters::MOVED, u64::from(moved));
-        moved
+        (moved, true)
     }
 
     // region The SIF
@@ -856,8 +977,8 @@ iop channel {n}: {:x?}",
             0x1000_f000 => self.i_stat,
             0x1000_f010 => self.i_mask,
             0x1000_f200..=0x1000_f27f => self.shared_for_ee((at >> 4 & 7) as usize),
+            0x1000_3800..=0x1000_3fff => self.vif[usize::from(at & 0x400 != 0)].read(at),
             // The memory's serial line: idle, and what the chips answer.
-            0x1000_3830 | 0x1000_3c30 => self.vif[usize::from(at & 0x400 != 0)].mark,
             0x1000_f410 | 0x1000_f430 => 0,
             0x1000_f440 => self.rdram_answer(),
             _ => self.kept.get(&at).copied().unwrap_or(0),
@@ -931,6 +1052,17 @@ iop channel {n}: {:x?}",
                     }
                 }
             }
+            // The reset of the graphics interface drops the packet in it.
+            0x1000_3000 if value & 1 != 0 => self.gs.forget(),
+            0x1000_3800..=0x1000_3fff => {
+                let n = usize::from(at & 0x400 != 0);
+                let vu = if n == 1 { &mut self.vu1 } else { &mut self.vu0 };
+                self.vif[n].write(at, value, vu, &mut self.gs);
+                self.vif_interrupt(n == 1);
+                if at & 0x1f0 == 0x10 && self.runs(n) && !self.ending(n) && !self.vif[n].waits() {
+                    self.go_on(n);
+                }
+            }
             0x1000_e010 => self.d_stat = (self.d_stat & !(value & 0xffff)) ^ value & 0xffff_0000,
             0x1000_e020 => self.d_watch = value,
             // A one acknowledges a line, and turns a mask over.
@@ -999,6 +1131,10 @@ iop channel {n}: {:x?}",
                 let value = self.gs.read(u64::from(at & 0x1ff0)) >> (8 * (at & 7));
                 if size >= 8 { value } else { value & ((1 << (8 * size)) - 1) }
             }
+            0x1000_2000..=0x1000_2fff => {
+                let value = self.ipu.read(at) >> (8 * (at & 7));
+                if size >= 8 { value } else { value & ((1 << (8 * size)) - 1) }
+            }
             0x1000_0000..=0x1000_ffff => {
                 let value = u64::from(self.register(at & !3)) >> (8 * (at & 3));
                 if size >= 4 { value } else { value & ((1 << (8 * size)) - 1) }
@@ -1022,6 +1158,15 @@ iop channel {n}: {:x?}",
                 };
                 self.gs.write(register, whole);
                 self.gs_interrupt();
+            }
+            0x1000_2000..=0x1000_2fff => {
+                if at & 0xf == 0 {
+                    // A reset or a new command ends the wait for the last one's macroblock.
+                    self.clock.cancel(|event| *event == Event::Macroblock);
+                    self.ipu.resume();
+                    self.ipu.write(at, value as u32);
+                    self.decode();
+                }
             }
             0x1000_0000..=0x1000_ffff => {
                 let shift = 8 * (at & 3);
@@ -1089,6 +1234,11 @@ impl ee::Bus for Hardware {
             bytes.copy_from_slice(&memory[at..at + 16]);
             return u128::from_le_bytes(bytes);
         }
+        if at & 0xffff_f010 == 0x1000_7000 {
+            let words = self.ipu.drain().unwrap_or_default();
+            self.decode();
+            return words.iter().rev().fold(0, |all, word| all << 32 | u128::from(*word));
+        }
         u128::from(self.device(at, 8))
     }
 
@@ -1114,7 +1264,12 @@ impl ee::Bus for Hardware {
                 let words = [0, 32, 64, 96].map(|shift| (value >> shift) as u32);
                 self.feed(at & 0x1000 != 0, &words);
             }
-            0x1000_7000..=0x1000_7fff => {}
+            0x1000_7000..=0x1000_7fff => {
+                if at & 0x10 != 0 {
+                    self.ipu.feed([0, 32, 64, 96].map(|shift| (value >> shift) as u32));
+                    self.decode();
+                }
+            }
             _ => self.set_device(at, 8, value as u64),
         }
     }
@@ -1122,7 +1277,7 @@ impl ee::Bus for Hardware {
     #[inline]
     fn lines(&self) -> u32 {
         let dma = self.d_stat & (self.d_stat >> 16) & 0x63ff != 0 || self.d_stat & 1 << 15 != 0;
-        u32::from(self.i_stat & self.i_mask != 0) << 10 | u32::from(dma) << 11
+        u32::from(!self.held && self.i_stat & self.i_mask != 0) << 10 | u32::from(dma) << 11
     }
 
     fn dma_done(&self) -> bool {

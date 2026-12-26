@@ -17,6 +17,7 @@ pub mod ee;
 mod float;
 pub mod gs;
 pub mod iop;
+mod ipu;
 mod kernel;
 mod lanes;
 mod layout;
@@ -24,6 +25,7 @@ pub mod machine;
 pub mod meters;
 pub mod native;
 pub mod sio2;
+mod usb;
 pub mod vif;
 pub mod vu;
 
@@ -53,6 +55,7 @@ pub mod intc {
     pub const VBLANK_START: u32 = 1 << 2;
     pub const VIF0: u32 = 1 << 4;
     pub const VBLANK_END: u32 = 1 << 3;
+    pub const IPU: u32 = 1 << 8;
     pub const TIMER0: u32 = 1 << 9;
 }
 

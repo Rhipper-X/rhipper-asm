@@ -1,7 +1,8 @@
 //! Boots a PlayStation 2 ROM on the whole machine and says how far it got.
 //!
 //! `ps2_boot ROM FRAMES [PICTURE [EVERY]]`: the last two write a picture as a PPM every so many frames.
-//! With `PS2_CODE` set to a folder the main processor's code is compiled into it.
+//! With `PS2_CODE` set to a folder the main processor's code is compiled into it; `PS2_DISC` is the
+//! image of a disc to boot from.
 
 use std::io::Write as _;
 
@@ -17,6 +18,10 @@ fn main() {
     let start = std::time::Instant::now();
     meter::watch();
     let mut machine = Machine::new(rom);
+    // PS2_DISC: the image of the disc in the tray.
+    if let Some(disc) = std::env::var_os("PS2_DISC") {
+        machine.hardware.drivers.cdvd.insert(disc.as_ref()).expect("the disc opens");
+    }
     #[cfg(windows)]
     if let Some(dir) = std::env::var_os("PS2_CODE") {
         let [main, drivers] = ra_asm_port::ee::Beside::new(dir.as_ref()).expect("the compiler starts");

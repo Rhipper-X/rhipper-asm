@@ -607,6 +607,11 @@ impl Gs {
         self.tag = Some(tag);
     }
 
+    /// Drops the packet in flight: the next quadword is a tag.
+    pub fn forget(&mut self) {
+        self.tag = None;
+    }
+
     /// Whether the path's packet ended: its last tag had the end bit and its data is through.
     pub fn idle(&self) -> bool {
         self.tag.is_none_or(|t| t.loops == 0 && t.end)

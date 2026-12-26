@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use super::cdvd::Cdvd;
 use super::native::Watch;
 use super::sio2::Sio2;
+use super::usb::Usb;
 
 pub const RAM: usize = 2 << 20;
 
@@ -18,11 +19,13 @@ pub mod line {
     pub const DMA: u32 = 1 << 3;
     pub const VBLANK_END: u32 = 1 << 11;
     pub const SIO2: u32 = 1 << 17;
+    pub const USB: u32 = 1 << 22;
     /// The six counters'.
     pub const COUNTERS: [u32; 6] = [1 << 4, 1 << 5, 1 << 6, 1 << 14, 1 << 15, 1 << 16];
 }
 
 /// The DMA channels with a part here.
+pub const DISC: usize = 3;
 pub const SPU_0: usize = 4;
 pub const SPU_1: usize = 7;
 pub const SIF0: usize = 9;
@@ -67,6 +70,7 @@ pub struct Drivers {
     counters: [Counter; 6],
     pub cdvd: Cdvd,
     pub sio2: Sio2,
+    usb: Usb,
     /// The registers that only keep what is written, by address.
     kept: BTreeMap<u32, u32>,
     /// What the processor's programs print.
@@ -105,6 +109,7 @@ impl Drivers {
             counters: [Counter { count: 0, mode: 0x400, target: 0, fraction: 0, fired: false }; 6],
             cdvd: Cdvd::new(),
             sio2: Sio2::default(),
+            usb: Usb::default(),
             kept: BTreeMap::new(),
             text: Vec::new(),
             calls: false,
@@ -167,6 +172,7 @@ impl Drivers {
                     _ => 0,
                 }
             }
+            0x1f80_1600..=0x1f80_165b => self.usb.read((at >> 2 & 31) as usize),
             0x1f80_8200..=0x1f80_823f => self.sio2.command((at >> 2 & 15) as usize),
             0x1f80_826c => self.sio2.status(),
             0x1f80_8270 => 0xf,
@@ -249,6 +255,7 @@ impl Drivers {
                 let old = self.kept.get(&at).copied().unwrap_or(0);
                 self.kept.insert(at, merge(old) & !2);
             }
+            0x1f80_1600..=0x1f80_165b => self.usb.write((at >> 2 & 31) as usize, value & mask),
             0x1f80_8200..=0x1f80_823f => self.sio2.set_command((at >> 2 & 15) as usize, value & mask),
             // The pads' port starts what its queue holds, and has it done at once.
             0x1f80_8268 => {
@@ -279,7 +286,7 @@ impl Drivers {
     /// A channel was started. The two of the SIF run with the other side's; the rest move
     /// nothing, and end after the time their words take.
     fn start(&mut self, n: usize) {
-        if matches!(n, SIF0 | SIF1) || self.ending.iter().any(|&(_, ending)| ending == n) {
+        if matches!(n, DISC | SIF0 | SIF1) || self.ending.iter().any(|&(_, ending)| ending == n) {
             return;
         }
         let Channel { blocks, address, .. } = self.dma[n];
@@ -308,6 +315,32 @@ impl Drivers {
         self.end_after(SIO2_OUT, words);
     }
 
+    /// The `bytes` the drive has ready to where its channel says, once the channel runs.
+    fn take_sector(&mut self, bytes: usize) {
+        let Channel { blocks, address, control, .. } = self.dma[DISC];
+        let block = (blocks & 0xffff).max(1) * 4;
+        let room = (blocks >> 16).max(1) * block;
+        // What the table of contents has past the channel's end is not asked for.
+        if control & BUSY == 0 {
+            return;
+        }
+        let (sector, last) = self.cdvd.take();
+        let moved = (room as usize).min(bytes);
+        for (at, byte) in sector[..moved].iter().enumerate() {
+            self.write_ram(address + at as u32, 1, u32::from(*byte));
+        }
+        let moved = moved as u32;
+        let left = (blocks >> 16).max(1).saturating_sub(moved.div_ceil(block));
+        self.dma[DISC].address = address + moved;
+        self.dma[DISC].blocks = left << 16 | blocks & 0xffff;
+        if left == 0 {
+            self.end(DISC);
+        }
+        if last {
+            self.raise(line::CDVD);
+        }
+    }
+
     /// Channel `n` ends once `cycles` have passed.
     pub fn end_after(&mut self, n: usize, cycles: u32) {
         self.ending.push((cycles.max(1), n));
@@ -331,6 +364,15 @@ impl Drivers {
     pub fn tick(&mut self, cycles: u32) {
         if self.cdvd.tick(cycles) {
             self.raise(line::CDVD);
+        }
+        if let Some((at, number)) = self.usb.tick(cycles) {
+            self.write_ram(at, 4, number);
+            if self.usb.line() {
+                self.raise(line::USB);
+            }
+        }
+        if let Some(bytes) = self.cdvd.waiting() {
+            self.take_sector(bytes);
         }
         let mut at = 0;
         while at < self.ending.len() {

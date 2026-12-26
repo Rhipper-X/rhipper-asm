@@ -2,6 +2,8 @@
 //! It unpacks data into the unit's memory, loads its programs and starts them, and hands packets
 //! straight to the graphics synthesizer.
 
+use std::collections::VecDeque;
+
 use super::gs::Gs;
 use super::vu::Vu;
 
@@ -22,10 +24,22 @@ pub struct Vif {
     tops: u32,
     itops: u32,
     second: bool,
-    pub mark: u32,
+    mark: u32,
+    /// The words that came and wait behind what holds the stream up.
+    queue: VecDeque<u32>,
+    /// What holds it up, as the status register has it, with its other marks.
+    held: u32,
     /// A command asked for an interrupt.
     pub calls: bool,
 }
+
+/// The status register's marks: a `mark` came; the stream was stopped, broken off, or stands
+/// behind a command that interrupted; one interrupted.
+const MARKED: u32 = 1 << 6;
+const STOPPED: u32 = 1 << 8;
+const BROKEN: u32 = 1 << 9;
+const STALLED: u32 = 1 << 10;
+const CALLED: u32 = 1 << 11;
 
 /// Hands the packet at `at` of a unit's memory to the synthesizer, to the tag that ends it. One
 /// that ends nowhere in the memory is dropped whole: the BIOS's own first program sends such a one.
@@ -61,8 +75,82 @@ pub fn kick(gs: &mut Gs, memory: &[u8], at: usize) {
 }
 
 impl Vif {
-    /// Takes one word of the stream.
+    /// Whether the stream stands, until the program lets it go on.
+    pub fn waits(&self) -> bool {
+        self.held & (STOPPED | BROKEN | STALLED) != 0
+    }
+
+    /// Takes one word of the stream, which waits while the stream stands.
     pub fn feed(&mut self, word: u32, vu: &mut Vu, gs: &mut Gs) {
+        if self.waits() {
+            self.queue.push_back(word);
+        } else {
+            self.take(word, vu, gs);
+        }
+    }
+
+    /// The register at `at` of the unit's block.
+    pub fn read(&self, at: u32) -> u32 {
+        match at & 0x1f0 {
+            0x00 => {
+                let part = match (self.wanted, self.waits() && !self.queue.is_empty()) {
+                    (0, false) => 0,
+                    (0, true) => 2,
+                    _ => 1,
+                };
+                self.held | part | (self.queue.len().div_ceil(4).min(16) as u32) << 24
+            }
+            0x30 => self.mark,
+            0x40 => self.cycle.0 | self.cycle.1 << 8,
+            0x50 => self.mode,
+            0x70 => self.mask,
+            0x80 => self.command,
+            0x90 => self.itops,
+            0xa0 => self.base,
+            0xb0 => self.offset,
+            0xc0 => self.tops,
+            at @ 0x100..=0x130 => self.row[(at >> 4 & 3) as usize],
+            at @ 0x140..=0x170 => self.column[(at >> 4 & 3) as usize],
+            _ => 0,
+        }
+    }
+
+    /// Writes the register at `at`; what stood may go on.
+    pub fn write(&mut self, at: u32, value: u32, vu: &mut Vu, gs: &mut Gs) {
+        match at & 0x1f0 {
+            0x10 => {
+                if value & 1 != 0 {
+                    *self = Self { row: self.row, column: self.column, ..Self::default() };
+                }
+                if value & 2 != 0 {
+                    self.held |= BROKEN;
+                }
+                if value & 4 != 0 {
+                    self.held |= STOPPED;
+                }
+                if value & 8 != 0 {
+                    self.held &= MARKED;
+                    while !self.waits()
+                        && let Some(word) = self.queue.pop_front()
+                    {
+                        self.take(word, vu, gs);
+                    }
+                }
+            }
+            0x30 => {
+                self.mark = value & 0xffff;
+                self.held &= !MARKED;
+            }
+            0x40 => self.cycle = (value & 0xff, value >> 8 & 0xff),
+            0x50 => self.mode = value & 3,
+            0x70 => self.mask = value,
+            at @ 0x100..=0x130 => self.row[(at >> 4 & 3) as usize] = value,
+            at @ 0x140..=0x170 => self.column[(at >> 4 & 3) as usize] = value,
+            _ => {}
+        }
+    }
+
+    fn take(&mut self, word: u32, vu: &mut Vu, gs: &mut Gs) {
         if self.wanted == 0 {
             self.command = word;
             self.wanted = self.length(word);
@@ -81,7 +169,11 @@ impl Vif {
             self.run(&data, vu, gs);
             self.data = data;
             self.data.clear();
-            self.calls |= self.command >> 31 != 0;
+            if self.command >> 31 != 0 {
+                self.calls = true;
+                // The stream stands behind any command that interrupts but a `mark`.
+                self.held |= CALLED | if self.command >> 24 & 0x7f == 0x07 { 0 } else { STALLED };
+            }
         }
     }
 
@@ -122,7 +214,10 @@ impl Vif {
             0x03 => self.base = immediate & 0x3ff,
             0x04 => self.itops = immediate & 0x3ff,
             0x05 => self.mode = immediate & 3,
-            0x07 => self.mark = immediate,
+            0x07 => {
+                self.mark = immediate;
+                self.held |= MARKED;
+            }
             0x14 | 0x15 => self.start(Some(immediate as u16), vu, gs),
             0x17 => self.start(None, vu, gs),
             0x20 => self.mask = data[0],
@@ -245,6 +340,19 @@ mod tests {
         }
         assert_eq!((word(&vu, 3, 0), word(&vu, 3, 1)), (1, u32::MAX));
         assert_eq!((word(&vu, 4, 0), word(&vu, 5, 0), word(&vu, 5, 1)), (0, 3, 4));
+    }
+
+    #[test]
+    fn the_stream_stands_behind_a_command_that_interrupts() {
+        let (mut vif, mut vu, mut gs) = (Vif::default(), Vu::new(0x4000), Gs::new());
+        // `itop 1` that interrupts, then `itop 2`.
+        for word in [0x8400_0001, 0x0400_0002] {
+            vif.feed(word, &mut vu, &mut gs);
+        }
+        assert!(vif.calls && vif.waits());
+        assert_eq!((vif.itops, vif.read(0) & (CALLED | STALLED)), (1, CALLED | STALLED));
+        vif.write(0x10, 8, &mut vu, &mut gs);
+        assert_eq!((vif.itops, vif.read(0)), (2, 0));
     }
 
     #[test]
