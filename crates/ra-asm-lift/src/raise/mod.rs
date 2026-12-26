@@ -248,14 +248,18 @@ const N32_MACHINE: Machine = Machine {
     high_result: Some(MIPS_V1),
 };
 
+const EABI64_MACHINE: Machine = Machine { abi: &convention::EABI64, ..N32_MACHINE };
+
 /// The one place a target's instruction set and width pick its convention: Win64 for 64-bit
-/// x86, the x86 conventions for 32-bit, AAPCS64 and AAPCS32 for the ARMs, o32 and n32 for MIPS.
+/// x86, the x86 conventions for 32-bit, AAPCS64 and AAPCS32 for the ARMs, o32, n32 and the
+/// `PlayStation` 2's EABI for MIPS.
 fn machine(target: Target) -> &'static Machine {
     match (target.isa, target.bits) {
         (Isa::Arm64, _) => &ARM64_MACHINE,
         (Isa::Arm32, _) => &ARM32_MACHINE,
         (Isa::Mips, _) => &O32_MACHINE,
         (Isa::MipsN32, _) => &N32_MACHINE,
+        (Isa::MipsEabi, _) => &EABI64_MACHINE,
         (Isa::X86, 64) => &WIN64_MACHINE,
         (Isa::X86, _) => &X86_MACHINE,
     }
@@ -400,7 +404,13 @@ impl Target {
         self.abi().float_params.len()
     }
 
-    /// The vector slot of float parameter `place`: `xmm<place>` or `v<place>`; `$f12` and `$f14`
+    /// What a float register holds where the code does not say: a double, or a single on the
+    /// `PlayStation` 2, whose FPU has no other.
+    pub(crate) fn unknown_float(self) -> abi::Kind {
+        if self.isa == Isa::MipsEabi { abi::Kind::Float } else { abi::Kind::Double }
+    }
+
+    /// The vector slot of float parameter `place`:`xmm<place>` or `v<place>`; `$f12` and `$f14`
     /// under o32, where a double takes an even register and the odd one after it; `$f12` on under
     /// n32. A place past the convention's registers is its own vector slot, which no parameter
     /// reaches.

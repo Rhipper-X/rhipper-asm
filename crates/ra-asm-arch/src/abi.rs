@@ -286,5 +286,48 @@ pub const N32: Abi = Abi {
     global_pointer: Some(Gpr(28)),
 };
 
+/// MIPS EABI as the programs of the `PlayStation` 2's main processor keep it: the registers of
+/// [`N32`], each class counted on its own, and an FPU of single registers, `$f20` to `$f31` kept.
+pub const EABI64: Abi = Abi {
+    name: "eabi64",
+    ptr_bytes: 4,
+    int_params: N32.int_params,
+    float_params: N32.float_params,
+    shared_positions: false,
+    int_results: N32.int_results,
+    float_results: N32.float_results,
+    callee_saved: &[
+        Gpr(0),
+        Gpr(16),
+        Gpr(17),
+        Gpr(18),
+        Gpr(19),
+        Gpr(20),
+        Gpr(21),
+        Gpr(22),
+        Gpr(23),
+        Gpr(28),
+        Gpr(29),
+        Gpr(30),
+        V(20),
+        V(21),
+        V(22),
+        V(23),
+        V(24),
+        V(25),
+        V(26),
+        V(27),
+        V(28),
+        V(29),
+        V(30),
+        V(31),
+    ],
+    stack_align: 16,
+    home_space: 0,
+    return_address: ReturnAddress::Link(Gpr(31)),
+    stack_pointer: Gpr(29),
+    global_pointer: Some(Gpr(28)),
+};
+
 /// Every convention the lift knows.
-pub const ALL: [Abi; 6] = [WIN64, X86, AAPCS64, AAPCS32, O32, N32];
+pub const ALL: [Abi; 7] = [WIN64, X86, AAPCS64, AAPCS32, O32, N32, EABI64];

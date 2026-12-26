@@ -818,7 +818,7 @@ fn infer_from(
                     continue;
                 }
                 if let Some(r) = returns.get_mut(callee) {
-                    *r = Some(wrote.unwrap_or(Kind::Double));
+                    *r = Some(wrote.unwrap_or(target.unknown_float()));
                 }
             }
             if !target.is_64() {
@@ -940,7 +940,10 @@ fn infer_from(
                 let read = |p: usize| fact.int_positions[p] && ((p < ints && (root || !checks_callers)) || confirmed & (1 << p) != 0);
                 let int_count = (0..private_ints).rev().find(|&p| read(p)).map_or(0, |p| p + 1);
                 let float_count = (0..floats).rev().find(|&p| fact.float_positions[p].is_some()).map_or(0, |p| p + 1);
-                (0..int_count).map(|_| Kind::Int).chain((0..float_count).map(|p| fact.float_positions[p].unwrap_or(Kind::Double))).collect()
+                (0..int_count)
+                    .map(|_| Kind::Int)
+                    .chain((0..float_count).map(|p| fact.float_positions[p].unwrap_or(target.unknown_float())))
+                    .collect()
             };
             // The stack parameters: one per slot from the first stack argument to the end of the
             // widest read; on x86 a slot read as 64 bits is one wide parameter over two slots,
@@ -1292,7 +1295,7 @@ fn gather(
     }
     let xmm_kind = |n: usize| -> Option<Kind> {
         let slot = target.float_param_slot(n);
-        (n < target.float_params() && live_in[slot.index()]).then(|| xmm_kind(f, &pointers, slot))
+        (n < target.float_params() && live_in[slot.index()]).then(|| xmm_kind(f, &pointers, slot, target))
     };
     let float_positions: [Option<Kind>; ARGUMENT_REGISTERS] = std::array::from_fn(xmm_kind);
     // What a lifted callee may pop and read: a call through a vtable slot does what one of its
@@ -1772,8 +1775,9 @@ fn pushed_only(f: &Function, pointers: &HashMap<ValueId, Slot>, target: Target, 
 }
 
 /// The kind of a float parameter in vector slot `slot`: `float` when the function reads it as a
-/// float and never as a double, else `double`. A read at a vector type says nothing either way.
-fn xmm_kind(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot) -> Kind {
+/// float and never as a double, else what the target's registers hold ([`Target::unknown_float`]).
+/// A read at a vector type says nothing either way.
+fn xmm_kind(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot, target: Target) -> Kind {
     let mut saw_float = false;
     for b in &f.blocks {
         for i in &b.instrs {
@@ -1788,5 +1792,5 @@ fn xmm_kind(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot) -> Kind
             }
         }
     }
-    if saw_float { Kind::Float } else { Kind::Double }
+    if saw_float { Kind::Float } else { target.unknown_float() }
 }

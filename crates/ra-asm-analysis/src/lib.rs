@@ -1005,6 +1005,12 @@ impl<'a> State<'a> {
         if !self.image.is_code(va) || self.rejected.contains(&va) {
             return;
         }
+        // A PlayStation 2 program is linked at one address of each place, and the words of its
+        // data that would be another (`addi` and `andi` begin as the uncached mirrors do) are no
+        // pointers: one of them would have the whole program built a second time over there.
+        if self.image.platform() == Some("ps2") && (!va.is_multiple_of(4) || self.image.memory_region(va).is_some_and(|(_, at)| at != va)) {
+            return;
+        }
         // A pointer into the code section of an image that keeps its data there names a string, a
         // table or a vtable as readily as a function (a vtable's slots, read until they leave the
         // code, run on into the data after them; an export, a constant or a table as well as a

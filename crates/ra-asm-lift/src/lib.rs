@@ -847,7 +847,7 @@ pub fn coverage(analysis: &Analysis<'_>, lifted: &Lifted) -> Coverage {
                 // An ARM64 code is yaxpeax's, which names no mnemonic: the instruction at the
                 // address does.
                 let mnemonic = match lifted.isa {
-                    Isa::Arm64 | Isa::Arm32 | Isa::Mips | Isa::MipsN32 => analysis
+                    Isa::Arm64 | Isa::Arm32 | Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => analysis
                         .image
                         .read(*address as u64, 4)
                         .ok()
@@ -945,6 +945,7 @@ fn lift_on(
         // o32: the n32 convention comes with the platforms that use it. libdragon starts the
         // VR4300 with `Status.FR = 1`, the FPU's 64-bit registers.
         ra_asm_pe::Machine::Mips if image.platform() == Some("n64") => Isa::MipsN32,
+        ra_asm_pe::Machine::Mips if image.platform() == Some("ps2") => Isa::MipsEabi,
         ra_asm_pe::Machine::Mips => Isa::Mips,
         _ => Isa::X86,
     };
@@ -952,7 +953,7 @@ fn lift_on(
     let mut module = match isa {
         Isa::X86 if image.elf.is_some() => Module::x86_64_linux(&name),
         // A 32-bit program's port is a program of the 64-bit host that keeps its 32-bit pointers.
-        Isa::X86 | Isa::Arm32 | Isa::Mips | Isa::MipsN32 => Module::x86_64_windows(&name),
+        Isa::X86 | Isa::Arm32 | Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => Module::x86_64_windows(&name),
         Isa::Arm64 if image.elf.is_some() => Module::aarch64_linux(&name),
         Isa::Arm64 => Module::aarch64_windows(&name),
     };
@@ -1205,7 +1206,7 @@ fn lift_on(
             }
             Isa::Arm64 => arm64::import_wrapper(symbol, lifted.x87),
             // The MIPS lift calls an import only from a PSP module's stubs.
-            Isa::Mips | Isa::MipsN32 => mips::import_wrapper(symbol, lifted.x87, isa),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => mips::import_wrapper(symbol, lifted.x87, isa),
             // The Thumb-2 lift calls no import: it traps at a call it cannot resolve.
             Isa::Arm32 => continue,
         };
@@ -1331,7 +1332,7 @@ fn lift_functions(image: &Image, analysis: &Analysis<'_>, lifted: &mut Lifted, t
             Isa::X86 => x86::lift_function(image, analysis, lifted, f),
             Isa::Arm64 => arm64::lift_function(image, analysis, lifted, f),
             Isa::Arm32 => thumb::lift_function(image, analysis, lifted, f),
-            Isa::Mips | Isa::MipsN32 => mips::lift_function(image, lifted, f),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => mips::lift_function(image, lifted, f),
         };
         if freeze {
             // A function whose address this one takes is a root, as the lift finds over the

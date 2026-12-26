@@ -161,7 +161,7 @@ impl State {
             Isa::X86 => 4,
             Isa::Arm64 => 31,
             Isa::Arm32 => 13,
-            Isa::Mips | Isa::MipsN32 => 29,
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => 29,
         })
     }
 }

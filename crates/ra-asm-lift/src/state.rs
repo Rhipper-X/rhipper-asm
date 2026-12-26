@@ -32,11 +32,14 @@ pub enum Isa {
     Mips,
     /// MIPS under n32: the state of [`Isa::Mips`] with the 64-bit FPU registers of `Status.FR = 1`.
     MipsN32,
+    /// MIPS under the EABI of the `PlayStation` 2: the state of [`Isa::Mips`], an FPU of single
+    /// registers, eight integers and eight floats in registers.
+    MipsEabi,
 }
 
 impl Isa {
     pub fn is_mips(self) -> bool {
-        matches!(self, Self::Mips | Self::MipsN32)
+        matches!(self, Self::Mips | Self::MipsN32 | Self::MipsEabi)
     }
 }
 
@@ -281,7 +284,7 @@ impl Isa {
             Self::X86 => &layout::X86,
             Self::Arm64 => &layout::ARM64,
             Self::Arm32 => &layout::ARM32,
-            Self::Mips | Self::MipsN32 => &layout::MIPS,
+            Self::Mips | Self::MipsN32 | Self::MipsEabi => &layout::MIPS,
         }
     }
 }
@@ -894,7 +897,7 @@ impl Machine<'_> {
             Isa::X86 => GPR_NAMES[number as usize],
             Isa::Arm64 => ra_asm_arm64::registers::full_of(number as u16).name,
             Isa::Arm32 => ra_asm_arm64::thumb::register(number as u8).name,
-            Isa::Mips | Isa::MipsN32 => MIPS_GPR_NAMES[number as usize],
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => MIPS_GPR_NAMES[number as usize],
         }
     }
 
@@ -968,7 +971,7 @@ impl Machine<'_> {
             Isa::X86 => format!("p.xmm{number}"),
             Isa::Arm64 => format!("p.v{number}"),
             Isa::Arm32 => format!("p.q{number}"),
-            Isa::Mips | Isa::MipsN32 => format!("p.f{number}"),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => format!("p.f{number}"),
         };
         self.b.gep(
             block,
@@ -1048,7 +1051,7 @@ impl Machine<'_> {
             Isa::X86 => format!("xmm{number}"),
             Isa::Arm64 => format!("v{number}"),
             Isa::Arm32 => format!("q{number}"),
-            Isa::Mips | Isa::MipsN32 => format!("f{number}"),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => format!("f{number}"),
         };
         self.b.load(block, ty, p, &hint)
     }
