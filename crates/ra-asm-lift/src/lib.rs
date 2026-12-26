@@ -13,6 +13,7 @@
 
 pub mod arm64;
 pub mod data;
+pub mod ee;
 pub mod eh;
 pub mod mips;
 pub mod port;

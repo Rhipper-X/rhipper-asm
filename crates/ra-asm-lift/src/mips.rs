@@ -88,6 +88,17 @@ const COUNT_STEP: i64 = 4;
 
 /// Lifts one function.
 pub fn lift_function(image: &Image, lifted: &mut Lifted, f: &Function) -> ra_asm_ir::Function {
+    lift(image, lifted, f, None)
+}
+
+/// Lifts code of a whole PlayStation 2 that runs over the interpreter of its processor: what the
+/// lift does not cover, and what is the machine's to do, is a call of `ra_interpret(state, address)`.
+/// The code runs `away` past where the image has it.
+pub(crate) fn lift_region(image: &Image, lifted: &mut Lifted, f: &Function, away: u64) -> ra_asm_ir::Function {
+    lift(image, lifted, f, Some(away))
+}
+
+fn lift(image: &Image, lifted: &mut Lifted, f: &Function, interpreted: Option<u64>) -> ra_asm_ir::Function {
     let name = function_name(f.entry);
     let mut b = FunctionBuilder::new(&name, FnType::new(Type::Void, vec![Type::Ptr]), &["state"]);
     b.set_address(f.entry);
@@ -137,6 +148,7 @@ pub fn lift_function(image: &Image, lifted: &mut Lifted, f: &Function) -> ra_asm
         slot_of: None,
         allegrex,
         r5900,
+        interpreted,
         vr4300: image.platform() == Some("n64"),
         big: image.big_endian(),
         prefix: [None; 3],
@@ -410,6 +422,9 @@ struct Lifter<'a, 'b> {
     /// A `PlayStation 2` program: the R5900, with its 128-bit registers and multimedia
     /// instructions.
     r5900: bool,
+    /// The code runs over an interpreter, which runs the instructions the lift does not, so far
+    /// past where the image has it.
+    interpreted: Option<u64>,
     /// A Nintendo 64 program: the VR4300, with its coprocessor 0 and `cache`.
     vr4300: bool,
     /// A big-endian program, whose memory keeps its order: every load and store swaps its bytes.
@@ -425,7 +440,7 @@ impl Lifter<'_, '_> {
     }
 
     fn word(&self, address: u64) -> Option<Word> {
-        self.image.u32(address).ok().map(Word)
+        self.image.u32(address.wrapping_sub(self.interpreted.unwrap_or(0))).ok().map(Word)
     }
 
     /// A load of `ty` from guest memory: a big-endian program's bytes are swapped into the host's
@@ -1132,7 +1147,11 @@ impl Lifter<'_, '_> {
 
     fn unsupported(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
         self.warn(format!("{ip:#x}: the MIPS lift does not cover the word {:#010x}", w.0));
-        if self.r3000 && self.slot_of.is_none() {
+        if self.interpreted.is_some() && self.slot_of.is_none() {
+            let args = vec![(Type::Ptr, self.m.state.into()), (Type::I64, (ip as i64).into())];
+            let ty = FnType::new(Type::Void, vec![Type::Ptr, Type::I64]);
+            self.m.b.call(block, ty, Callee::Direct("ra_interpret".into()), args, "");
+        } else if self.r3000 && self.slot_of.is_none() {
             // The run's processor reads the word itself, and raises what the R3000 does.
             self.give_up(block, ip);
         } else {
@@ -1255,6 +1274,9 @@ impl Lifter<'_, '_> {
             let at = self.m.b.cast(block, Cast::Trunc, Type::I64, at, Type::I32, "at");
             self.set32(block, rt, at);
             return block;
+        }
+        if self.interpreted.is_some() && ra_asm_platform::ps2::native::steps(w.0) {
+            return self.unsupported(block, w, ip);
         }
         match w.op() {
             0 => return self.special(block, w, ip),
@@ -1519,6 +1541,18 @@ impl Lifter<'_, '_> {
         };
         let kept = self.m.b.bin(block, BinOp::And, ty.clone(), old, keep, "kept");
         let merged = self.m.b.bin(block, BinOp::Or, ty.clone(), part, kept, "merged");
+        if self.r5900 && !left && *ty == Type::I32 {
+            // The R5900 extends only a whole word: of a part, the register's upper word stays.
+            let old = self.reg(block, rt, &Type::I64);
+            let upper = self.m.b.bin(block, BinOp::And, Type::I64, old, !0xffff_ffffi64, "upper");
+            let low = self.m.b.cast(block, Cast::ZExt, Type::I32, merged, Type::I64, "low");
+            let part = self.m.b.bin(block, BinOp::Or, Type::I64, upper, low, "part.x");
+            let whole = self.m.b.cast(block, Cast::SExt, Type::I32, merged, Type::I64, "whole.x");
+            let aligned = self.m.b.icmp(block, ICond::Eq, Type::I32, bits, 0i64, "whole");
+            let value = self.m.b.select(block, aligned, Type::I64, whole, part, "loaded");
+            self.set(block, rt, &Type::I64, value);
+            return;
+        }
         self.set(block, rt, ty, merged);
     }
 

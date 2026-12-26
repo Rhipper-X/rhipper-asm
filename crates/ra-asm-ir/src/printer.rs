@@ -341,8 +341,10 @@ fn print_inst(out: &mut String, f: &Function, inst: &Inst) {
             operand(out, f, ty, rhs);
         }
         Inst::Select { cond, ty, then, els } => {
-            out.push_str("select i1 ");
-            operand(out, f, &Type::I1, cond);
+            // A select of vectors may choose lane by lane.
+            let chosen = cond.local().and_then(|v| f.value_types.get(v.0 as usize)).unwrap_or(&Type::I1);
+            let _ = write!(out, "select {chosen} ");
+            operand(out, f, chosen, cond);
             let _ = write!(out, ", {ty} ");
             operand(out, f, ty, then);
             let _ = write!(out, ", {ty} ");

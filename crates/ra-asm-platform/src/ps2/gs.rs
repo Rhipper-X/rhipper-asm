@@ -3,34 +3,20 @@
 //! the GIF's packets, and the privileged ones at its own addresses, which say what the television
 //! shows. A vertex written to `XYZ2` kicks the drawing of the primitive `PRIM` names once enough
 //! of them are there; each pixel goes through the scissor, the alpha test, the depth test and the
-//! blend to the frame buffer. It is rendered here, in software, as the packets arrive.
+//! blend to the frame buffer. It is rendered in software, by `draw`,
+//! in the order the packets arrive.
 //!
-//! The local memory is laid out a row after a row in each buffer's own width and format. The
-//! hardware interleaves it in pages, blocks and columns, which shows only where a program reads a
-//! buffer in another format than it wrote it in; such a read gives other pixels here.
+//! The local memory has the hardware's own order of pages, blocks and columns, which `layout` knows.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+use super::draw::{self, Draw, MEMORY, PAGE, Pages, Queue, Shade, Texels, Vertex, Wrap};
+use super::layout::{self, PSMCT16, PSMCT16S, PSMCT24, PSMT4, PSMT4HH, PSMT4HL, PSMT8, PSMT8H, PSMZ16, PSMZ16S, PSMZ24, bits_of};
+use super::meters;
 use crate::host::Frame;
-use crate::raster::{self, Rect};
-
-const MEMORY: usize = 4 << 20;
-
-/// The pixel formats that are not 32 bits of colour, which is zero: 24 bits, 16 with one bit of
-/// alpha, 8 and 4 of index. The depth formats are these sizes with a higher bit set.
-const PSMCT24: u32 = 0x01;
-const PSMCT16: u32 = 0x02;
-const PSMCT16S: u32 = 0x0a;
-const PSMT8: u32 = 0x13;
-const PSMT4: u32 = 0x14;
-
-/// The bits a pixel of `format` takes in the local memory.
-fn bits_of(format: u32) -> usize {
-    match format & 0x3f {
-        PSMCT16 | PSMCT16S | 0x32 | 0x3a => 16,
-        PSMT8 => 8,
-        PSMT4 => 4,
-        _ => 32,
-    }
-}
+use crate::raster::Rect;
+use crate::{meter, profile};
 
 /// The general registers by their addresses in a GIF packet.
 mod reg {
@@ -41,7 +27,13 @@ mod reg {
     pub(super) const XYZF2: u8 = 0x04;
     pub(super) const XYZ2: u8 = 0x05;
     pub(super) const TEX0: u8 = 0x06;
+    pub(super) const CLAMP: u8 = 0x08;
     pub(super) const FOG: u8 = 0x0a;
+    pub(super) const TEX1: u8 = 0x14;
+    pub(super) const TEX2: u8 = 0x16;
+    pub(super) const TEXCLUT: u8 = 0x1c;
+    pub(super) const FOGCOL: u8 = 0x3d;
+    pub(super) const PABE: u8 = 0x49;
     pub(super) const XYZF3: u8 = 0x0c;
     pub(super) const XYZ3: u8 = 0x0d;
     pub(super) const A_D: u8 = 0x0e;
@@ -80,17 +72,17 @@ pub const IMR: u64 = 0x1010;
 pub const CSR_SIGNAL: u64 = 1 << 0;
 pub const CSR_FINISH: u64 = 1 << 1;
 pub const CSR_VSINT: u64 = 1 << 3;
+/// The field an interlaced screen shows.
+const CSR_FIELD: u64 = 1 << 13;
 
-/// A vertex as the kick took it: its place in sixteenths of a pixel, its depth, its colour and
-/// its texture coordinates (in texels, or as `S`, `T` and `Q`).
-#[derive(Debug, Clone, Copy, Default)]
-struct Vertex {
-    x: i32,
-    y: i32,
-    z: u32,
-    rgba: [i32; 4],
-    uv: [f32; 2],
-    stq: [f32; 3],
+/// A read circuit: its buffer, where in it the picture starts, and where on the screen it is.
+struct Circuit {
+    base: usize,
+    stride: usize,
+    format: u32,
+    from: (usize, usize),
+    at: (usize, usize),
+    size: (usize, usize),
 }
 
 /// The two drawing environments a primitive picks between.
@@ -99,6 +91,8 @@ struct Context {
     frame: u64,
     zbuf: u64,
     tex0: u64,
+    tex1: u64,
+    wrap: u64,
     offset: u64,
     scissor: u64,
     alpha: u64,
@@ -119,8 +113,41 @@ struct Transfer {
     at: usize,
 }
 
+/// The texels of a tile of a decoded texture, across and down.
+const TILE: (usize, usize) = (64, 32);
+
+/// The tiles a thread decodes at a time.
+const TOGETHER: usize = 3;
+
+/// The most texels the decoded textures have among them.
+const DECODED: usize = 32 << 20;
+
+/// A texture as colours, each tile decoded once a primitive reaches it, for as long as nothing is
+/// written to the pages it is in.
+struct Texture {
+    texels: Texels,
+    ready: Vec<bool>,
+    pages: Pages,
+    /// The draw it was last known good at.
+    stamp: u64,
+}
+
+/// What a decoded texture is told by: `TEX0`, `TEXA`, the lookup table's contents and its extent.
+type Key = [u64; 4];
+
 pub struct Gs {
-    memory: Vec<u8>,
+    memory: Arc<draw::Memory>,
+    /// The primitives that wait to be drawn.
+    waiting: Queue,
+    /// The draws so far, and the one that last wrote to each page.
+    now: u64,
+    written: Vec<u64>,
+    textures: std::collections::HashMap<Key, Texture>,
+    /// The texels of all the textures, and what tells one lookup table from another.
+    decoded: usize,
+    /// The last two pictures of an interlaced screen, the newer first, and their fields.
+    fields: [Option<(bool, Frame)>; 2],
+    clut_mark: u64,
     /// The privileged registers, by offset.
     privileged: std::collections::BTreeMap<u64, u64>,
     pub csr: u64,
@@ -134,6 +161,16 @@ pub struct Gs {
     st: u64,
     uv: u64,
     texa: u64,
+    /// The fog's share of the next vertex, and its colour.
+    fog: u64,
+    fogcol: u64,
+    /// A pixel whose alpha has no top bit is not blended.
+    pabe: bool,
+    texclut: u64,
+    /// The lookup table's own memory, 512 entries of 16 bits or 256 of 32, and the two addresses
+    /// a program may have it remember.
+    clut: Vec<[u8; 4]>,
+    clut_from: [u64; 2],
     colclamp: u64,
     bitbltbuf: u64,
     trxpos: u64,
@@ -142,7 +179,11 @@ pub struct Gs {
     /// seen in all.
     queue: Vec<Vertex>,
     seen: usize,
+    /// The primitives and the pixels drawn.
+    pub drawn: [u64; 2],
     transfer: Option<Transfer>,
+    /// The bytes of a pixel whose rest is still to come.
+    split: Vec<u8>,
     /// The GIF tag being worked through: its loops left, its registers, and where in them.
     tag: Option<Tag>,
 }
@@ -163,14 +204,34 @@ impl Default for Gs {
     }
 }
 
-fn field(value: u64, low: u32, bits: u32) -> u64 {
+pub(super) fn field(value: u64, low: u32, bits: u32) -> u64 {
     (value >> low) & ((1 << bits) - 1)
+}
+
+/// Whether two colours are as good as the same.
+fn near(a: u32, b: u32) -> bool {
+    a == b || [0, 8, 16].iter().all(|shift| (a >> shift & 0xff).abs_diff(b >> shift & 0xff) < 12)
+}
+
+/// `color` with each part of it held to what is between those of `a` and `b`.
+fn between(color: u32, a: u32, b: u32) -> u32 {
+    [0, 8, 16].iter().fold(0, |out, shift| {
+        let part = |of: u32| of >> shift & 0xff;
+        out | part(color).clamp(part(a).min(part(b)), part(a).max(part(b))) << shift
+    })
 }
 
 impl Gs {
     pub fn new() -> Self {
         Self {
-            memory: vec![0; MEMORY],
+            memory: Arc::new(draw::Memory::new()),
+            waiting: Queue::default(),
+            now: 1,
+            written: vec![0; MEMORY / 8192],
+            textures: std::collections::HashMap::new(),
+            decoded: 0,
+            fields: [None, None],
+            clut_mark: 0,
             privileged: std::collections::BTreeMap::new(),
             // The FIFO empty, the revision and the identifier of the chip.
             csr: 0x551b_4000,
@@ -183,13 +244,21 @@ impl Gs {
             st: 0,
             uv: 0,
             texa: 0,
+            fog: 0,
+            fogcol: 0,
+            pabe: false,
+            texclut: 0,
+            clut: vec![[0; 4]; 512],
+            clut_from: [0; 2],
             colclamp: 1,
             bitbltbuf: 0,
             trxpos: 0,
             trxreg: 0,
             queue: Vec::new(),
             seen: 0,
+            drawn: [0; 2],
             transfer: None,
+            split: Vec::new(),
             tag: None,
         }
     }
@@ -210,7 +279,8 @@ impl Gs {
                 // A one acknowledges an event; the reset bit clears the chip's state.
                 self.csr &= !(value & 0x1f);
                 if value & 0x200 != 0 {
-                    let memory = std::mem::take(&mut self.memory);
+                    self.flush();
+                    let memory = self.memory.clone();
                     *self = Self { memory, ..Self::new() };
                 }
             }
@@ -223,8 +293,9 @@ impl Gs {
 
     /// The vertical blank: the status register's event, and the field that alternates.
     pub fn vblank(&mut self) {
+        self.flush();
         self.csr |= CSR_VSINT;
-        self.csr ^= 1 << 13;
+        self.csr ^= CSR_FIELD;
     }
 
     /// Whether an event the interrupt mask lets through is pending.
@@ -232,34 +303,142 @@ impl Gs {
         (self.csr & 0x1f) & !(self.imr >> 8) != 0
     }
 
-    /// The picture the television shows: the read circuit `PMODE` turns on, from its frame
-    /// buffer, at the size its display register gives; a black one before a program set it up.
-    pub fn frame(&self) -> Frame {
-        let pmode = self.read(PMODE);
-        let (dispfb, display) = if pmode & 2 != 0 || pmode & 1 == 0 {
-            (self.read(DISPFB2), self.read(DISPLAY2))
-        } else {
-            (self.read(DISPFB1), self.read(DISPLAY1))
-        };
-        let width = (field(display, 32, 12) + 1) / (field(display, 23, 4) + 1);
-        let mut height = (field(display, 44, 11) + 1) / (field(display, 27, 2) + 1);
-        // An interlaced display that shows a field at a time holds both fields' lines.
-        let smode2 = self.read(SMODE2);
-        if smode2 & 1 != 0 && smode2 & 2 == 0 && height > 320 {
-            height /= 2;
+    /// One read circuit: its buffer, the place and the size of its picture on the screen in pixels.
+    fn circuit(&self, second: bool) -> Option<Circuit> {
+        if self.read(PMODE) & if second { 2 } else { 1 } == 0 {
+            return None;
         }
-        if pmode & 3 == 0 || display == 0 || width > 1024 || height > 1024 {
+        let (dispfb, display) = if second { (self.read(DISPFB2), self.read(DISPLAY2)) } else { (self.read(DISPFB1), self.read(DISPLAY1)) };
+        if display == 0 {
+            return None;
+        }
+        let across = field(display, 23, 4) as usize + 1;
+        // An interlaced display that reads every line in both fields shows each of them twice.
+        let twice = if self.read(SMODE2) & 3 == 3 { 2 } else { 1 };
+        let down = (field(display, 27, 2) as usize + 1) * twice;
+        Some(Circuit {
+            base: field(dispfb, 0, 9) as usize * 8192,
+            stride: field(dispfb, 9, 6) as usize * 64,
+            format: field(dispfb, 15, 5) as u32,
+            from: (field(dispfb, 32, 11) as usize, field(dispfb, 43, 11) as usize),
+            at: (field(display, 0, 12) as usize / across, field(display, 12, 11) as usize / down),
+            size: ((field(display, 32, 12) as usize + 1) / across, (field(display, 44, 11) as usize + 1) / down),
+        })
+    }
+
+    /// Draws what waits.
+    pub(super) fn flush(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let started = profile::start();
+        let drawn = self.waiting.flush(&self.memory);
+        profile::end(profile::Part::Draw, started);
+        self.drawn[1] += drawn;
+        meter::add(meters::PIXELS, drawn);
+    }
+
+    /// The picture as a person sees it on the television. An interlaced screen whose fields a
+    /// program draws one by one shows every other line at a time, half a line apart: its picture is
+    /// the lines of the last two fields, but where something moved between them: there a line of
+    /// the older is held to what is between its neighbours of the newer. Called at the blank.
+    pub fn screen(&mut self) -> Frame {
+        self.flush();
+        let started = profile::start();
+        let screen = self.picture();
+        profile::end(profile::Part::Show, started);
+        screen
+    }
+
+    fn picture(&mut self) -> Frame {
+        let frame = self.frame();
+        if self.read(SMODE2) & 3 != 3 {
+            self.fields = [None, None];
+            return frame;
+        }
+        // The blank that ended this field has the register at the next one's already.
+        let odd = self.csr & CSR_FIELD == 0;
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        let [last, before] = &self.fields;
+        let same =
+            |held: &Option<(bool, Frame)>, of: bool| held.as_ref().is_some_and(|(o, f)| *o == of && f.pixels.len() == frame.pixels.len());
+        let woven = same(last, !odd) && same(before, odd);
+        let mut out = Frame::new(width as u32, height as u32 * 2);
+        let line = |y: usize| y * width..(y + 1) * width;
+        draw::share_rows(&mut out.pixels, 2 * width, &|y, pair| {
+            let (first, second) = pair.split_at_mut(width);
+            let (own, other) = if odd { (second, first) } else { (first, second) };
+            own.copy_from_slice(&frame.pixels[line(y)]);
+            // The lines of this field above and below the other's line.
+            let (above, below) = if odd { (y.saturating_sub(1), y) } else { (y, (y + 1).min(height - 1)) };
+            // A row that is the same as two fields ago all along needs no look at each pixel.
+            let unmoved = |y: usize| before.as_ref().is_some_and(|(_, f)| f.pixels[line(y)] == frame.pixels[line(y)]);
+            if let Some((_, last)) = last
+                && woven
+                && unmoved(above)
+                && unmoved(below)
+            {
+                other.copy_from_slice(&last.pixels[line(y)]);
+                return;
+            }
+            for (x, out) in other.iter_mut().enumerate() {
+                let (a, b) = (frame.pixels[above * width + x], frame.pixels[below * width + x]);
+                let still = |y: usize, now: u32| before.as_ref().is_some_and(|(_, f)| near(f.pixels[y * width + x], now));
+                *out = match last {
+                    Some((_, last)) if woven && still(above, a) && still(below, b) => last.pixels[y * width + x],
+                    Some((_, last)) if woven => between(last.pixels[y * width + x], a, b),
+                    _ => (a & b) + ((a ^ b) >> 1 & 0x7f_7f7f),
+                };
+            }
+        });
+        self.fields.swap(0, 1);
+        self.fields[0] = Some((odd, frame));
+        out
+    }
+
+    /// The picture of one field: what the two read circuits show, the first mixed over the
+    /// second; a black one before a program set them up.
+    pub fn frame(&self) -> Frame {
+        let circuits = [self.circuit(false), self.circuit(true)];
+        let edges = |pick: fn(&Circuit) -> (usize, usize)| circuits.iter().flatten().map(pick);
+        let left = edges(|c| c.at).map(|(x, _)| x).min().unwrap_or(0);
+        let top = edges(|c| c.at).map(|(_, y)| y).min().unwrap_or(0);
+        let width = edges(|c| (c.at.0 + c.size.0, 0)).map(|(x, _)| x).max().unwrap_or(0) - left;
+        let height = edges(|c| (0, c.at.1 + c.size.1)).map(|(_, y)| y).max().unwrap_or(0) - top;
+        if width == 0 || height == 0 || width > 1024 || height > 1100 {
             return Frame::new(640, 448);
         }
-        let (base, stride, format) = (field(dispfb, 0, 9) as usize * 8192, field(dispfb, 9, 6) as usize * 64, field(dispfb, 15, 5) as u32);
-        let (x0, y0) = (field(dispfb, 32, 11) as usize, field(dispfb, 43, 11) as usize);
+        let pmode = self.read(PMODE);
+        let background = self.read(BGCOLOR).to_le_bytes();
+        let background = [background[0], background[1], background[2], 0];
         let mut frame = Frame::new(width as u32, height as u32);
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let [r, g, b, _] = self.pixel(base, stride, format, x0 + x, y0 + y);
-                frame.pixels[y * width as usize + x] = u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+        draw::share_rows(&mut frame.pixels, width, &|y, line| {
+            let rows = circuits.each_ref().map(|circuit| {
+                let c = circuit.as_ref()?;
+                let y = (y + top).checked_sub(c.at.1).filter(|y| *y < c.size.1)?;
+                Some(layout::row(c.format, c.base, c.stride, c.from.1 + y))
+            });
+            for (x, pixel) in line.iter_mut().enumerate() {
+                let shown = |n: usize| {
+                    let (c, row) = (circuits[n].as_ref()?, rows[n].as_ref()?);
+                    let x = (x + left).checked_sub(c.at.0).filter(|x| *x < c.size.0)?;
+                    let (at, half) = row.at(c.from.0 + x);
+                    let value = self.memory.word(at) >> (8 * (at & 3) + if half { 4 } else { 0 });
+                    Some(draw::widened(value & (u32::MAX >> (32 - bits_of(c.format))), c.format).to_le_bytes())
+                };
+                let under = if pmode & 0x80 != 0 { None } else { shown(1) }.unwrap_or(background);
+                let [r, g, b] = match shown(0) {
+                    None => [under[0], under[1], under[2]],
+                    // Nothing under it: the first circuit as it is.
+                    Some(over) if circuits[1].is_none() && pmode & 0x80 == 0 => [over[0], over[1], over[2]],
+                    Some(over) => {
+                        let alpha = if pmode & 0x20 != 0 { field(pmode, 8, 8) as u32 } else { (u32::from(over[3]) * 2).min(255) };
+                        [0, 1, 2].map(|n| ((u32::from(over[n]) * alpha + u32::from(under[n]) * (255 - alpha)) / 255) as u8)
+                    }
+                };
+                *pixel = u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
             }
-        }
+        });
         frame
     }
 
@@ -267,70 +446,110 @@ impl Gs {
 
     // region The local memory
 
+    /// The bits a pixel at (`x`, `y`) of a buffer has, and storing them but for those `keep` names.
+    #[inline]
+    fn raw(&self, format: u32, base: usize, stride: usize, x: usize, y: usize) -> u32 {
+        let (at, high) = layout::place(format, base, stride, x, y);
+        let value = self.memory.word(at) >> (8 * (at & 3) + if high { 4 } else { 0 });
+        value & (u32::MAX >> (32 - bits_of(format)))
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn set_raw(&mut self, format: u32, base: usize, stride: usize, x: usize, y: usize, value: u32, keep: u32) {
+        let (at, high) = layout::place(format, base, stride, x, y);
+        let shift = 8 * (at & 3) + if high { 4 } else { 0 };
+        self.written[at % MEMORY / PAGE] = self.now;
+        self.memory.set_word(at, value << shift, (u32::MAX >> (32 - bits_of(format)) & !keep) << shift);
+    }
+
     /// The pixel at (`x`, `y`) of the buffer at the byte `base`, `stride` pixels wide, as red,
-    /// green, blue and alpha.
+    /// green, blue and alpha; an index as red alone.
+    #[inline]
     fn pixel(&self, base: usize, stride: usize, format: u32, x: usize, y: usize) -> [u8; 4] {
-        let at = y * stride + x;
-        let byte = |i: usize| self.memory[(base + i) & (MEMORY - 1)];
-        match bits_of(format) {
-            16 => {
-                let word = u16::from_le_bytes([byte(at * 2), byte(at * 2 + 1)]);
-                let wide = |five: u16| ((five << 3) | (five >> 2)) as u8;
-                [wide(word & 0x1f), wide((word >> 5) & 0x1f), wide((word >> 10) & 0x1f), if word & 0x8000 != 0 { 0x80 } else { 0 }]
-            }
-            8 => [byte(at), 0, 0, 0],
-            4 => [(byte(at / 2) >> (4 * (at & 1))) & 0xf, 0, 0, 0],
-            _ => [byte(at * 4), byte(at * 4 + 1), byte(at * 4 + 2), if format & 0x3f == PSMCT24 { 0x80 } else { byte(at * 4 + 3) }],
-        }
+        draw::widened(self.raw(format, base, stride, x, y), format).to_le_bytes()
     }
 
     /// Stores `rgba` at (`x`, `y`) of a buffer, under `mask`, whose set bits keep what is there.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn set_pixel(&mut self, base: usize, stride: usize, format: u32, x: usize, y: usize, rgba: [u8; 4], mask: u32) {
-        let at = y * stride + x;
-        if bits_of(format) == 16 {
-            let word =
-                u16::from(rgba[0] >> 3) | u16::from(rgba[1] >> 3) << 5 | u16::from(rgba[2] >> 3) << 10 | u16::from(rgba[3] >> 7) << 15;
-            for (i, byte) in word.to_le_bytes().into_iter().enumerate() {
-                self.memory[(base + at * 2 + i) & (MEMORY - 1)] = byte;
+        let value = u32::from_le_bytes(rgba);
+        let (value, keep) = if bits_of(format) == 16 { (draw::narrowed(value), draw::narrowed(mask)) } else { (value, mask) };
+        self.set_raw(format, base, stride, x, y, value, keep);
+    }
+
+    /// Takes the lookup table `TEX0` names into the table's memory, when it says to.
+    fn load_clut(&mut self, tex0: u64) {
+        let from = field(tex0, 37, 14);
+        let load = match field(tex0, 61, 3) {
+            1 => true,
+            how @ (2 | 3) => {
+                self.clut_from[how as usize - 2] = from;
+                true
             }
+            how @ (4 | 5) => std::mem::replace(&mut self.clut_from[how as usize - 4], from) != from,
+            _ => false,
+        };
+        let count = match bits_of(field(tex0, 20, 6) as u32) {
+            8 => 256,
+            4 => 16,
+            _ => return,
+        };
+        if !load {
             return;
         }
-        let keep = if format & 0x3f == PSMCT24 { mask | 0xff00_0000 } else { mask };
-        for (i, byte) in rgba.into_iter().enumerate() {
-            let held = &mut self.memory[(base + at * 4 + i) & (MEMORY - 1)];
-            let kept = (keep >> (8 * i)) as u8;
-            *held = (*held & kept) | (byte & !kept);
+        let (base, format) = (from as usize * 256, field(tex0, 51, 4) as u32);
+        // A table some primitive that waits draws, or a line that may be anywhere.
+        if self.waiting.pending.holds(from as usize / 32) || field(tex0, 55, 1) != 0 {
+            self.flush();
         }
+        let start = field(tex0, 56, 5) as usize * 16;
+        for index in 0..count {
+            let entry = if field(tex0, 55, 1) != 0 {
+                // A line of a buffer, from a place of its own.
+                let x = field(self.texclut, 6, 6) as usize * 16 + index;
+                self.pixel(base, field(self.texclut, 0, 6) as usize * 64, PSMCT16, x, field(self.texclut, 12, 10) as usize)
+            } else if count == 256 {
+                // Sixteen by sixteen, the bits 3 and 4 of the index exchanged.
+                let index = (index & 0xe7) | (index & 0x08) << 1 | (index & 0x10) >> 1;
+                self.pixel(base, 64, format, index % 16, index / 16)
+            } else {
+                self.pixel(base, 64, format, index % 8, index / 8)
+            };
+            let entries = if bits_of(format) == 16 { 512 } else { 256 };
+            self.clut[(start + index) % entries] = entry;
+        }
+        // The same table loaded again leaves the textures through it good.
+        self.clut_mark = self
+            .clut
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325, |mark, entry| (mark ^ u64::from(u32::from_le_bytes(*entry))).wrapping_mul(0x100_0000_01b3));
     }
 
     /// A word of image data to the transfer in flight: as many pixels as the format puts in it.
     fn image(&mut self, bytes: &[u8]) {
         let Some(mut transfer) = self.transfer else { return };
-        let bits = if transfer.format & 0x3f == PSMCT24 { 24 } else { bits_of(transfer.format) };
+        let bits = bits_of(transfer.format);
         let total = transfer.columns * transfer.rows;
         let mut bit = 0;
+        self.split.extend_from_slice(bytes);
+        let bytes = std::mem::take(&mut self.split);
         while bit + bits <= bytes.len() * 8 && transfer.at < total {
             let (x, y) = (transfer.x + transfer.at % transfer.columns, transfer.y + transfer.at / transfer.columns);
-            let at = y * transfer.width + x;
-            match bits {
-                4 => {
-                    let nibble = (bytes[bit / 8] >> (bit % 8)) & 0xf;
-                    let held = &mut self.memory[(transfer.base + at / 2) & (MEMORY - 1)];
-                    *held = (*held & !(0xf << (4 * (at & 1)))) | nibble << (4 * (at & 1));
-                }
-                24 => {
-                    for i in 0..3 {
-                        self.memory[(transfer.base + at * 4 + i) & (MEMORY - 1)] = bytes[bit / 8 + i];
-                    }
-                }
-                _ => {
-                    for i in 0..bits / 8 {
-                        self.memory[(transfer.base + at * (bits / 8) + i) & (MEMORY - 1)] = bytes[bit / 8 + i];
-                    }
-                }
+            let (x, y) = (x & 0x7ff, y & 0x7ff);
+            let page = layout::place(transfer.format, transfer.base, transfer.width, x, y).0 % MEMORY / PAGE;
+            if self.waiting.pending.holds(page) {
+                self.flush();
             }
+            let value = bytes[bit / 8..(bit + bits).div_ceil(8)].iter().rev().fold(0, |value, byte| value << 8 | u32::from(*byte));
+            self.set_raw(transfer.format, transfer.base, transfer.width, x, y, value >> (bit % 8), 0);
             bit += bits;
             transfer.at += 1;
+        }
+        // A pixel of three bytes may go on in the next word.
+        if transfer.at < total {
+            self.split = bytes[bit / 8..].to_vec();
         }
         self.transfer = (transfer.at < total).then_some(transfer);
     }
@@ -414,8 +633,8 @@ impl Gs {
                 self.register(if high & (1 << 47) != 0 { reg::XYZ3 } else { reg::XYZ2 }, value);
             }
             reg::A_D => self.register(high as u8, low),
-            // The fog's coefficient, which this renderer does not use, and the no-operation.
-            reg::FOG | 0x0f => {}
+            reg::FOG => self.fog = field(high, 36, 8),
+            0x0f => {}
             other => self.register(other, low),
         }
     }
@@ -435,6 +654,9 @@ impl Gs {
             reg::UV => self.uv = value,
             reg::XYZF2 | reg::XYZ2 | reg::XYZF3 | reg::XYZ3 => {
                 let depth = if matches!(register, reg::XYZF2 | reg::XYZF3) { field(value, 32, 24) } else { field(value, 32, 32) };
+                if matches!(register, reg::XYZF2 | reg::XYZF3) {
+                    self.fog = field(value, 56, 8);
+                }
                 self.vertex(
                     field(value, 0, 16) as i32,
                     field(value, 16, 16) as i32,
@@ -442,7 +664,24 @@ impl Gs {
                     matches!(register, reg::XYZF2 | reg::XYZ2),
                 );
             }
-            reg::TEX0 | 0x07 => self.contexts[context(register, reg::TEX0)].tex0 = value,
+            reg::TEX0 | 0x07 => {
+                self.contexts[context(register, reg::TEX0)].tex0 = value;
+                self.load_clut(value);
+            }
+            reg::TEX2 | 0x17 => {
+                // The texture's format and its table, the rest as it was.
+                const PART: u64 = 0x3f << 20 | !0 << 37;
+                let held = &mut self.contexts[context(register, reg::TEX2)].tex0;
+                *held = *held & !PART | value & PART;
+                let whole = *held;
+                self.load_clut(whole);
+            }
+            reg::CLAMP | 0x09 => self.contexts[context(register, reg::CLAMP)].wrap = value,
+            reg::TEX1 | 0x15 => self.contexts[context(register, reg::TEX1)].tex1 = value,
+            reg::TEXCLUT => self.texclut = value,
+            reg::FOG => self.fog = field(value, 56, 8),
+            reg::FOGCOL => self.fogcol = value,
+            reg::PABE => self.pabe = value & 1 != 0,
             reg::XYOFFSET | 0x19 => self.contexts[context(register, reg::XYOFFSET)].offset = value,
             reg::PRMODECONT => self.prmodecont = value & 1,
             reg::PRMODE => self.prmode = value,
@@ -466,6 +705,10 @@ impl Gs {
     }
 
     fn start_transfer(&mut self, direction: u64) {
+        self.split.clear();
+        if direction == 2 {
+            self.flush();
+        }
         let (columns, rows) = (field(self.trxreg, 0, 12) as usize, field(self.trxreg, 32, 12) as usize);
         match direction {
             // From the host: the image data that follows fills the rectangle.
@@ -489,6 +732,7 @@ impl Gs {
                     field(self.bitbltbuf, 16, 6) as usize * 64,
                     field(self.bitbltbuf, 24, 6) as u32,
                 );
+                let target_format = field(self.bitbltbuf, 56, 6) as u32;
                 let (target, target_width) = (field(self.bitbltbuf, 32, 14) as usize * 256, field(self.bitbltbuf, 48, 6) as usize * 64);
                 let (sx, sy) = (field(self.trxpos, 0, 11) as usize, field(self.trxpos, 16, 11) as usize);
                 let (dx, dy) = (field(self.trxpos, 32, 11) as usize, field(self.trxpos, 48, 11) as usize);
@@ -497,7 +741,7 @@ impl Gs {
                     .map(|(x, y)| self.pixel(source, source_width, format, sx + x, sy + y))
                     .collect();
                 for (i, rgba) in pixels.into_iter().enumerate() {
-                    self.set_pixel(target, target_width, format, dx + i % columns, dy + i / columns, rgba, 0);
+                    self.set_pixel(target, target_width, target_format, dx + i % columns, dy + i / columns, rgba, 0);
                 }
             }
             _ => self.transfer = None,
@@ -527,6 +771,7 @@ impl Gs {
             rgba,
             uv: [field(self.uv, 0, 14) as f32 / 16.0, field(self.uv, 16, 14) as f32 / 16.0],
             stq: [f32::from_bits(self.st as u32), f32::from_bits((self.st >> 32) as u32), if q == 0.0 { 1.0 } else { q }],
+            fog: self.fog as i32,
         };
         self.queue.push(vertex);
         self.seen += 1;
@@ -551,247 +796,34 @@ impl Gs {
         if !kick {
             return;
         }
-        let shade = Shade::new(attributes, &context, self.colclamp);
-        match kind {
-            0 => self.draw_point(&vertices[0], &shade),
-            1 | 2 => self.draw_line(&vertices[0], &vertices[1], &shade),
-            6 => self.draw_sprite(&vertices[0], &vertices[1], &shade),
-            _ => self.draw_triangle([vertices[0], vertices[1], vertices[2]], &shade),
-        }
-    }
-
-    fn draw_point(&mut self, v: &Vertex, shade: &Shade) {
-        let (x, y) = (v.x >> 4, v.y >> 4);
-        if shade.scissor.holds(x, y) {
-            self.fragment(x, y, v.z, v.rgba, [0.0, 0.0], shade);
-        }
-    }
-
-    fn draw_line(&mut self, a: &Vertex, b: &Vertex, shade: &Shade) {
-        let mut pixels = Vec::new();
-        raster::line((a.x >> 4, a.y >> 4), (b.x >> 4, b.y >> 4), shade.scissor, |x, y, step, steps| {
-            let mix = |from: i32, to: i32| from + (to - from) * step / steps;
-            let rgba = if shade.gouraud { [0, 1, 2, 3].map(|c| mix(a.rgba[c], b.rgba[c])) } else { b.rgba };
-            pixels.push((x, y, rgba));
-        });
-        for (x, y, rgba) in pixels {
-            self.fragment(x, y, b.z, rgba, [0.0, 0.0], shade);
-        }
-    }
-
-    /// A sprite: the rectangle between two corners, flat in the second's colour and depth, its
-    /// texture coordinates running evenly from the first corner's to the second's.
-    fn draw_sprite(&mut self, a: &Vertex, b: &Vertex, shade: &Shade) {
-        let texel = |v: &Vertex| {
-            if shade.fixed_uv { v.uv } else { [v.stq[0] / v.stq[2] * shade.texture.0 as f32, v.stq[1] / v.stq[2] * shade.texture.1 as f32] }
-        };
-        let (ta, tb) = (texel(a), texel(b));
-        let (left, top, right, bottom) = (a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
-        // A pixel is covered when its corner is inside, the right and bottom edges outside.
-        let rect = Rect::new((left + 15) >> 4, (top + 15) >> 4, (right + 15) >> 4, (bottom + 15) >> 4);
-        let (width, height) = ((b.x - a.x) as f32 / 16.0, (b.y - a.y) as f32 / 16.0);
-        let mut pixels = Vec::new();
-        raster::rect(rect, shade.scissor, |x, y, _, _| {
-            let along = |pixel: i32, start: i32, span: f32| if span == 0.0 { 0.0 } else { (pixel as f32 - start as f32 / 16.0) / span };
-            let (fx, fy) = (along(x, a.x, width), along(y, a.y, height));
-            pixels.push((x, y, [ta[0] + (tb[0] - ta[0]) * fx, ta[1] + (tb[1] - ta[1]) * fy]));
-        });
-        for (x, y, uv) in pixels {
-            self.fragment(x, y, b.z, b.rgba, uv, shade);
-        }
-    }
-
-    fn draw_triangle(&mut self, v: [Vertex; 3], shade: &Shade) {
-        let mut pixels = Vec::new();
-        raster::triangle([(v[0].x, v[0].y), (v[1].x, v[1].y), (v[2].x, v[2].y)], 4, shade.scissor, |x, y, weights| {
-            let rgba =
-                if shade.gouraud { [0, 1, 2, 3].map(|c| weights.int([v[0].rgba[c], v[1].rgba[c], v[2].rgba[c]])) } else { v[2].rgba };
-            let z = weights.float([v[0].z as f32, v[1].z as f32, v[2].z as f32]) as u32;
-            let uv = if !shade.textured {
-                [0.0, 0.0]
-            } else if shade.fixed_uv {
-                [0, 1].map(|c| weights.float([v[0].uv[c], v[1].uv[c], v[2].uv[c]]))
-            } else {
-                // S, T and Q run evenly over the screen; their quotients are the texel.
-                let part = |c: usize| weights.float([v[0].stq[c], v[1].stq[c], v[2].stq[c]]);
-                let q = part(2);
-                [part(0) / q * shade.texture.0 as f32, part(1) / q * shade.texture.1 as f32]
-            };
-            pixels.push((x, y, z, rgba, uv));
-        });
-        for (x, y, z, rgba, uv) in pixels {
-            self.fragment(x, y, z, rgba, uv, shade);
-        }
-    }
-
-    /// The texel of the context's texture at `uv`, the nearest one, through the lookup table of
-    /// an indexed format.
-    fn texel(&self, shade: &Shade, uv: [f32; 2]) -> [u8; 4] {
-        let tex0 = shade.tex0;
-        let (base, stride, format) =
-            (field(tex0, 0, 14) as usize * 256, (field(tex0, 14, 6) as usize * 64).max(1), field(tex0, 20, 6) as u32);
-        let wrap = |v: f32, size: usize| (v.floor() as i64).rem_euclid(size.max(1) as i64) as usize;
-        let (u, v) = (wrap(uv[0], shade.texture.0), wrap(uv[1], shade.texture.1));
-        let texel = self.pixel(base, stride, format, u, v);
-        let mut rgba = match format & 0x3f {
-            PSMT8 | PSMT4 => {
-                // The table as it was sent, in a buffer 64 pixels wide: sixteen entries to a row
-                // for an eight-bit index, whose bits 3 and 4 are swapped in the stored order,
-                // eight to a row for a four-bit one.
-                let index = usize::from(texel[0]);
-                let (table, table_format) = (field(tex0, 37, 14) as usize * 256, field(tex0, 51, 4) as u32);
-                let (column, row) = if format & 0x3f == PSMT8 {
-                    let index = (index & 0xe7) | (index & 0x08) << 1 | (index & 0x10) >> 1;
-                    (index % 16, index / 16)
-                } else {
-                    let index = index + field(tex0, 56, 5) as usize * 16;
-                    (index % 8, index / 8)
-                };
-                self.pixel(table, 64, table_format, column, row)
-            }
-            _ => texel,
-        };
-        // A format without alpha takes it from TEXA: one value, or two by the pixel's own bit.
-        match format & 0x3f {
-            PSMCT24 => rgba[3] = field(self.texa, 0, 8) as u8,
-            PSMCT16 | PSMCT16S => rgba[3] = if rgba[3] != 0 { field(self.texa, 32, 8) as u8 } else { field(self.texa, 0, 8) as u8 },
-            _ => {}
-        }
-        rgba
-    }
-
-    /// One pixel of a primitive through the tests, the texture, the blend and the masks.
-    fn fragment(&mut self, x: i32, y: i32, z: u32, rgba: [i32; 4], uv: [f32; 2], shade: &Shade) {
-        let (x, y) = (x as usize, y as usize);
-        let mut colour = rgba;
-        if shade.textured {
-            let texel = self.texel(shade, uv).map(i32::from);
-            let modulated = |c: usize| (texel[c] * rgba[c]) >> 7;
-            colour = match shade.function {
-                // Modulate, with the texture's alpha when the texture has one; decal.
-                0 => [modulated(0), modulated(1), modulated(2), if shade.texture_alpha { modulated(3) } else { rgba[3] }],
-                1 => [texel[0], texel[1], texel[2], if shade.texture_alpha { texel[3] } else { rgba[3] }],
-                // The two highlights add the primitive's alpha to the modulated colour.
-                _ => {
-                    let lit = |c: usize| modulated(c) + rgba[3];
-                    [
-                        lit(0),
-                        lit(1),
-                        lit(2),
-                        if shade.texture_alpha { texel[3] + if shade.function == 2 { rgba[3] } else { 0 } } else { rgba[3] },
-                    ]
-                }
-            }
-            .map(|c| c.clamp(0, 255));
-        }
-        let test = shade.test;
-        // The alpha test: a failed one may still write the colour or the depth.
-        let (mut write_colour, mut write_depth) = (true, true);
-        if test & 1 != 0 {
-            let (alpha, reference) = (colour[3], field(test, 4, 8) as i32);
-            let pass = match field(test, 1, 3) {
-                0 => false,
-                1 => true,
-                2 => alpha < reference,
-                3 => alpha <= reference,
-                4 => alpha == reference,
-                5 => alpha >= reference,
-                6 => alpha > reference,
-                _ => alpha != reference,
-            };
-            if !pass {
-                match field(test, 12, 2) {
-                    0 => return,
-                    1 => write_depth = false,
-                    2 => write_colour = false,
-                    _ => write_depth = false,
-                }
-            }
-        }
-        let behind = self.pixel(shade.frame.0, shade.frame.1, shade.frame.2, x, y);
-        // The destination alpha test.
-        if test & (1 << 14) != 0 && (behind[3] & 0x80 != 0) != (test & (1 << 15) != 0) {
+        self.drawn[0] += 1;
+        meter::add(meters::PRIMITIVES, 1);
+        let mut draw =
+            Draw::new(kind, std::array::from_fn(|n| vertices.get(n).copied().unwrap_or_default()), self.shade(attributes, &context));
+        if draw.is_empty() {
             return;
         }
-        // The depth test, against a buffer of the frame's width.
-        let depth_at = shade.depth.0 + (y * shade.frame.1 + x) * 4;
-        if test & (1 << 16) != 0 {
-            let held = u32::from_le_bytes([0, 1, 2, 3].map(|i| self.memory[(depth_at + i) & (MEMORY - 1)]));
-            let pass = match field(test, 17, 2) {
-                0 => false,
-                1 => true,
-                2 => z >= held,
-                _ => z > held,
-            };
-            if !pass {
-                return;
-            }
+        if self.waiting.turns_away(&draw) {
+            self.flush();
         }
-        if write_depth && !shade.depth.1 {
-            for (i, byte) in z.to_le_bytes().into_iter().enumerate() {
-                self.memory[(depth_at + i) & (MEMORY - 1)] = byte;
-            }
+        self.now += 1;
+        if draw.shade.textured {
+            draw.texels = Some(self.texels(&draw, context.tex0));
         }
-        if !write_colour {
-            return;
+        let written = draw.written();
+        for page in written.iter().flat_map(Pages::iter) {
+            self.written[page] = self.now;
         }
-        if shade.blend {
-            // (A - B) * C / 128 + D, each of the source, the destination or nothing.
-            let alpha = shade.alpha;
-            let source = |pick: u64, c: usize| match pick {
-                0 => colour[c],
-                1 => i32::from(behind[c]),
-                _ => 0,
-            };
-            let factor = match field(alpha, 4, 2) {
-                0 => colour[3],
-                1 => i32::from(behind[3]),
-                _ => field(alpha, 32, 8) as i32,
-            };
-            let mixed = [0, 1, 2].map(|c| {
-                let mixed =
-                    (((source(field(alpha, 0, 2), c) - source(field(alpha, 2, 2), c)) * factor) >> 7) + source(field(alpha, 6, 2), c);
-                if shade.clamp { mixed.clamp(0, 255) } else { mixed & 0xff }
-            });
-            colour = [mixed[0], mixed[1], mixed[2], colour[3]];
-        }
-        let mut out = colour.map(|c| c.clamp(0, 255) as u8);
-        if shade.set_alpha {
-            out[3] |= 0x80;
-        }
-        self.set_pixel(shade.frame.0, shade.frame.1, shade.frame.2, x, y, out, shade.mask);
+        self.waiting.push(draw, &written);
     }
 
-    // endregion
-}
-
-/// What every pixel of one primitive shares: its attributes and its context, read once.
-struct Shade {
-    gouraud: bool,
-    textured: bool,
-    blend: bool,
-    fixed_uv: bool,
-    scissor: Rect,
-    /// The frame buffer's first byte, its width in pixels and its format; the write mask.
-    frame: (usize, usize, u32),
-    mask: u32,
-    /// The depth buffer's first byte, and whether writes to it are masked.
-    depth: (usize, bool),
-    tex0: u64,
-    /// The texture's size, its function, and whether its alpha counts.
-    texture: (usize, usize),
-    function: u64,
-    texture_alpha: bool,
-    test: u64,
-    alpha: u64,
-    clamp: bool,
-    set_alpha: bool,
-}
-
-impl Shade {
-    fn new(attributes: u64, context: &Context, colclamp: u64) -> Self {
+    fn shade(&self, attributes: u64, context: &Context) -> Shade {
         let scissor = context.scissor;
-        Self {
+        let stride = (field(context.frame, 16, 6) as usize * 64).max(1);
+        let texture = (1 << field(context.tex0, 26, 4).min(10), 1 << field(context.tex0, 30, 4).min(10));
+        let fog = self.fogcol.to_le_bytes();
+        let wrap = context.wrap;
+        Shade {
             gouraud: attributes & (1 << 3) != 0,
             textured: attributes & (1 << 4) != 0,
             blend: attributes & (1 << 6) != 0,
@@ -802,23 +834,142 @@ impl Shade {
                 field(scissor, 16, 11) as i32 + 1,
                 field(scissor, 48, 11) as i32 + 1,
             ),
-            frame: (
-                field(context.frame, 0, 9) as usize * 8192,
-                (field(context.frame, 16, 6) as usize * 64).max(1),
-                field(context.frame, 24, 6) as u32,
-            ),
+            frame: (field(context.frame, 0, 9) as usize * PAGE, stride, field(context.frame, 24, 6) as u32),
             mask: field(context.frame, 32, 32) as u32,
-            depth: (field(context.zbuf, 0, 9) as usize * 8192, context.zbuf & (1 << 32) != 0),
-            tex0: context.tex0,
-            texture: (1 << field(context.tex0, 26, 4).min(10), 1 << field(context.tex0, 30, 4).min(10)),
+            depth: (field(context.zbuf, 0, 9) as usize * PAGE, stride, 0x30 | field(context.zbuf, 24, 4) as u32),
+            keep_depth: context.zbuf & (1 << 32) != 0,
+            fog: attributes & (1 << 5) != 0,
+            fog_colour: [0, 1, 2].map(|n| i32::from(fog[n])),
+            smooth: context.tex1 & (1 << 5) != 0,
+            wrap: [
+                Wrap::new(field(wrap, 0, 2), texture.0, field(wrap, 4, 10), field(wrap, 14, 10)),
+                Wrap::new(field(wrap, 2, 2), texture.1, field(wrap, 24, 10), field(wrap, 34, 10)),
+            ],
+            pabe: self.pabe,
+            texture,
             function: field(context.tex0, 35, 2),
             texture_alpha: context.tex0 & (1 << 34) != 0,
             test: context.test,
             alpha: context.alpha,
-            clamp: colclamp != 0,
+            clamp: self.colclamp != 0,
             set_alpha: context.fba & 1 != 0,
         }
     }
+
+    /// The texture of a primitive, with every texel the primitive may reach decoded.
+    fn texels(&mut self, draw: &Draw, tex0: u64) -> Texels {
+        let format = field(tex0, 20, 6) as u32;
+        let indexed = matches!(format, PSMT8 | PSMT4 | PSMT8H | PSMT4HL | PSMT4HH);
+        let wrap = draw.shade.wrap;
+        let (width, height) = (wrap[0].extent(), wrap[1].extent());
+        let (across, down) = (width.div_ceil(TILE.0), height.div_ceil(TILE.1));
+        // The function and the table's loading are no part of what a texel is, nor is the
+        // table's place once its contents are known.
+        let key = [
+            tex0 & !(3 << 35 | 0x3fff << 37 | 7 << 61),
+            self.texa,
+            if indexed { self.clut_mark } else { 0 },
+            width as u64 | (height as u64) << 32,
+        ];
+        let blank = || -> Arc<Vec<AtomicU32>> { Arc::new((0..across * down * TILE.0 * TILE.1).map(|_| AtomicU32::new(0)).collect()) };
+        let mut texture = self.textures.remove(&key).unwrap_or_else(|| {
+            let (base, stride) = (field(tex0, 0, 14) as usize * 256, field(tex0, 14, 6) as usize * 64);
+            // The corners of every block of the texture's say which pages it is in.
+            let mut pages = Pages::default();
+            for y in (0..height).step_by(8) {
+                for x in (0..width).step_by(8) {
+                    pages.add(layout::place(format, base, stride, x, y).0 % MEMORY / PAGE);
+                }
+            }
+            self.decoded += across * down * TILE.0 * TILE.1;
+            Texture {
+                texels: Texels { colours: blank(), across: across * TILE.0 },
+                ready: vec![false; across * down],
+                pages,
+                stamp: self.now,
+            }
+        });
+        if texture.pages.iter().any(|page| self.written[page] >= texture.stamp) {
+            texture.ready.fill(false);
+            // What waits still reads the texture as it was.
+            if Arc::strong_count(&texture.texels.colours) > 1 {
+                texture.texels.colours = blank();
+            }
+        }
+        texture.stamp = self.now;
+        let [low, high] = draw.corners().unwrap_or([[f64::NAN; 2]; 2]);
+        let [columns, rows] = [0, 1].map(|n| wrap[n].reach(low[n], high[n]));
+        let mut tiles = Vec::new();
+        for (left, top) in columns.iter().flat_map(|c| rows.iter().map(move |r| (c, r))) {
+            if left.is_empty() || top.is_empty() {
+                continue;
+            }
+            for tile_y in top.start / TILE.1..=(top.end - 1) / TILE.1 {
+                for tile_x in left.start / TILE.0..=(left.end - 1) / TILE.0 {
+                    if std::mem::replace(&mut texture.ready[tile_y * across + tile_x], true) {
+                        continue;
+                    }
+                    tiles.push((tile_x, tile_y));
+                }
+            }
+        }
+        if !tiles.is_empty() {
+            if self.waiting.pending.meets(&texture.pages) {
+                self.flush();
+            }
+            let started = profile::start();
+            // A few at a time: one alone is done before another thread would have it.
+            draw::share(tiles.len().div_ceil(TOGETHER), &|part| {
+                for &(tile_x, tile_y) in tiles.iter().skip(part * TOGETHER).take(TOGETHER) {
+                    let across = tile_x * TILE.0..((tile_x + 1) * TILE.0).min(width);
+                    for y in tile_y * TILE.1..((tile_y + 1) * TILE.1).min(height) {
+                        let row = y * texture.texels.across;
+                        self.decode(tex0, across.clone(), y, &texture.texels.colours[row + across.start..row + across.end]);
+                    }
+                }
+            });
+            profile::end(profile::Part::Decode, started);
+        }
+        if self.decoded > DECODED {
+            self.textures.clear();
+            self.decoded = texture.texels.colours.len();
+        }
+        let texels = texture.texels.clone();
+        self.textures.insert(key, texture);
+        texels
+    }
+
+    /// The colours of the texels `across` of the row `y` as the memory has them.
+    fn decode(&self, tex0: u64, across: std::ops::Range<usize>, y: usize, into: &[AtomicU32]) {
+        let (base, stride, format) = (field(tex0, 0, 14) as usize * 256, field(tex0, 14, 6) as usize * 64, field(tex0, 20, 6) as u32);
+        let indexed = matches!(format, PSMT8 | PSMT4 | PSMT8H | PSMT4HL | PSMT4HH);
+        let held = if indexed { field(tex0, 51, 4) as u32 } else { format };
+        let entries = if bits_of(held) == 16 { 512 } else { 256 };
+        let first = field(tex0, 56, 5) as usize * 16;
+        let row = layout::row(format, base, stride, y);
+        let mask = u32::MAX >> (32 - bits_of(format));
+        // A format without alpha takes it from TEXA: one value, or two by the pixel's own bit; and
+        // black may be nothing at all.
+        let (clear, low, high) =
+            (field(self.texa, 15, 1) != 0, (field(self.texa, 0, 8) as u32) << 24, (field(self.texa, 32, 8) as u32) << 24);
+        let (none, bit) = (matches!(held, PSMCT24 | PSMZ24), matches!(held, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S));
+        for (x, texel) in across.zip(into) {
+            let (at, half) = row.at(x);
+            let value = self.memory.word(at) >> (8 * (at & 3) + if half { 4 } else { 0 }) & mask;
+            let colour =
+                if indexed { u32::from_le_bytes(self.clut[(first + value as usize) % entries]) } else { draw::widened(value, format) };
+            let rgb = colour & 0xff_ffff;
+            let colour = if bit && colour >> 24 != 0 {
+                rgb | high
+            } else if none || bit {
+                if clear && rgb == 0 { 0 } else { rgb | low }
+            } else {
+                colour
+            };
+            texel.store(colour, Relaxed);
+        }
+    }
+    // endregion
 }
 
 #[cfg(test)]
@@ -842,7 +993,8 @@ mod tests {
         (x << 4) | (y << 4) << 16
     }
 
-    fn at(gs: &Gs, x: usize, y: usize) -> u32 {
+    fn at(gs: &mut Gs, x: usize, y: usize) -> u32 {
+        gs.flush();
         gs.frame().pixels[y * 640 + x]
     }
 
@@ -854,9 +1006,9 @@ mod tests {
         gs.register(reg::XYZ2, xyz(10, 20));
         gs.register(reg::RGBAQ, 0x80ff_0000);
         gs.register(reg::XYZ2, xyz(14, 22));
-        assert_eq!(at(&gs, 10, 20), 0x0000_00ff, "blue: the second corner's colour");
-        assert_eq!(at(&gs, 13, 21), 0x0000_00ff);
-        assert_eq!((at(&gs, 14, 20), at(&gs, 10, 22), at(&gs, 9, 20)), (0, 0, 0), "the right and bottom edges are outside");
+        assert_eq!(at(&mut gs, 10, 20), 0x0000_00ff, "blue: the second corner's colour");
+        assert_eq!(at(&mut gs, 13, 21), 0x0000_00ff);
+        assert_eq!((at(&mut gs, 14, 20), at(&mut gs, 10, 22), at(&mut gs, 9, 20)), (0, 0, 0), "the right and bottom edges are outside");
     }
 
     #[test]
@@ -872,10 +1024,10 @@ mod tests {
             gs.gif((x << 4) | (y << 4) << 32, 0);
         }
         assert!(gs.idle());
-        assert_eq!(at(&gs, 0, 0), 0x00ff_0000, "red at the first corner");
-        let middle = at(&gs, 32, 0);
+        assert_eq!(at(&mut gs, 0, 0), 0x00ff_0000, "red at the first corner");
+        let middle = at(&mut gs, 32, 0);
         assert_eq!((middle >> 16, (middle >> 8) & 0xff), (127, 127), "half red, half green along the top");
-        assert_eq!(at(&gs, 40, 40), 0, "outside the triangle");
+        assert_eq!(at(&mut gs, 40, 40), 0, "outside the triangle");
     }
 
     #[test]
@@ -886,8 +1038,8 @@ mod tests {
         for (x, y) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
             gs.register(reg::XYZ2, xyz(x, y));
         }
-        assert_eq!((at(&gs, 1, 1), at(&gs, 6, 6)), (0x0000_ff00, 0x0000_ff00), "both halves of the square");
-        assert_eq!(at(&gs, 8, 8), 0);
+        assert_eq!((at(&mut gs, 1, 1), at(&mut gs, 6, 6)), (0x0000_ff00, 0x0000_ff00), "both halves of the square");
+        assert_eq!(at(&mut gs, 8, 8), 0);
     }
 
     #[test]
@@ -910,9 +1062,25 @@ mod tests {
         gs.register(reg::UV, (2 << 4) | (2 << 4) << 16);
         gs.register(reg::XYZ2, xyz(104, 104));
         assert_eq!(
-            [at(&gs, 100, 100), at(&gs, 103, 100), at(&gs, 100, 103), at(&gs, 103, 103)],
+            [at(&mut gs, 100, 100), at(&mut gs, 103, 100), at(&mut gs, 100, 103), at(&mut gs, 103, 103)],
             [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff]
         );
+    }
+
+    #[test]
+    fn a_texture_written_again_is_read_again() {
+        let mut gs = gs();
+        gs.register(reg::TEX0, 0x2000 | 1 << 14 | 1 << 34 | 1 << 35);
+        for (n, colour) in [0x8000_00ff, 0x8000_ff00].into_iter().enumerate() {
+            gs.register(reg::BITBLTBUF, 0x2000 << 32 | 1 << 48);
+            gs.register(reg::TRXREG, 1 | 1 << 32);
+            gs.register(reg::TRXDIR, 0);
+            gs.register(reg::HWREG, colour);
+            gs.register(reg::PRIM, 6 | 1 << 4 | 1 << 8);
+            gs.register(reg::XYZ2, xyz(n as u64, 0));
+            gs.register(reg::XYZ2, xyz(n as u64 + 1, 1));
+        }
+        assert_eq!((at(&mut gs, 0, 0), at(&mut gs, 1, 0)), (0x00ff_0000, 0x0000_ff00));
     }
 
     #[test]
@@ -928,7 +1096,7 @@ mod tests {
         gs.register(reg::RGBAQ, 0x8000_ff00);
         gs.register(reg::XYZ2, xyz(2, 0) | 3 << 32);
         gs.register(reg::XYZ2, xyz(6, 4) | 3 << 32);
-        assert_eq!((at(&gs, 3, 0), at(&gs, 5, 0)), (0x00ff_0000, 0x0000_ff00), "the farther sprite shows only beside the nearer");
+        assert_eq!((at(&mut gs, 3, 0), at(&mut gs, 5, 0)), (0x00ff_0000, 0x0000_ff00), "the farther sprite shows only beside the nearer");
         // Half of the source over half of the destination: (Cs - Cd) * 0x40 / 0x80 + Cd.
         gs.register(reg::TEST, 0);
         gs.register(reg::ALPHA, 1 << 2 | 2 << 4 | 1 << 6 | 0x40 << 32);
@@ -936,7 +1104,48 @@ mod tests {
         gs.register(reg::RGBAQ, 0x80ff_0000);
         gs.register(reg::XYZ2, xyz(0, 0));
         gs.register(reg::XYZ2, xyz(1, 1));
-        assert_eq!(at(&gs, 0, 0), 0x007f_007f, "half red, half blue");
+        assert_eq!(at(&mut gs, 0, 0), 0x007f_007f, "half red, half blue");
+    }
+
+    #[test]
+    fn a_large_picture_drawn_by_many_threads_is_one_drawn_by_one() {
+        let picture = |alone: bool| {
+            let mut gs = gs();
+            gs.register(reg::ZBUF, 0x100);
+            gs.register(reg::TEST, 1 << 16 | 2 << 17);
+            gs.register(reg::ALPHA, 1 << 2 | 1 << 6);
+            gs.register(reg::PRIM, 3 | 1 << 3 | 1 << 6);
+            for n in 0..90u64 {
+                gs.register(reg::RGBAQ, n * 0x0002_0503 % 0x7f_ffff | 0x5000_0000);
+                gs.register(reg::XYZ2, xyz(n * 197 % 640, n * 89 % 448) | (n * 31 % 50) << 32);
+                if alone && n % 3 == 2 {
+                    gs.flush();
+                }
+            }
+            gs.flush();
+            gs.frame().pixels
+        };
+        assert!(picture(false) == picture(true));
+    }
+
+    #[test]
+    fn two_fields_make_a_still_picture() {
+        let mut gs = gs();
+        gs.write(SMODE2, 3);
+        let mut shown = Vec::new();
+        for _ in 0..4 {
+            // Each field has a line of its own of a picture whose third line alone is lit.
+            let odd = gs.read(CSR) & CSR_FIELD != 0;
+            gs.register(reg::PRIM, 6);
+            gs.register(reg::RGBAQ, if odd { 0x8000_0000 } else { 0x8000_00ff });
+            gs.register(reg::XYZ2, xyz(0, 1));
+            gs.register(reg::XYZ2, xyz(640, 2));
+            gs.vblank();
+            shown.push(gs.screen());
+        }
+        assert_eq!((shown[3].width, shown[3].height), (640, 448));
+        assert!(shown[2].pixels == shown[3].pixels, "nothing moves from one field to the next");
+        assert_eq!([1, 2, 3].map(|y| shown[3].pixels[y * 640]), [0, 0xff_0000, 0]);
     }
 
     #[test]

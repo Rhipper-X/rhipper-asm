@@ -1,0 +1,259 @@
+//! The interface in front of a vector unit: a stream of words that are commands and their data.
+//! It unpacks data into the unit's memory, loads its programs and starts them, and hands packets
+//! straight to the graphics synthesizer.
+
+use super::gs::Gs;
+use super::vu::Vu;
+
+#[derive(Default)]
+pub struct Vif {
+    /// The command whose data is coming, the words it still wants, and those that came.
+    command: u32,
+    wanted: usize,
+    data: Vec<u32>,
+    /// The words of the stream so far, which place an unpacked packet's data.
+    cycle: (u32, u32),
+    mask: u32,
+    mode: u32,
+    row: [u32; 4],
+    column: [u32; 4],
+    base: u32,
+    offset: u32,
+    tops: u32,
+    itops: u32,
+    second: bool,
+    pub mark: u32,
+    /// A command asked for an interrupt.
+    pub calls: bool,
+}
+
+/// Hands the packet at `at` of a unit's memory to the synthesizer, to the tag that ends it. One
+/// that ends nowhere in the memory is dropped whole: the BIOS's own first program sends such a one.
+pub fn kick(gs: &mut Gs, memory: &[u8], at: usize) {
+    let quadword = |n: usize| {
+        let at = (at + 16 * n) % memory.len();
+        [0, 8].map(|half| u64::from_le_bytes(memory[at + half..at + half + 8].try_into().unwrap_or_default()))
+    };
+    let mut length = 0;
+    loop {
+        let [tag, _] = quadword(length);
+        let loops = (tag & 0x7fff) as usize;
+        let registers = match tag >> 60 {
+            0 => 16,
+            n => n as usize,
+        };
+        length += 1 + match tag >> 58 & 3 {
+            0 => loops * registers,
+            1 => (loops * registers).div_ceil(2),
+            _ => loops,
+        };
+        if length > memory.len() / 16 {
+            return;
+        }
+        if tag & 0x8000 != 0 {
+            break;
+        }
+    }
+    for n in 0..length {
+        let [low, high] = quadword(n);
+        gs.gif(low, high);
+    }
+}
+
+impl Vif {
+    /// Takes one word of the stream.
+    pub fn feed(&mut self, word: u32, vu: &mut Vu, gs: &mut Gs) {
+        if self.wanted == 0 {
+            self.command = word;
+            self.wanted = self.length(word);
+        } else {
+            self.data.push(word);
+            self.wanted -= 1;
+            // A packet for the synthesizer goes on as it comes.
+            if self.command >> 24 & 0x7e == 0x50 && self.data.len() == 4 {
+                let [a, b, c, d] = [0, 1, 2, 3].map(|n| u64::from(self.data[n]));
+                gs.gif(a | b << 32, c | d << 32);
+                self.data.clear();
+            }
+        }
+        if self.wanted == 0 {
+            let data = std::mem::take(&mut self.data);
+            self.run(&data, vu, gs);
+            self.data = data;
+            self.data.clear();
+            self.calls |= self.command >> 31 != 0;
+        }
+    }
+
+    /// The words of data behind a command.
+    fn length(&self, command: u32) -> usize {
+        let count = |n: u32, zero: usize| if n == 0 { zero } else { n as usize };
+        let num = count(command >> 16 & 0xff, 256);
+        match command >> 24 & 0x7f {
+            0x20 => 1,
+            0x30 | 0x31 => 4,
+            0x4a => num * 2,
+            0x50 | 0x51 => count(command & 0xffff, 0x1_0000) * 4,
+            code @ 0x60..=0x7f => {
+                let (cl, wl) = self.cycles();
+                // With more to write than there is, only the first of each cycle have data.
+                let vectors = if wl <= cl { num } else { num / wl * cl + (num % wl).min(cl) };
+                (vectors * bits(code)).div_ceil(32)
+            }
+            _ => 0,
+        }
+    }
+
+    fn cycles(&self) -> (usize, usize) {
+        let whole = |n: u32| if n == 0 { 256 } else { n as usize };
+        (self.cycle.0 as usize, whole(self.cycle.1))
+    }
+
+    fn run(&mut self, data: &[u32], vu: &mut Vu, gs: &mut Gs) {
+        let immediate = self.command & 0xffff;
+        let four = |data: &[u32]| [data[0], data[1], data[2], data[3]];
+        match self.command >> 24 & 0x7f {
+            0x01 => self.cycle = (immediate & 0xff, immediate >> 8),
+            0x02 => {
+                self.offset = immediate & 0x3ff;
+                self.second = false;
+                self.tops = self.base;
+            }
+            0x03 => self.base = immediate & 0x3ff,
+            0x04 => self.itops = immediate & 0x3ff,
+            0x05 => self.mode = immediate & 3,
+            0x07 => self.mark = immediate,
+            0x14 | 0x15 => self.start(Some(immediate as u16), vu, gs),
+            0x17 => self.start(None, vu, gs),
+            0x20 => self.mask = data[0],
+            0x30 => self.row = four(data),
+            0x31 => self.column = four(data),
+            0x4a => {
+                let size = vu.program.len();
+                for (n, word) in data.iter().enumerate() {
+                    let at = (immediate as usize * 8 + 4 * n) % size;
+                    vu.program[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            code @ 0x60..=0x7f => self.unpack(code, data, vu),
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, at: Option<u16>, vu: &mut Vu, gs: &mut Gs) {
+        vu.top = self.tops as u16;
+        vu.itop = self.itops as u16;
+        // The two halves of the memory change places.
+        self.second = !self.second;
+        self.tops = self.base + if self.second { self.offset } else { 0 };
+        vu.run(at, &mut |memory, at| kick(gs, memory, at));
+    }
+
+    fn unpack(&mut self, code: u32, data: &[u32], vu: &mut Vu) {
+        let (cl, wl) = self.cycles();
+        let count = match self.command >> 16 & 0xff {
+            0 => 256,
+            n => n as usize,
+        };
+        let unsigned = self.command & 1 << 14 != 0;
+        let mut at = (self.command & 0x3ff) as usize + if self.command & 1 << 15 != 0 { self.tops as usize } else { 0 };
+        let bytes: Vec<u8> = data.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let (parts, width) = ((code >> 2 & 3) as usize + 1, [4, 2, 1, 2][(code & 3) as usize]);
+        let five = code & 0xf == 0xf;
+        let element = |n: usize| {
+            let byte = |at: usize| u32::from(bytes.get(at).copied().unwrap_or(0));
+            let from = n * width;
+            match (width, unsigned) {
+                (4, _) => (0..4).fold(0, |out, k| out | byte(from + k) << (8 * k)),
+                (2, true) => byte(from) | byte(from + 1) << 8,
+                (2, false) => i32::from((byte(from) | byte(from + 1) << 8) as i16).cast_unsigned(),
+                (_, true) => byte(from),
+                (_, false) => i32::from(byte(from) as i8).cast_unsigned(),
+            }
+        };
+        let (mut taken, mut step) = (0, 0);
+        let mut vector = [0; 4];
+        for _ in 0..count {
+            if wl <= cl || step < cl {
+                vector = if five {
+                    let from = 2 * taken;
+                    let word = u32::from(bytes.get(from).copied().unwrap_or(0)) | u32::from(bytes.get(from + 1).copied().unwrap_or(0)) << 8;
+                    [word << 3 & 0xf8, word >> 2 & 0xf8, word >> 7 & 0xf8, word >> 8 & 0x80]
+                } else {
+                    let part = |n: usize| element(taken * parts + n);
+                    match parts {
+                        1 => [part(0); 4],
+                        2 => [part(0), part(1), part(0), part(1)],
+                        _ => [part(0), part(1), part(2), part(3)],
+                    }
+                };
+                taken += 1;
+            }
+            self.place(at, vector, step.min(3), code & 0x10 != 0, five, vu);
+            at += 1;
+            step += 1;
+            if step >= wl {
+                step = 0;
+                at += cl.saturating_sub(wl);
+            }
+        }
+    }
+
+    /// Writes one vector, each lane its data, the row's, the column's or nothing.
+    fn place(&mut self, at: usize, vector: [u32; 4], step: usize, masked: bool, plain: bool, vu: &mut Vu) {
+        let at = at * 16 % vu.memory.len();
+        for (lane, value) in vector.into_iter().enumerate() {
+            let choice = if masked { self.mask >> (8 * step + 2 * lane) & 3 } else { 0 };
+            let value = match choice {
+                0 if plain || self.mode == 0 => value,
+                0 => {
+                    let sum = if self.mode == 3 { value } else { value.wrapping_add(self.row[lane]) };
+                    if self.mode >= 2 {
+                        self.row[lane] = sum;
+                    }
+                    sum
+                }
+                1 => self.row[lane],
+                2 => self.column[step],
+                _ => continue,
+            };
+            vu.memory[at + 4 * lane..at + 4 * lane + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+/// The bits of one packed vector.
+fn bits(code: u32) -> usize {
+    if code & 0xf == 0xf { 16 } else { ((code >> 2 & 3) as usize + 1) * (32 >> (code & 3)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(vu: &Vu, quadword: usize, lane: usize) -> u32 {
+        let at = quadword * 16 + lane * 4;
+        u32::from_le_bytes(vu.memory[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn data_is_unpacked_with_its_sign_and_its_gaps() {
+        let (mut vif, mut vu, mut gs) = (Vif::default(), Vu::new(0x4000), Gs::new());
+        // `stcycl 2, 1`, then two `v2-16` vectors at quadword 3.
+        for word in [0x0100_0102, 0x6502_0003, 0xffff_0001, 0x0004_0003] {
+            vif.feed(word, &mut vu, &mut gs);
+        }
+        assert_eq!((word(&vu, 3, 0), word(&vu, 3, 1)), (1, u32::MAX));
+        assert_eq!((word(&vu, 4, 0), word(&vu, 5, 0), word(&vu, 5, 1)), (0, 3, 4));
+    }
+
+    #[test]
+    fn a_start_turns_the_two_buffers_over() {
+        let (mut vif, mut vu, mut gs) = (Vif::default(), Vu::new(0x4000), Gs::new());
+        // A program of one pair, the end's mark in both.
+        for word in [0x0300_0010, 0x0200_0100, 0x4a02_0000, 0, 0x4000_02ff, 0, 0x4000_02ff, 0x1400_0000] {
+            vif.feed(word, &mut vu, &mut gs);
+        }
+        assert_eq!((vu.top, vif.tops), (0x10, 0x110));
+    }
+}

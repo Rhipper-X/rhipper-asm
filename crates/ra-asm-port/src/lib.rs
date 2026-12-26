@@ -20,6 +20,8 @@ use ra_asm_lift::run::{Capture, Console, Native, Options};
 use crate::options::arguments;
 
 #[cfg(windows)]
+pub mod ee;
+#[cfg(windows)]
 mod late;
 mod options;
 #[cfg(windows)]

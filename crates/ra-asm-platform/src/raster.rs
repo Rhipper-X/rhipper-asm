@@ -46,18 +46,21 @@ impl Rect {
 pub struct Weights {
     pub w: [i64; 3],
     pub area: i64,
+    /// One over the area.
+    pub part: f64,
 }
 
 impl Weights {
     /// The value at the pixel of an attribute the vertices hold as `a`, rounded toward zero.
     pub fn int(&self, a: [i32; 3]) -> i32 {
-        ((self.w[0] * i64::from(a[0]) + self.w[1] * i64::from(a[1]) + self.w[2] * i64::from(a[2])) / self.area) as i32
+        let sum = self.w[0] * i64::from(a[0]) + self.w[1] * i64::from(a[1]) + self.w[2] * i64::from(a[2]);
+        // The product may fall a hair short of a whole number the quotient is.
+        (sum as f64 * self.part * (1.0 + 1e-12)) as i32
     }
 
     /// The value at the pixel of an attribute the vertices hold as `a`.
     pub fn float(&self, a: [f32; 3]) -> f32 {
-        let area = self.area as f64;
-        ((self.w[0] as f64 * f64::from(a[0]) + self.w[1] as f64 * f64::from(a[1]) + self.w[2] as f64 * f64::from(a[2])) / area) as f32
+        ((self.w[0] as f64 * f64::from(a[0]) + self.w[1] as f64 * f64::from(a[1]) + self.w[2] as f64 * f64::from(a[2])) * self.part) as f32
     }
 }
 
@@ -67,7 +70,17 @@ fn edge(a: (i32, i32), b: (i32, i32), p: (i32, i32)) -> i64 {
 
 /// Calls `plot` for every pixel of `clip` the triangle `p` covers, with the pixel's weights.
 /// The vertices are in units of `1 << sub` to a pixel; either winding draws.
-pub fn triangle(mut p: [(i32, i32); 3], sub: u32, clip: Rect, mut plot: impl FnMut(i32, i32, Weights)) {
+pub fn triangle(p: [(i32, i32); 3], sub: u32, clip: Rect, mut plot: impl FnMut(i32, i32, Weights)) {
+    spans(p, sub, clip, |y, row, weights, step| {
+        for (n, x) in row.enumerate() {
+            plot(x, y, Weights { w: std::array::from_fn(|c| weights.w[c] + n as i64 * step[c]), ..weights });
+        }
+    });
+}
+
+/// Calls `row` for every row of `clip` the triangle `p` covers pixels of, with those pixels, the
+/// weights of the first and what each pixel after it adds to them.
+pub fn spans(mut p: [(i32, i32); 3], sub: u32, clip: Rect, mut row: impl FnMut(i32, std::ops::Range<i32>, Weights, [i64; 3])) {
     let mut area = edge(p[0], p[1], p[2]);
     if area == 0 {
         return;
@@ -99,15 +112,29 @@ pub fn triangle(mut p: [(i32, i32); 3], sub: u32, clip: Rect, mut plot: impl FnM
         dy < 0 || (dy == 0 && dx > 0)
     };
     let bias = [i64::from(!owns(p[1], p[2])), i64::from(!owns(p[2], p[0])), i64::from(!owns(p[0], p[1]))];
+    let part = 1.0 / area as f64;
+    // The weights step evenly along a row, so each is worked out once a row.
+    let step = [(p[1], p[2]), (p[2], p[0]), (p[0], p[1])].map(|(a, b)| -(i64::from(b.1 - a.1) << sub));
     for y in bounds.top..bounds.bottom {
-        for x in bounds.left..bounds.right {
-            let at = (x << sub, y << sub);
-            let w = [edge(p[1], p[2], at), edge(p[2], p[0], at), edge(p[0], p[1], at)];
-            if w[0] >= bias[0] && w[1] >= bias[1] && w[2] >= bias[2] {
-                let w = if flipped { [w[0], w[2], w[1]] } else { w };
-                plot(x, y, Weights { w, area });
+        let at = (bounds.left << sub, y << sub);
+        let start = [edge(p[1], p[2], at), edge(p[2], p[0], at), edge(p[0], p[1], at)];
+        // The first and the last pixel of the row that every edge has on its inside.
+        let (mut from, mut to) = (0, i64::from(bounds.right - bounds.left));
+        for n in 0..3 {
+            let short = bias[n] - start[n];
+            match step[n] {
+                0 if short > 0 => to = 0,
+                0 => {}
+                up if up > 0 => from = from.max(-(-short).div_euclid(up)),
+                down => to = to.min((-short).div_euclid(-down) + 1),
             }
         }
+        if from >= to {
+            continue;
+        }
+        let w = [start[0] + from * step[0], start[1] + from * step[1], start[2] + from * step[2]];
+        let (w, step) = if flipped { ([w[0], w[2], w[1]], [step[0], step[2], step[1]]) } else { (w, step) };
+        row(y, bounds.left + from as i32..bounds.left + to as i32, Weights { w, area, part }, step);
     }
 }
 

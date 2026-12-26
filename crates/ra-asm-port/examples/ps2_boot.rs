@@ -1,0 +1,111 @@
+//! Boots a PlayStation 2 ROM on the whole machine and says how far it got.
+//!
+//! `ps2_boot ROM FRAMES [PICTURE [EVERY]]`: the last two write a picture as a PPM every so many frames.
+//! With `PS2_CODE` set to a folder the main processor's code is compiled into it.
+
+use std::io::Write as _;
+
+use ra_asm_platform::meter;
+use ra_asm_platform::ps2::machine::Machine;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let rom = std::fs::read(args.next().expect("a ROM")).expect("the ROM reads");
+    let frames: u64 = args.next().and_then(|n| n.parse().ok()).unwrap_or(60);
+    let picture = args.next();
+    let every: u64 = args.next().and_then(|n| n.parse().ok()).unwrap_or(100);
+    let start = std::time::Instant::now();
+    meter::watch();
+    let mut machine = Machine::new(rom);
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("PS2_CODE") {
+        machine.compile_with(Box::new(ra_asm_port::ee::Beside::new(dir.as_ref()).expect("the compiler starts")));
+    }
+    let mut seen_at = std::collections::HashMap::new();
+    // PS2_PRESS: a pad, and what is held on it when: `frame:buttons` and so on, the buttons in
+    // hexadecimal.
+    let presses: Vec<(u64, u16)> = std::env::var("PS2_PRESS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|press| {
+            let (frame, buttons) = press.split_once(':')?;
+            Some((frame.parse().ok()?, u16::from_str_radix(buttons, 16).ok()?))
+        })
+        .collect();
+    if !presses.is_empty() {
+        machine.hardware.drivers.sio2.pads[0] = Some(ra_asm_platform::ps2::sio2::Pad::default());
+    }
+    let (mut said, mut answered) = (0, 0);
+    for frame in 1..=frames {
+        if let Some(pad) = &mut machine.hardware.drivers.sio2.pads[0] {
+            let held = presses.iter().filter(|(at, _)| (*at..at + 6).contains(&frame));
+            pad.buttons = !held.fold(0, |all, (_, buttons)| all | buttons);
+        }
+        let before = machine.hardware.frames;
+        while machine.hardware.frames == before {
+            machine.turn();
+            if frame + 60 > frames {
+                *seen_at.entry((false, machine.ee.pc >> 6)).or_insert(0u32) += 1;
+                *seen_at.entry((true, machine.iop.pc >> 6)).or_insert(0) += 1;
+            }
+        }
+        let screen = machine.hardware.gs.screen();
+        meter::frame(std::time::Duration::from_micros(16_683), std::time::Duration::ZERO);
+        let hardware = &machine.hardware;
+        for (who, text, seen) in [("ee ", &hardware.text, &mut said), ("iop", &hardware.drivers.text, &mut answered)] {
+            if text.len() > *seen {
+                for line in String::from_utf8_lossy(&text[*seen..]).lines() {
+                    println!("{frame:5} {who} {line}");
+                }
+                *seen = text.len();
+            }
+        }
+        if let Some(name) = &picture
+            && (frame % every == 0 || frame + 6 > frames)
+        {
+            write_picture(&format!("{name}{frame:05}.ppm"), &screen);
+        }
+        if frame % 50 == 0 || frame == frames || frame < 10 {
+            println!(
+                "{frame:5}     ee {:#010x}  iop {:#010x}  {:.1} s, {} M and {} M steps",
+                machine.ee.pc,
+                machine.iop.pc,
+                start.elapsed().as_secs_f64(),
+                machine.ee.steps / 1_000_000,
+                machine.iop.steps / 1_000_000
+            );
+            let readings = meter::readings();
+            let summary = meter::summary(&readings);
+            println!("          {:.1} frames a second, {:.1} ms each", summary.rate, summary.took);
+            for row in meter::shown().map(|console| (console.rows)(&readings)).unwrap_or_default() {
+                println!("          {:4} {:>5}  {}", row.name, row.value, row.details.join(", "));
+            }
+        }
+    }
+    println!("{frames} frames in {:.1} s", start.elapsed().as_secs_f64());
+    println!("compiled (asked, had) {:?}, entered {}", machine.compiled(), machine.entered());
+    for (code, at, address) in &machine.ee.faults {
+        println!("exception {code} at {at:#010x} for {address:#010x}");
+    }
+    println!("ee cop0 {:x?}", &machine.ee.cop0[8..17]);
+    println!("iop cop0 {:x?}", &machine.iop.cop0[8..15]);
+    for ((iop, at), times) in machine.hardware.strays.iter().take(40) {
+        println!("stray {} {at:#010x} x{times}", if *iop { "iop" } else { "ee" });
+    }
+    for iop in [false, true] {
+        let mut most: Vec<_> = seen_at.iter().filter(|((of, _), _)| *of == iop).map(|((_, at), times)| (*times, at << 6)).collect();
+        most.sort_unstable_by(|a, b| b.cmp(a));
+        println!("{} was at {:x?}", if iop { "iop" } else { "ee" }, &most[..most.len().min(24)]);
+    }
+    let hardware = &machine.hardware;
+    println!("{}", hardware.report());
+    if let Some(path) = std::env::var_os("PS2_MEMORY") {
+        std::fs::write(path, [hardware.memory_of_ee(), &hardware.drivers.ram].concat()).expect("the memory writes");
+    }
+}
+
+fn write_picture(path: &str, frame: &ra_asm_platform::host::Frame) {
+    let mut out = format!("P6 {} {} 255\n", frame.width, frame.height).into_bytes();
+    out.extend(frame.pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+    std::fs::File::create(path).and_then(|mut file| file.write_all(&out)).expect("the picture writes");
+}

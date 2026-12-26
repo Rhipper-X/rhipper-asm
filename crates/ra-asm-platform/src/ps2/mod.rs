@@ -3,13 +3,29 @@
 //! graphics synthesizer with its privileged registers) and the EE kernel's functions, over the
 //! host.
 //!
-//! What is not here yet is the other processor: the IOP and its modules, which the pads, the
-//! sound and the files of a program go through, by the SIF. The SIF's kernel calls answer that
-//! nothing is in flight and its registers keep what is written, so a program that waits for the
-//! IOP waits for ever; the vector units' memories and the VIFs keep what is written too.
+//! That is the console a lifted program runs on by itself, its kernel's calls answered here. The
+//! other processor is no part of it: the SIF's kernel calls answer that nothing is in flight and
+//! its registers keep what is written, so a program that waits for the IOP waits for ever; the
+//! vector units' memories and the VIFs keep what is written too.
+//!
+//! [`machine`] is the whole console, both processors with their devices, started at its boot ROM.
 
+pub mod cdvd;
+mod draw;
+pub mod drivers;
+pub mod ee;
+mod float;
 pub mod gs;
+pub mod iop;
 mod kernel;
+mod lanes;
+mod layout;
+pub mod machine;
+pub mod meters;
+pub mod native;
+pub mod sio2;
+pub mod vif;
+pub mod vu;
 
 use std::collections::BTreeMap;
 
@@ -33,7 +49,9 @@ const PAL: u64 = CLOCK / 50;
 /// The interrupt controller's lines.
 pub mod intc {
     pub const GS: u32 = 1 << 0;
+    pub const SBUS: u32 = 1 << 1;
     pub const VBLANK_START: u32 = 1 << 2;
+    pub const VIF0: u32 = 1 << 4;
     pub const VBLANK_END: u32 = 1 << 3;
     pub const TIMER0: u32 = 1 << 9;
 }
@@ -84,6 +102,49 @@ struct Timer {
     compare: u32,
     hold: u32,
     fraction: u64,
+}
+
+impl Timer {
+    /// Lets `cycles` of the processor's clock pass; whether the timer interrupts.
+    fn advance(&mut self, cycles: u64) -> bool {
+        if self.mode & 0x80 == 0 {
+            return false;
+        }
+        // The bus clock is half the processor's; then as it is, a 16th, a 256th or a scanline.
+        let divisor = 2 * match self.mode & 3 {
+            0 => 1,
+            1 => 16,
+            2 => 256,
+            _ => 9_370,
+        };
+        self.fraction += cycles;
+        let mut ticks = self.fraction / divisor;
+        self.fraction %= divisor;
+        let mut interrupt = false;
+        while ticks > 0 {
+            let to_compare = if self.count < self.compare { u64::from(self.compare - self.count) } else { u64::MAX };
+            let step = ticks.min(to_compare).min(u64::from(0x1_0000 - self.count));
+            self.count += step as u32;
+            ticks -= step;
+            if self.count == self.compare {
+                if self.mode & 0x100 != 0 {
+                    self.mode |= 0x400;
+                    interrupt = true;
+                }
+                if self.mode & 0x40 != 0 {
+                    self.count = 0;
+                }
+            }
+            if self.count == 0x1_0000 {
+                self.count = 0;
+                if self.mode & 0x200 != 0 {
+                    self.mode |= 0x800;
+                    interrupt = true;
+                }
+            }
+        }
+        interrupt
+    }
 }
 
 pub struct Ps2 {
@@ -199,44 +260,7 @@ impl Ps2 {
 
     fn timers(&mut self, cycles: u64) {
         for n in 0..4 {
-            let timer = &mut self.timers[n];
-            if timer.mode & 0x80 == 0 {
-                continue;
-            }
-            // The bus clock is half the processor's; then as it is, a 16th, a 256th or a scanline.
-            let divisor = 2 * match timer.mode & 3 {
-                0 => 1,
-                1 => 16,
-                2 => 256,
-                _ => 9_370,
-            };
-            timer.fraction += cycles;
-            let mut ticks = timer.fraction / divisor;
-            timer.fraction %= divisor;
-            let mut interrupt = false;
-            while ticks > 0 {
-                let to_compare = if timer.count < timer.compare { u64::from(timer.compare - timer.count) } else { u64::MAX };
-                let step = ticks.min(to_compare).min(u64::from(0x1_0000 - timer.count));
-                timer.count += step as u32;
-                ticks -= step;
-                if timer.count == timer.compare {
-                    if timer.mode & 0x100 != 0 {
-                        timer.mode |= 0x400;
-                        interrupt = true;
-                    }
-                    if timer.mode & 0x40 != 0 {
-                        timer.count = 0;
-                    }
-                }
-                if timer.count == 0x1_0000 {
-                    timer.count = 0;
-                    if timer.mode & 0x200 != 0 {
-                        timer.mode |= 0x800;
-                        interrupt = true;
-                    }
-                }
-            }
-            if interrupt {
+            if self.timers[n].advance(cycles) {
                 self.raise(intc::TIMER0 << n);
             }
         }
@@ -373,7 +397,7 @@ impl Platform for Ps2 {
                         self.raise(intc::GS);
                     }
                     self.kernel_vblank(memory);
-                    if !self.host.video.present(&self.gs.frame()) {
+                    if !self.host.video.present(&self.gs.screen()) {
                         self.closed = true;
                     }
                     // The blank lasts the lines the picture does not use, a twelfth of the frame.
@@ -462,6 +486,7 @@ mod tests {
         ps2.write(&mut ram, GIF_CHANNEL, 32, 0x101);
         assert_eq!(ps2.read(&mut ram, GIF_CHANNEL, 32) & 0x100, 0, "the channel stopped");
         assert_ne!(ps2.read(&mut ram, D_STAT, 32) & 4, 0, "its interrupt is pending");
+        ps2.gs.flush();
         let frame = ps2.gs.frame();
         assert_eq!((frame.pixels[0], frame.pixels[7 * 640 + 7], frame.pixels[8]), (0x00ff_0000, 0x00ff_0000, 0));
     }

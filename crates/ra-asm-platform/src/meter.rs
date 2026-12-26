@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::profile;
 
 /// The counts a console has room for.
-pub const COUNTS: usize = 12;
+pub const COUNTS: usize = 16;
 /// The frames kept: ten seconds of them.
 const KEPT: usize = 600;
 
