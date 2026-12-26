@@ -82,6 +82,12 @@ pub struct Options {
     /// The containers of the standard library the program inlines ([`crate::containers()`]): the
     /// object of each one's member functions reads as the container's struct.
     pub containers: Vec<crate::containers::Container>,
+    /// The program's processor faults on an address that is not aligned, and the lift marks the
+    /// accesses that need not be, which it wrote as a pair of merging instructions, volatile: each
+    /// is written through the unaligned type, for the console's own compiler to make the pair of.
+    /// Such a program's C goes back into its own machine code, so a value that nothing set is
+    /// written as one (`RA_ANY`) too.
+    pub marks_unaligned: bool,
 }
 
 /// One open assumption a checked build watches: what a raise step relied on and nothing proved,
@@ -794,6 +800,7 @@ impl Parts<'_> {
             types,
             layouts: &self.layouts,
             trace: options.trace,
+            marks_unaligned: options.marks_unaligned,
             checks: &options.checks,
             members: &self.members,
             container: self.container_of.get(f.name.as_str()).copied(),
@@ -1865,6 +1872,8 @@ struct Shared<'a> {
     layouts: &'a HashMap<String, Layout>,
     /// Whether the trace hooks are written.
     trace: bool,
+    /// [`Options::marks_unaligned`].
+    marks_unaligned: bool,
     /// The checks of the whole unit; a function writes its own.
     checks: &'a [Check],
     /// The names the classes have members under: in a method's body such a name would be the
@@ -1941,6 +1950,7 @@ fn emit_function(
     lap.end("structure");
     let mut e = Emitter::new(f, &structured.labels, types, layouts, std::mem::take(sdk_names), traced, checks);
     e.members = method.is_some().then_some(shared.members);
+    e.marks_unaligned = shared.marks_unaligned;
     if let Some(container) = shared.container {
         e.view_container(container);
     }
@@ -2774,6 +2784,8 @@ struct Emitter<'a> {
     written: BTreeSet<usize>,
     /// In a method's body, the names the classes have members under (see [`Shared::members`]).
     members: Option<&'a HashSet<String>>,
+    /// [`Options::marks_unaligned`].
+    marks_unaligned: bool,
     /// The phis each way in assigns at once, with no `_next` and no copy at the head: no other
     /// move of a predecessor, nor its branch, reads the phi, and no other way out of it does.
     direct: HashSet<ValueId>,
@@ -2939,6 +2951,7 @@ impl<'a> Emitter<'a> {
             at_end,
             written: BTreeSet::new(),
             members: None,
+            marks_unaligned: false,
             direct: HashSet::new(),
             rename: HashMap::new(),
             named_allocas: named_allocas(f),
@@ -3678,6 +3691,12 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// An access of `ty` at an address that need not be aligned, through the type that says so.
+    fn unaligned(&self, ty: &Type, ptr: &Operand) -> String {
+        let address = self.int_address(ptr).map_or_else(|| self.operand(&Type::Ptr, ptr), |int| strip_parens(&int));
+        format!("*({} *)({address})", access_type(ty, 1))
+    }
+
     /// Whether `o` is written as an integer's zero or sign extension in place (`(uint64_t)x`,
     /// with an integer `x`): a pointer made an integer is not, since C converts no pointer to an
     /// integer parameter by itself.
@@ -3941,6 +3960,10 @@ impl<'a> Emitter<'a> {
             Operand::Global(name) => format!("((uint8_t *)&{})", self.scoped(name)),
             Operand::Address { global, offset } => self.address(ty, global, *offset, true),
             Operand::Null => "(uint8_t *)0".into(),
+            // What a register holds that nothing set: the console's own compiler is told so, and
+            // spends no instruction on it.
+            Operand::Undef if self.marks_unaligned && matches!(ty, Type::Int(1..=64)) => format!("RA_ANY({})", c_type(ty)),
+            Operand::Undef if self.marks_unaligned && *ty == Type::Float => "RA_ANYF(float)".into(),
             Operand::Undef => match ty {
                 Type::Ptr => "(uint8_t *)0".into(),
                 Type::Float | Type::Double => "0.0".into(),
@@ -3980,6 +4003,7 @@ impl<'a> Emitter<'a> {
     fn expr(&self, inst: &Inst) -> String {
         match inst {
             Inst::Alloca { .. } => "0".into(),
+            Inst::Load { ty, ptr, volatile: true, .. } if self.marks_unaligned => self.unaligned(ty, ptr),
             Inst::Load { ty, ptr, align, .. } => self.access(ty, *align, ptr),
             Inst::Store { .. } | Inst::Phi { .. } => String::new(),
             Inst::Bin { op, ty, lhs, rhs } => {
@@ -4608,6 +4632,9 @@ impl<'a> Emitter<'a> {
                 }
                 (Inst::Alloca { .. }, _) => {}
                 (_, Some(v)) if self.skipped.contains(&v) => {}
+                (Inst::Store { ty, value, ptr, volatile: true, .. }, _) if self.marks_unaligned => {
+                    let _ = writeln!(out, "{pad}{} = {};", self.unaligned(ty, ptr), strip_parens(&self.operand(ty, value)));
+                }
                 (Inst::Store { ty, value, ptr, align, .. }, _) => {
                     let _ = writeln!(out, "{pad}{} = {};", self.access(ty, *align, ptr), strip_parens(&self.operand(ty, value)));
                 }

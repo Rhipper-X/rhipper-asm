@@ -176,6 +176,11 @@ fn run_rest(f: &mut Function) -> bool {
             {
                 map.insert(result, inner.clone());
             }
+            // A half of a value put together from two is that half.
+            if let Some(half) = half_of_pair(&i.inst, &defs) {
+                map.insert(result, half);
+                continue;
+            }
             // zext (zext x) and sext (sext x) are one extension.
             if let Inst::Cast { cast: outer @ (ra_asm_ir::Cast::ZExt | ra_asm_ir::Cast::SExt), value: Operand::Local(v), to, .. } = &i.inst
                 && let Some((inner_cast, inner_from, inner)) = casts.get(v)
@@ -238,6 +243,25 @@ pub fn cse(f: &mut Function) -> bool {
     }
     f.replace_uses(&map);
     true
+}
+
+/// The half of `q = or (shl (zext i64 high), 64), (zext i64 low)` that `trunc q` or
+/// `trunc (lshr q, 64)` takes: a 128-bit register read whole for one of its halves.
+fn half_of_pair(inst: &Inst, defs: &HashMap<ValueId, &Inst>) -> Option<Operand> {
+    let Inst::Cast { cast: ra_asm_ir::Cast::Trunc, from: Type::Int(128), value, to: Type::Int(64) } = inst else { return None };
+    let def = |o: &Operand| defs.get(&o.local()?).copied();
+    let (pair, upper) = match def(value)? {
+        Inst::Bin { op: BinOp::LShr, lhs, rhs: Operand::Int(64), .. } => (lhs, true),
+        _ => (value, false),
+    };
+    let widened = |o: &Operand| match def(o)? {
+        Inst::Cast { cast: ra_asm_ir::Cast::ZExt, from: Type::Int(64), value, .. } => Some(value.clone()),
+        _ => None,
+    };
+    let Inst::Bin { op: BinOp::Or, lhs, rhs, .. } = def(pair)? else { return None };
+    let Inst::Bin { op: BinOp::Shl, lhs: high, rhs: Operand::Int(64), .. } = def(lhs)? else { return None };
+    let (high, low) = (widened(high)?, widened(rhs)?);
+    Some(if upper { high } else { low })
 }
 
 /// The `x` of `or (shl (zext (ashr i32 x, 31)), 32), (zext i32 x)`: the sign extension that

@@ -20,6 +20,7 @@ pub mod locals;
 pub mod outline;
 pub mod promote;
 pub mod prototypes;
+pub mod scalars;
 pub mod simplify;
 pub mod stack;
 pub mod steps;
@@ -407,7 +408,17 @@ impl Target {
     /// What a float register holds where the code does not say: a double, or a single on the
     /// `PlayStation` 2, whose FPU has no other.
     pub(crate) fn unknown_float(self) -> abi::Kind {
-        if self.isa == Isa::MipsEabi { abi::Kind::Float } else { abi::Kind::Double }
+        if self.single_floats() { abi::Kind::Float } else { abi::Kind::Double }
+    }
+
+    /// Whether a float register holds a single and nothing wider.
+    pub fn single_floats(self) -> bool {
+        self.abi().single_floats
+    }
+
+    /// Whether any function may have callers the program does not show.
+    pub fn open(self) -> bool {
+        self.abi().open
     }
 
     /// The vector slot of float parameter `place`:`xmm<place>` or `v<place>`; `$f12` and `$f14`
@@ -528,9 +539,9 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             level: Level::Abi,
-            bits: 64,
+            bits: Target::WIN64.bits,
             x87: crate::x87::X87Unit::Double,
-            isa: Isa::X86,
+            isa: Target::WIN64.isa,
             vtables: Vec::new(),
             host_objects: false,
             traced_calls: BTreeMap::new(),

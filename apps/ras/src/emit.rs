@@ -203,7 +203,17 @@ pub(crate) fn translate(
     let guest32 = image.pointer_size() == 4;
     // In C++ the object of a container's member function reads as the container.
     let containers = if dialect == ra_asm_emit::Dialect::Cpp { ra_asm_emit::containers(analysis) } else { Vec::new() };
-    let options = ra_asm_emit::COptions { names, dialect, classes, trace, hand, checks, guest32, containers };
+    let options = ra_asm_emit::COptions {
+        names,
+        dialect,
+        classes,
+        trace,
+        hand,
+        checks,
+        guest32,
+        containers,
+        marks_unaligned: image.platform() == Some("ps2"),
+    };
     // A console's port calls its platform: the prototypes go where `rhipper.h` finds them, the
     // calls and the stub runtime into a source of the build.
     let calls = platform_calls(&lifted.module.declarations);
@@ -239,6 +249,8 @@ enum PlatformCall<'a> {
     Device(ra_asm_lift::data::DeviceCall<'a>),
     /// A function of the console's kernel, by its name.
     Kernel(&'static str),
+    /// An instruction of its processor, by the name of the function that stands for its kind.
+    Word(&'a str),
 }
 
 /// The program's calls on the platform interface of its console among the declarations of its
@@ -249,6 +261,7 @@ fn platform_calls(declarations: &[ra_asm_ir::Declaration]) -> Vec<(&ra_asm_ir::D
         .filter_map(|d| {
             let call = match ra_asm_lift::data::DeviceCall::parse(&d.name) {
                 Some(device) => PlatformCall::Device(device),
+                None if d.name.starts_with(ra_asm_lift::state::R5900_WORD) => PlatformCall::Word(&d.name),
                 None => PlatformCall::Kernel(ra_asm_lift::raise::prototypes::ee_syscall_named(&d.name)?.name),
             };
             Some((d, call))
@@ -337,13 +350,15 @@ fn platform_c(calls: &[(&ra_asm_ir::Declaration, PlatformCall<'_>)]) -> (String,
         let ret = c_word(&d.ty.ret);
         let params: Vec<String> = d.ty.params.iter().enumerate().map(|(i, t)| format!("{} a{i}", c_word(t))).collect();
         let prototype = format!("{ret} {}({})", d.name, if params.is_empty() { "void".to_owned() } else { params.join(", ") });
-        let _ = writeln!(header, "{prototype};");
+        // The number the console's own kernel knows the call by, for the C that goes back to it.
+        let number = ra_asm_lift::raise::prototypes::ee_syscall_named(&d.name).map(|call| format!(" // syscall {}", call.number));
+        let _ = writeln!(header, "{prototype};{}", number.unwrap_or_default());
         let body = match call {
             PlatformCall::Device(device) if device.write => {
                 format!("ra_platform_bound->write(\"{}\", a0, {}, (uint64_t)a1);", device.device, device.bits)
             }
             PlatformCall::Device(device) => format!("return ({ret})ra_platform_bound->read(\"{}\", a0, {});", device.device, device.bits),
-            PlatformCall::Kernel(name) => {
+            PlatformCall::Kernel(name) | PlatformCall::Word(name) => {
                 let args: Vec<String> = (0..d.ty.params.len()).map(|i| format!("(uint64_t)a{i}")).collect();
                 let array = if args.is_empty() { "0".to_owned() } else { format!("(const uint64_t[]){{{}}}", args.join(", ")) };
                 let made = format!("ra_platform_bound->call(\"{name}\", {}, {array})", args.len());
@@ -370,7 +385,7 @@ fn platform_rust(calls: &[(&ra_asm_ir::Declaration, PlatformCall<'_>)]) -> Strin
             PlatformCall::Device(device) => {
                 format!("ra_platform().read(\"{}\", a0, {}) as {}", device.device, device.bits, rust_word(&d.ty.ret))
             }
-            PlatformCall::Kernel(name) => {
+            PlatformCall::Kernel(name) | PlatformCall::Word(name) => {
                 let args: Vec<String> = (0..d.ty.params.len()).map(|i| format!("a{i} as u64")).collect();
                 let made = format!("ra_platform().call(\"{name}\", &[{}])", args.join(", "));
                 if ret.is_empty() { format!("{made};") } else { format!("{made} as {}", rust_word(&d.ty.ret)) }

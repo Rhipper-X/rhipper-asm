@@ -335,6 +335,10 @@ fn analyze_with(
                                 _ => None,
                             };
                             sp_moves.push((i.address, moved));
+                            // A block that takes its frame and gives it back ends where it began:
+                            // the room is counted where it is taken, for a callee that is given
+                            // the frame's lowest address writes there and the function never does.
+                            info.min_offset = info.min_offset.min(k.unwrap_or(0));
                         }
                         regs[usize::from(*r)] = k;
                         held[usize::from(*r)] = match value {

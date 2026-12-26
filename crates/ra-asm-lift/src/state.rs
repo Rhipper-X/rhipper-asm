@@ -261,11 +261,36 @@ pub fn declare_ee_fpu(module: &mut ra_asm_ir::Module) {
     }
 }
 
+/// The prefix of the functions that stand for one R5900 instruction on the system registers, the
+/// caches or the first vector unit.
+pub const R5900_WORD: &str = "ra_r5900_";
+
+/// The type of the function `ra_r5900_<name>`, whose first argument is the instruction's word:
+/// one that reads no general register (`run`), reads the 64 or the 128 bits of one (`in`,
+/// `in_quad`), writes one (`out`, and `out_high` for its upper half) or takes an address (`at`);
+/// and `syscall`, a kernel call the table does not name, on its number and its arguments.
+pub fn r5900_word_type(name: &str) -> Option<FnType> {
+    let (ret, more): (_, &[Type]) = match name {
+        "run" => (Type::Void, &[]),
+        "in" => (Type::Void, &[Type::I64]),
+        "in_quad" => (Type::Void, &[Type::I64, Type::I64]),
+        "out" | "out_high" => (Type::I64, &[]),
+        "at" => (Type::Void, &[Type::I32]),
+        "syscall" => (Type::I64, &[Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64]),
+        _ => return None,
+    };
+    Some(FnType::new(ret, std::iter::once(Type::I32).chain(more.iter().cloned()).collect()))
+}
+
 /// The runtime of a `PlayStation 2` program: the R5900 FPU's functions, and each EE kernel
 /// function by its name in the kernel's table, `ra_ee_<name>` with the prototype
 /// [`crate::raise::prototypes::ee_syscall`] gives it.
 pub fn declare_ps2(module: &mut ra_asm_ir::Module) {
     declare_ee_fpu(module);
+    for name in ["run", "in", "in_quad", "out", "out_high", "at", "syscall"] {
+        let ty = r5900_word_type(name).expect("a word's function");
+        module.declare(Declaration { name: format!("{R5900_WORD}{name}"), ty, conv: CallConv::C, attrs: vec![] });
+    }
     for call in crate::raise::prototypes::ee_syscalls() {
         module.declare(Declaration { name: call.symbol(), ty: call.fn_type(), conv: CallConv::C, attrs: vec![] });
     }
@@ -1146,6 +1171,13 @@ impl Machine<'_> {
     pub fn store(&mut self, block: BlockId, ty: Type, value: impl Into<Operand>, address: impl Into<Operand>) {
         let p = self.ptr(block, address, "st.p");
         self.b.push(block, ra_asm_ir::Inst::Store { ty, value: value.into(), ptr: p.into(), align: 1, volatile: false }, "");
+    }
+
+    /// A store like [`Self::store`], marked as [`Self::load_part`] is: of the R5900's pairs of
+    /// merging stores, to an address that need not be aligned.
+    pub fn store_part(&mut self, block: BlockId, ty: Type, value: impl Into<Operand>, address: impl Into<Operand>) {
+        let p = self.ptr(block, address, "st.p");
+        self.b.push(block, ra_asm_ir::Inst::Store { ty, value: value.into(), ptr: p.into(), align: 1, volatile: true }, "");
     }
 
     /// An atomic read-modify-write of the integer at a machine address: a locked instruction, or

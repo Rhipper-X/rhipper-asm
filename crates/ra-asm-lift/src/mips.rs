@@ -126,6 +126,16 @@ fn lift(image: &Image, lifted: &mut Lifted, f: &Function, interpreted: Option<u6
     let r3000 = image.platform() == Some("psx");
     let allegrex = image.platform() == Some("psp");
     let r5900 = image.platform() == Some("ps2");
+    let mut uppers = held_uppers(image, f);
+    // A `PlayStation 2` program sets `$gp` once, where it starts, to what its header says: every
+    // other function has its small data at a constant address.
+    if r5900
+        && interpreted.is_none()
+        && let Some(gp) = image.global_pointer
+        && !f.blocks.iter().flat_map(|b| &b.instrs).any(|i| image.u32(i.address).is_ok_and(|w| may_write(Word(w)).contains(&GP)))
+    {
+        uppers.insert(GP, gp as u32);
+    }
     let mut lifter = Lifter {
         m: Machine { b: &mut b, state, bits: 32, x87, isa },
         image,
@@ -136,7 +146,7 @@ fn lift(image: &Image, lifted: &mut Lifted, f: &Function, interpreted: Option<u6
         jump_direct: None,
         consts: HashMap::new(),
         upper: HashSet::new(),
-        uppers: held_uppers(image, f),
+        uppers,
         base: None,
         base_value: None,
         indexed: HashMap::new(),
@@ -146,6 +156,7 @@ fn lift(image: &Image, lifted: &mut Lifted, f: &Function, interpreted: Option<u6
         r3000,
         kernel: r3000 && image.psx_kernel(),
         slot_of: None,
+        whole: false,
         allegrex,
         r5900,
         interpreted,
@@ -238,6 +249,22 @@ fn keeps_registers(w: Word) -> bool {
         17 => (w.0 >> 17) & 1 == 0,
         _ => false,
     }
+}
+
+/// The low half of a pair of merging instructions, `a` and the one after it, that together load or
+/// store the whole of one word at an address that need not be aligned: `ldl rt, 7(b); ldr rt, 0(b)`,
+/// the words of 32 bits (`lwl`, `lwr`), the stores, and each the other way around.
+fn merging_pair(a: Word, b: Word) -> Option<Word> {
+    let (left, right) = if matches!(a.op(), 26 | 34 | 42 | 44) { (a, b) } else { (b, a) };
+    let apart = match (left.op(), right.op()) {
+        (26, 27) | (44, 45) => 7,
+        (34, 38) | (42, 46) => 3,
+        _ => return None,
+    };
+    let one = left.rs() == right.rs() && left.rt() == right.rt() && left.simm() == right.simm() + apart;
+    // A load of its own base has another address after the first half.
+    let base = matches!(right.op(), 27 | 38) && right.rs() == right.rt();
+    (one && !base).then_some(right)
 }
 
 /// The most instructions after an R3000 load that [`overlap`] looks at: more than the slowest
@@ -417,6 +444,8 @@ struct Lifter<'a, 'b> {
     kernel: bool,
     /// The branch whose delay slot the instruction being lifted is in, when it is in one.
     slot_of: Option<u64>,
+    /// The merging instruction being lifted stands for its pair ([`merging_pair`]).
+    whole: bool,
     /// A PSP program: the Allegrex, whose own `SPECIAL` and `SPECIAL3` forms replace MIPS III's.
     allegrex: bool,
     /// A `PlayStation 2` program: the R5900, with its 128-bit registers and multimedia
@@ -513,7 +542,18 @@ impl Lifter<'_, '_> {
                 self.upper.clear();
                 self.indexed.clear();
             } else {
-                block = self.lift_instr(block, w, i.address);
+                let next = blk.instrs.get(n).filter(|s| s.address == i.address.wrapping_add(4)).and_then(|s| self.word(s.address));
+                if self.r5900
+                    && self.interpreted.is_none()
+                    && let Some(low) = next.and_then(|next| merging_pair(w, next))
+                {
+                    n += 1;
+                    self.whole = true;
+                    block = self.lift_instr(block, low, i.address);
+                    self.whole = false;
+                } else {
+                    block = self.lift_instr(block, w, i.address);
+                }
                 branched = None;
             }
         }
@@ -845,9 +885,18 @@ impl Lifter<'_, '_> {
     fn ee_syscall(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
         let number = self.consts.get(&V1).copied().map(u32::cast_signed);
         let Some(call) = number.and_then(ee_syscall) else {
-            let held = number.map_or_else(|| "no constant".to_owned(), |n| n.to_string());
-            self.warn(format!("{ip:#x}: an EE kernel call with {held} in v1, which the table does not name"));
-            self.m.unsupported(block, ip, u64::from(w.0));
+            // One the program put there itself (`SetSyscall`), or a number the run decides: by its
+            // number, on every argument register a function of the kernel reads.
+            if self.interpreted.is_some() {
+                self.m.unsupported(block, ip, u64::from(w.0));
+                return block;
+            }
+            let mut args = vec![(Type::I32, Operand::Int(i128::from(w.0)))];
+            args.extend([V1, 4, 5, 6, 7, 8].into_iter().map(|r| (Type::I64, self.reg64(block, r).into())));
+            let callee = Callee::Direct(format!("{}syscall", crate::state::R5900_WORD));
+            let ty = crate::state::r5900_word_type("syscall").expect("a word's function");
+            let answer = self.m.b.call(block, ty, callee, args, "syscall").expect("a value");
+            self.set64(block, 2, answer);
             return block;
         };
         let args: Vec<(Type, Operand)> = (0..call.params).map(|i| (Type::I64, self.reg64(block, 4 + i).into())).collect();
@@ -1146,6 +1195,9 @@ impl Lifter<'_, '_> {
     // region Instructions
 
     fn unsupported(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
+        if self.r5900 && self.interpreted.is_none() && self.by_the_processor(block, w) {
+            return block;
+        }
         self.warn(format!("{ip:#x}: the MIPS lift does not cover the word {:#010x}", w.0));
         if self.interpreted.is_some() && self.slot_of.is_none() {
             let args = vec![(Type::Ptr, self.m.state.into()), (Type::I64, (ip as i64).into())];
@@ -1158,6 +1210,58 @@ impl Lifter<'_, '_> {
             self.m.unsupported(block, ip, u64::from(w.0));
         }
         block
+    }
+
+    /// An R5900 instruction on what no program's own state holds (the system registers, the caches,
+    /// the first vector unit), as a call that is given the word and what the word reads of the
+    /// general registers, and answers what it writes there. The C of a program that goes back to
+    /// its console runs the word itself. Whether `w` is one.
+    fn by_the_processor(&mut self, block: BlockId, w: Word) -> bool {
+        let (rt, rs) = (w.rt(), w.rs());
+        let word = Operand::Int(i128::from(w.0));
+        let call = |m: &mut Machine<'_>, name: &str, args: Vec<(Type, Operand)>| {
+            let ty = crate::state::r5900_word_type(name).expect("a word's function");
+            let args = std::iter::once((Type::I32, word.clone())).chain(args).collect();
+            m.b.call(block, ty, Callee::Direct(format!("{}{name}", crate::state::R5900_WORD)), args, "word")
+        };
+        match (w.op(), rs) {
+            // mfc0, cfc2.
+            (16, 0) | (18, 2) => {
+                let v = call(&mut self.m, "out", vec![]).expect("a value");
+                self.set64(block, rt, v);
+            }
+            // qmfc2.
+            (18, 1) => {
+                let low = call(&mut self.m, "out", vec![]).expect("a value");
+                let high = call(&mut self.m, "out_high", vec![]).expect("a value");
+                self.set64(block, rt, low);
+                self.set_upper(block, rt, high);
+            }
+            // mtc0, ctc2.
+            (16, 4) | (18, 6) => {
+                let v = self.reg64(block, rt);
+                call(&mut self.m, "in", vec![(Type::I64, v.into())]);
+            }
+            // qmtc2.
+            (18, 5) => {
+                let (low, high) = (self.reg64(block, rt), self.upper(block, rt));
+                call(&mut self.m, "in_quad", vec![(Type::I64, low.into()), (Type::I64, high.into())]);
+            }
+            // The operations on the TLB, `ei` and `di`, and the vector unit's own.
+            (16, 16) if matches!(w.funct(), 1 | 2 | 6 | 8 | 0x38 | 0x39) => {
+                call(&mut self.m, "run", vec![]);
+            }
+            (18, 16..) => {
+                call(&mut self.m, "run", vec![]);
+            }
+            // cache, lqc2, sqc2.
+            (47 | 54 | 62, _) => {
+                let at = self.address(block, w);
+                call(&mut self.m, "at", vec![(Type::I32, at.into())]);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// A trap where `cond` holds; the lift goes on in the block where it does not.
@@ -1277,6 +1381,18 @@ impl Lifter<'_, '_> {
         }
         if self.interpreted.is_some() && ra_asm_platform::ps2::native::steps(w.0) {
             return self.unsupported(block, w, ip);
+        }
+        if self.whole {
+            let ty = if matches!(w.op(), 27 | 45) { Type::I64 } else { Type::I32 };
+            let addr = self.address(block, w);
+            if matches!(w.op(), 27 | 38) {
+                let v = self.m.load_part(block, ty.clone(), addr, "ua");
+                self.set(block, rt, &ty, v);
+            } else {
+                let v = self.reg(block, rt, &ty);
+                self.m.store_part(block, ty, v, addr);
+            }
+            return block;
         }
         match w.op() {
             0 => return self.special(block, w, ip),
@@ -1888,10 +2004,16 @@ impl Lifter<'_, '_> {
             return block;
         }
         // The quotient of a division by zero, and of the most negative number by -1, is
-        // unpredictable: the lift stops rather than pick one.
-        let zero = self.m.b.icmp(block, ICond::Eq, ty.clone(), b, 0i64, "zero");
-        let mut block = self.trap_if(block, zero, ip, trap::DIVIDE);
-        if signed {
+        // unpredictable: the lift stops rather than pick one. The R5900 traps on neither, and its
+        // programs ask about zero themselves; the C of one is a division, and on the console it is
+        // the processor's own again.
+        let plain = self.r5900 && self.interpreted.is_none();
+        let mut block = block;
+        if !plain {
+            let zero = self.m.b.icmp(block, ICond::Eq, ty.clone(), b, 0i64, "zero");
+            block = self.trap_if(block, zero, ip, trap::DIVIDE);
+        }
+        if signed && !plain {
             let min = if *ty == Type::I32 { i64::from(i32::MIN) } else { i64::MIN };
             let is_min = self.m.b.icmp(block, ICond::Eq, ty.clone(), a, min, "min");
             let minus = self.m.b.icmp(block, ICond::Eq, ty.clone(), b, -1i64, "minus");
@@ -2100,7 +2222,7 @@ impl Lifter<'_, '_> {
     /// exchanges of lanes.
     fn mmi_whole(&mut self, block: BlockId, w: Word, ip: u64, three: bool) -> BlockId {
         let (rs, rt, rd) = (w.rs(), w.rt(), w.rd());
-        let (w64, w32, w16) = (Type::vector(2, Type::I64), Type::vector(4, Type::I32), Type::vector(8, Type::I16));
+        let (w32, w16) = (Type::vector(4, Type::I32), Type::vector(8, Type::I16));
         match (three, w.sa()) {
             (false, 2) => self.shift_words(block, w, BinOp::Shl),
             (false, 3) => self.shift_words(block, w, BinOp::LShr),
@@ -2114,22 +2236,27 @@ impl Lifter<'_, '_> {
                 self.set128(block, if w.sa() == 8 { MIPS_HI } else { MIPS_LO }, v);
             }
             (_, 18 | 19) => {
-                let a = self.reg128(block, rs);
-                let b = self.reg128(block, rt);
                 let op = match (three, w.sa()) {
                     (false, 18) => BinOp::And,
                     (false, _) => BinOp::Xor,
                     _ => BinOp::Or,
                 };
-                let mut r = self.m.b.bin(block, op, Type::I128, a, b, "plogic");
-                if three && w.sa() == 19 {
-                    r = self.m.b.bin(block, BinOp::Xor, Type::I128, r, -1i64, "pnor");
-                }
-                self.set128(block, rd, r);
+                // On each half by itself: a register copied, or cleared, is no vector.
+                let halves = [(self.reg64(block, rs), self.reg64(block, rt)), (self.upper(block, rs), self.upper(block, rt))];
+                let [low, high] = halves.map(|(a, b)| {
+                    let r = self.m.b.bin(block, op, Type::I64, a, b, "plogic");
+                    if three && w.sa() == 19 { self.m.b.bin(block, BinOp::Xor, Type::I64, r, -1i64, "pnor") } else { r }
+                });
+                self.set64(block, rd, low);
+                self.set_upper(block, rd, high);
             }
             // pcpyld: rt's low doubleword, then rs's; pcpyud: rs's high doubleword, then rt's.
-            (false, 14) => self.permute(block, rd, &w64, rt, rs, &[0, 2]),
-            (true, 14) => self.permute(block, rd, &w64, rs, rt, &[1, 3]),
+            (_, 14) => {
+                let (low, high) =
+                    if three { (self.upper(block, rs), self.upper(block, rt)) } else { (self.reg64(block, rt), self.reg64(block, rs)) };
+                self.set64(block, rd, low);
+                self.set_upper(block, rd, high);
+            }
             // pinth: rt's low halfwords between rs's high ones; pinteh: the even halfwords of each.
             (false, 10) => self.permute(block, rd, &w16, rt, rs, &[0, 12, 1, 13, 2, 14, 3, 15]),
             (true, 10) => self.permute(block, rd, &w16, rt, rs, &[0, 8, 2, 10, 4, 12, 6, 14]),

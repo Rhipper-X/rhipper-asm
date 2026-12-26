@@ -129,6 +129,13 @@ struct ra_assumption { const char *function; const char *kind; uint64_t site; };
 #define RA_ENTER(name) do { } while (0)
 #endif
 
+// The value of a register nothing set, which a call or a join passes on all the same. A build for
+// the program's own machine leaves the register as it is.
+#ifndef RA_ANY
+#define RA_ANY(type) ((type)0)
+#define RA_ANYF(type) ((type)0)
+#endif
+
 // The runtime functions the driver provides. The driver is C: a C++ port names them with C linkage.
 #ifdef __cplusplus
 extern "C" {

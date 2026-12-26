@@ -230,8 +230,12 @@ fn narrowable(inst: &Inst) -> bool {
 
 /// Runs the pass over the frozen functions of the module, each thawed alone: the plan starts from
 /// their `rows` and reads a summary of each, and the rewrite reads the plan. `roots` are the
-/// functions outside callers reach; their signatures stay. Returns whether anything changed.
-pub(crate) fn run(module: &mut Module, rows: &mut Vec<Row>, roots: &BTreeSet<String>) -> bool {
+/// functions outside callers reach; their signatures stay. In an `open` module any function may
+/// have a caller that is not seen: what a register holds for a 32-bit value is the same for each,
+/// its low bits extended by the sign, so a parameter narrows to that and no further, and a result
+/// to a smaller type whose whole register it is. Returns whether anything changed.
+pub(crate) fn run(module: &mut Module, rows: &mut Vec<Row>, roots: &BTreeSet<String>, open: bool) -> bool {
+    let least = if open { 32 } else { 8 };
     super::held::table(rows, &module.frozen);
     let taken = address_taken(module, rows);
     let names: HashSet<String> = module.frozen.iter().map(|z| z.name.clone()).collect();
@@ -253,7 +257,7 @@ pub(crate) fn run(module: &mut Module, rows: &mut Vec<Row>, roots: &BTreeSet<Str
             continue;
         }
         if row.wide_params.iter().any(|&w| w) {
-            plan.params.insert(row.name.clone(), row.wide_params.iter().map(|&w| w.then_some(8)).collect());
+            plan.params.insert(row.name.clone(), row.wide_params.iter().map(|&w| w.then_some(least)).collect());
         }
         if row.wide_ret {
             plan.results.insert(row.name.clone(), 8);
@@ -289,11 +293,11 @@ pub(crate) fn run(module: &mut Module, rows: &mut Vec<Row>, roots: &BTreeSet<Str
                 continue;
             }
             if s.params.iter().any(Option::is_some) {
-                next.params.insert(z.name.clone(), s.params.clone());
+                next.params.insert(z.name.clone(), s.params.iter().map(|p| p.map(|w| w.max(least))).collect());
             }
             if let Some(w) = s.returned {
                 let callers_agree = read_by_callers.get(z.name.as_str()).is_none_or(|d| *d <= w);
-                if w < FULL && callers_agree {
+                if w < FULL && callers_agree && !(open && w == 32) {
                     next.results.insert(z.name.clone(), w);
                 }
             }

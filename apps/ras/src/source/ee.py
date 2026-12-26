@@ -1,0 +1,701 @@
+"""A program of the PlayStation 2's main processor, from C back into its own file.
+
+ee.py build DIR ELF OUT [ONLY]    DIR is what `ras emit ELF --out DIR` wrote. Compiles its C with
+                                  the console's compiler and writes OUT, the ELF with the functions
+                                  it could make again in the places of their machine code; with
+                                  ONLY, a file of names, none but those.
+
+The program has no relocations, so everything keeps its address. A function that fits goes where it
+was; one that does not goes where others left room, and its old place jumps there. What the
+console's compiler does not take, what needs the host's runtime and what takes arguments on the
+stack stays as it was. DIR/console has the sources as they are compiled, DIR/report.json what
+became of each function.
+
+EE_GCC is the compiler's prefix, WSL_DISTRO the distribution it runs in (none: it runs here).
+"""
+
+import bisect
+import collections
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+
+PREFIX = os.environ.get('EE_GCC', '/usr/local/ps2dev/ee/bin/mips64r5900el-ps2-elf-')
+DISTRO = os.environ.get('WSL_DISTRO')
+FLAGS = ('-mabi=eabi -mno-abicalls -mgp64 -mlong32 -msingle-float -mno-check-zero-division -G0 -ffreestanding -fwrapv -fno-strict-aliasing -fno-builtin '
+         # A function that stays as it was takes the place of its C: no other may count on what the
+         # compiler saw in that, the registers it leaves alone or that it is another's twin.
+         '-fno-ipa-ra -fno-ipa-icf -fno-ipa-cp -fno-ipa-sra -fno-ipa-pure-const -fno-ipa-modref -fno-inline '
+         '-fno-toplevel-reorder -fno-reorder-functions -fno-delete-null-pointer-checks '
+         '-fno-shrink-wrap '
+         '-ffunction-sections -fdata-sections -fno-jump-tables -fno-merge-constants -fno-common -fno-ident -w').split()
+HEAD = re.compile(r'^(?!\s)(?P<head>.*?\b(?P<name>\w+)\((?P<params>.*)\)) \{ RA_ENTER\("(?P=name)"\);')
+
+# The program's own memory is what the machine code read and wrote, access for access: a device's
+# register, or a flag an interrupt sets, is read as often as it was.
+CONSOLE = '''#ifndef RA_CONSOLE_H
+#define RA_CONSOLE_H
+#define inline __inline__ __attribute__((always_inline))
+#include "../runtime/rhipper.h"
+typedef ra_u128 __attribute__((aligned(16))) ra_al_u128;
+typedef float ra_al_float;
+#undef RA_U8
+#undef RA_U16
+#undef RA_U32
+#undef RA_U64
+#undef RA_F32
+#define RA_U8(a) (*(volatile uint8_t *)(uintptr_t)(a))
+#define RA_U16(a) (*(volatile uint16_t *)(uintptr_t)(a))
+#define RA_U32(a) (*(volatile uint32_t *)(uintptr_t)(a))
+#define RA_U64(a) (*(volatile uint64_t *)(uintptr_t)(a))
+#define RA_F32(a) (*(volatile float *)(uintptr_t)(a))
+// A quadword goes in one access, as a device's queue takes it.
+#define RA_AT(a) ((void *)(uintptr_t)(a))
+// The program's `$gp`, which the small data is reached from.
+register uint8_t *ra_gp __asm__("$28");
+// A register nothing set, with what it has.
+#undef RA_ANY
+#undef RA_ANYF
+// Each is another one: of two alike the compiler makes one value, and moves it to both places.
+#define RA_ANY(type) ({ type any; __asm__("# any %1" : "=r"(any) : "i"(__COUNTER__)); any; })
+#define RA_ANYF(type) ({ type any; __asm__("# any %1" : "=f"(any) : "i"(__COUNTER__)); any; })
+// The only trap the C has left is the machine code's own `break`.
+#define ra_trap(at, code) __asm__ volatile("break")
+__attribute__((always_inline)) static inline ra_u128 ra_lq(void *at) {
+    uint64_t low, high;
+    __asm__ volatile("lq %0, 0(%2)\\n\\tpcpyud %1, %0, $0" : "=&r"(low), "=r"(high) : "r"(at) : "memory");
+    return (ra_u128)high << 64 | low;
+}
+__attribute__((always_inline)) static inline void ra_sq(void *at, ra_u128 value) {
+    uint64_t both;
+    __asm__ volatile("pcpyld %0, %1, %2\\n\\tsq %0, 0(%3)"
+                     : "=&r"(both) : "r"((uint64_t)(value >> 64)), "r"((uint64_t)value), "r"(at) : "memory");
+}
+// One instruction, by its word, on the system registers, the caches or the first vector unit; what
+// it reads or writes of the general registers is moved to $2.
+#define RA_WORD(w) __attribute__((always_inline)) static inline
+RA_WORD() void ra_r5900_run(uint32_t w) { __asm__ volatile(".word %0\\n\\tsync.p" : : "i"(w) : "memory"); }
+RA_WORD() void ra_r5900_in(uint32_t w, uint64_t v) {
+    register uint64_t r __asm__("$2") = v;
+    __asm__ volatile(".word %0\\n\\tsync.p" : : "i"((w & ~0x1f0000u) | 0x20000u), "r"(r) : "memory");
+}
+RA_WORD() void ra_r5900_in_quad(uint32_t w, uint64_t low, uint64_t high) {
+    register uint64_t r __asm__("$2") = low;
+    __asm__ volatile("pcpyld $2, %2, $2\\n\\t.word %1" : "+r"(r) : "i"((w & ~0x1f0000u) | 0x20000u), "r"(high) : "memory");
+}
+RA_WORD() uint64_t ra_r5900_out(uint32_t w) {
+    register uint64_t r __asm__("$2");
+    __asm__ volatile(".word %1" : "=r"(r) : "i"((w & ~0x1f0000u) | 0x20000u) : "memory");
+    return r;
+}
+RA_WORD() uint64_t ra_r5900_out_high(uint32_t w) {
+    register uint64_t r __asm__("$2");
+    __asm__ volatile(".word %1\\n\\tpcpyud $2, $2, $0" : "=r"(r) : "i"((w & ~0x1f0000u) | 0x20000u) : "memory");
+    return r;
+}
+RA_WORD() void ra_r5900_at(uint32_t w, uint32_t at) {
+    register uint32_t r __asm__("$2") = at;
+    __asm__ volatile(".word %0" : : "i"((w & ~0x3e0ffffu) | 0x400000u), "r"(r) : "memory");
+}
+__attribute__((always_inline)) static inline uint64_t ra_r5900_syscall(uint32_t w, uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    register uint64_t n __asm__("$3") = number, answer __asm__("$2");
+    register uint64_t r0 __asm__("$4") = a0, r1 __asm__("$5") = a1, r2 __asm__("$6") = a2, r3 __asm__("$7") = a3, r4 __asm__("$8") = a4;
+    __asm__ volatile("syscall" : "=r"(answer), "+r"(n), "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4) : : "$1", "$9",
+                     "$10", "$11", "$12", "$13", "$14", "$15", "$24", "$25", "hi", "lo", "memory");
+    return answer;
+}
+// The processor's own arithmetic on single floats, which the C names by their bits.
+#define ra_f32_ftz_add ra_fpu_add
+#define ra_f32_ftz_sub ra_fpu_sub
+#define ra_f32_ftz_mul ra_fpu_mul
+#define ra_f32_ftz_div ra_fpu_div
+#define ra_f32_ftz_sqrt ra_fpu_sqrt
+#define ra_f32_ftz_cvt_s_w ra_fpu_cvt_s_w
+#define ra_f32_ftz_cvt_w_s ra_fpu_cvt_w_s
+#define RA_FLOAT(name, op) __attribute__((always_inline)) static inline uint32_t ra_fpu_##name(uint32_t a, uint32_t b) { \\
+    union { uint32_t w; float f; } x = { .w = a }, y = { .w = b }, z; \\
+    __asm__(op " %0, %1, %2" : "=f"(z.f) : "f"(x.f), "f"(y.f)); \\
+    return z.w; \\
+}
+RA_FLOAT(add, "add.s")
+RA_FLOAT(sub, "sub.s")
+RA_FLOAT(mul, "mul.s")
+RA_FLOAT(div, "div.s")
+#define RA_FLOAT1(name, op) __attribute__((always_inline)) static inline uint32_t ra_fpu_##name(uint32_t a) { \\
+    union { uint32_t w; float f; } x = { .w = a }, z; \\
+    __asm__(op " %0, %1" : "=f"(z.f) : "f"(x.f)); \\
+    return z.w; \\
+}
+RA_FLOAT1(sqrt, "sqrt.s")
+RA_FLOAT1(cvt_s_w, "cvt.s.w")
+RA_FLOAT1(cvt_w_s, "cvt.w.s")
+RA_BITCAST(u128_v16u8, ra_u128, ra_v16u8)
+RA_BITCAST(v16u8_u128, ra_v16u8, ra_u128)
+RA_BITCAST(u128_v8u16, ra_u128, ra_v8u16)
+RA_BITCAST(v8u16_u128, ra_v8u16, ra_u128)
+#endif
+'''
+
+
+def here(path):
+    """A path as the compiler sees it."""
+    path = os.path.abspath(path).replace('\\', '/')
+    return f'/mnt/{path[0].lower()}{path[2:]}' if DISTRO and path[1] == ':' else path
+
+
+def run(tool, *args, cwd):
+    command = [PREFIX + tool, *args]
+    if DISTRO:
+        command = ['wsl', '-d', DISTRO, '--cd', here(cwd), '--', *command]
+    return subprocess.run(command, capture_output=True, text=True, errors='replace', cwd=cwd,
+                          env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
+
+
+class Elf:
+    """The program's file: where its bytes are, and where memory is."""
+
+    def __init__(self, data):
+        self.data = bytearray(data)
+        at, size, count = struct.unpack_from('<I', data, 28)[0], *struct.unpack_from('<HH', data, 42)
+        self.segments = [p for p in (struct.unpack_from('<8I', data, at + n * size) for n in range(count)) if p[0] == 1]
+        self.sections, self.sizes, self.gp = {}, {}, 0
+        at, (size, count, names) = struct.unpack_from('<I', data, 32)[0], struct.unpack_from('<HHH', data, 46)
+        if at and count:
+            heads = [struct.unpack_from('<10I', data, at + n * size) for n in range(count)]
+            text = heads[names][4]
+            for h in heads:
+                if h[3]:
+                    name = data[text + h[0]:data.index(b'\0', text + h[0])].decode()
+                    name = re.sub(r'\W', '_', name.lstrip('.'))
+                    self.sections[name], self.sizes[name] = h[3], h[5]
+                    if h[1] == 0x70000006:  # .reginfo, whose last word is $gp
+                        self.gp, = struct.unpack_from('<I', data, h[4] + 20)
+
+    def offset(self, at):
+        for _, offset, start, _, size, *_ in self.segments:
+            if start <= at < start + size:
+                return offset + at - start
+        return None
+
+    def read(self, at, size):
+        o = self.offset(at)
+        return bytes(self.data[o:o + size])
+
+    def write(self, at, data):
+        o = self.offset(at)
+        self.data[o:o + len(data)] = data
+
+
+def sources(directory):
+    """The functions of the emitted files: name -> its file, its lines and its parameters."""
+    found, files = {}, {}
+    for file in sorted(f for f in os.listdir(directory) if re.fullmatch(r'program(_\d+)?\.c', f)):
+        with open(os.path.join(directory, file), encoding='utf-8') as f:
+            lines = files[file] = f.read().split('\n')
+        n = 0
+        while n < len(lines):
+            m = HEAD.match(lines[n])
+            if m:
+                end = next(k for k in range(n, len(lines)) if lines[k] == '}')
+                found[m['name']] = file, n, end, m['params']
+                n = end
+            n += 1
+    return found, files
+
+
+def upper_halves(body, params):
+    """A function's body without the reads of the upper halves of registers that nothing gave it:
+    `state` + 5 + n is that of `$n`, and only an argument's can hold something. What is there is
+    whatever was, which a program stores beside a value and never looks at. The lines stay as many."""
+    text = '\n'.join(body)
+    if not re.search(r'\bstate\b', text):
+        return body
+    at = {m[2]: int(m[3]) for m in re.finditer(r'\b(uint8_t \*)(\w+) = state \+ (\d+);', text)}
+    now = re.sub(r'\buint8_t \*\w+ = state \+ \d+;', ';', text)
+    for name, n in at.items():
+        now = re.sub(rf'\b{name}\b', f'state + {n}', now)
+    arguments = 0 if params == 'void' else params.count(',') + 1
+    reads = [int(n) - 5 for n in re.findall(r'RA_U64\(state \+ (\d+)\)', now)]
+    if re.search(r'RA_U64\(state \+ \d+\) = ', now) or any(4 <= n < 4 + arguments for n in reads):
+        return body
+    now = re.sub(r'RA_U64\(state \+ \d+\)', 'RA_ANY(uint64_t)', now)
+    return body if re.search(r'\bstate\b', now) else now.split('\n')
+
+
+def machine(platform):
+    """The program's calls on the kernel and on the devices, as the console does them."""
+    out = []
+    kept = ', '.join(f'"${n}"' for n in (1, *range(4, 16), 24, 25)), ', '.join(f'"$f{n}"' for n in range(20))
+    for m in re.finditer(r'^(\w+) (ra_\w+)\(([^)]*)\);(?: // syscall (-?\d+))?$', platform, re.M):
+        result, name, params, number = m.groups()
+        if name.startswith(('ra_r5900_', 'ra_f32_ftz_')):
+            continue
+        count = 0 if params == 'void' else params.count(',') + 1
+        body = f'__attribute__((always_inline)) static inline {result} {name}({params}) {{ '
+        if number:
+            body += f'register int64_t number __asm__("$3") = {number}; register uint64_t answer __asm__("$2"); '
+            body += ''.join(f'register uint64_t r{n} __asm__("${n + 4}") = a{n}; ' for n in range(count))
+            outputs = ', '.join(['"=r"(answer)', '"+r"(number)', *(f'"+r"(r{n})' for n in range(count))])
+            taken = {f'"${n + 4}"' for n in range(count)}
+            clobbers = ', '.join([*(r for r in kept[0].split(', ') if r not in taken), kept[1], '"hi"', '"lo"', '"memory"'])
+            body += f'__asm__ volatile("syscall" : {outputs} : : {clobbers}); '
+            body += '' if result == 'void' else 'return answer; '
+        else:
+            bits = re.search(r'\d+$', name)[0]
+            place = f'*(volatile uint{bits}_t *)(uintptr_t)(uint32_t)a0'
+            body += f'{place} = a1; ' if '_write' in name else f'return {place}; '
+        out.append(body + '}')
+    return '\n'.join(out) + '\n'
+
+
+def strings(line, elf):
+    """A line's string literals as the addresses the program has the same text at."""
+    if '"' not in line or line.lstrip().startswith(('#', '//')):
+        return line
+
+    def at(m):
+        try:
+            text = m[1].encode('latin-1').decode('unicode_escape').encode('latin-1') + b'\0'
+        except UnicodeError:
+            return m[0]
+        for _, offset, address, _, size, *_ in elf.segments:
+            found = elf.data.find(text, offset, offset + size)
+            if found >= 0:
+                return f'((uint8_t *){address + found - offset:#x}u)'
+        return m[0]
+    return re.sub(r'(?<![\w"])"((?:[^"\\]|\\.)*)"(?!\s*")', at, line)
+
+
+def waits(text):
+    """A loop that does nothing but count is a wait, which the compiler would take out."""
+    return re.sub(r'^( *do \{\n)((?: *\w+ = [\w +-]+;\n)+)(?= *\} while )', r'\1__asm__ volatile("");\n\2', text, flags=re.M)
+
+
+def frames(assembly):
+    """The compiler's assembly with every frame a multiple of 16 bytes, which the program's own
+    functions count on when they keep a quadword on the stack and this compiler does not know of."""
+    out, at = [], 0
+    for m in re.finditer(r'^\t\.ent\t(\w+)$.*?^\t\.end\t\1$', assembly, re.M | re.S):
+        out += [assembly[at:m.start()], frame(m[1], m[0])]
+        at = m.end()
+    return ''.join(out) + assembly[at:]
+
+
+def frame(name, body):
+    """One function's part of it. The program's own frame in the C (`own_frame`) is moved to a
+    multiple of 16 as well, which spares the code that would round its address up."""
+    m = re.search(r'^\s*\.frame\s+(\$\w+),(\d+),.*\bargs= (\d+)', body, re.M)
+    register, size, args = m[1], int(m[2]), int(m[3])
+    places = re.findall(r'^\s*# frame (.*)$', body, re.M)
+    own = [re.fullmatch(r'(?:(\d+)|%lo\(\w+\))?\(\$sp\)', p) for p in places]
+    if register != '$sp' or any(o is None for o in own):
+        raise SystemExit(f'{name}: a frame that is not at the stack pointer: {register} {places}')
+    # What the function hands its callees stays at the stack pointer; the rest goes up by `shift`,
+    # and what its caller left it, above the frame, by `pad` more.
+    shift = 8 if own and int(own[0][1] or 0) % 16 else 0
+    pad = -(size + shift) % 16
+    if not shift and not pad:
+        return body
+    moved = lambda n: n + (shift if n >= args else 0) + (pad if n >= size else 0)
+    out = []
+    for line in body.split('\n'):
+        if m := re.match(r'(\s*d?addiu\s+\$sp,\$sp,)(-?\d+)$', line):
+            if abs(int(m[2])) != size:
+                raise SystemExit(f'{name}: a stack pointer that moves by part of its frame: {line.strip()}')
+            line = m[1] + str(int(m[2]) + (shift + pad) * (1 if int(m[2]) > 0 else -1))
+        elif re.match(r'\s*(?!s[wd]\s)\w+\s+\$sp,', line) or (shift and re.match(r'\s*s[wd]\s+\$sp,', line)):
+            raise SystemExit(f'{name}: a stack pointer that is used another way: {line.strip()}')
+        elif m := re.match(r'(\s*)move\s+(\$\w+),\$sp$', line):
+            if moved(0):
+                line = f'{m[1]}addiu\t{m[2]},$sp,{moved(0)}'
+        elif '$sp' in line and not line.lstrip().startswith(('.', '#')):
+            now = re.sub(r'^(\s*\w+\s+\$\w+,)(\d+)(\(\$sp\))', lambda m: m[1] + str(moved(int(m[2]))) + m[3], line)
+            now = re.sub(r'^(\s*d?addiu\s+\$\w+,\$sp,)(\d+)$', lambda m: m[1] + str(moved(int(m[2]))), now)
+            if now == line and not re.match(r'\s*(\w+\s+\$\w+,(\d+\(\$sp\)|\$sp,\d+)|s[wd]\s+\$sp,.*)$', line):
+                raise SystemExit(f'{name}: a use of the stack that is not known: {line.strip()}')
+            line = now
+        out.append(line)
+    return '\n'.join(out)
+
+
+def own_frame(text):
+    """The program's own frame in the C, named to `frame` where the compiler puts it."""
+    return re.sub(r'^    uint8_t frame_mem\[(\d+)\] RA_ALIGNED\(16\);\n    uint8_t \*frame = \(uint8_t \*\)&frame_mem;$',
+                  r'    _Alignas(8) uint8_t frame_mem[\1]; __asm__ volatile("# frame %0" : : "m"(frame_mem));\n'
+                  r'    uint8_t *const frame = frame_mem;', text, flags=re.M)
+
+
+def quadwords(line):
+    """A line's accesses of a quadword of the program's memory, by the instructions for one."""
+    line = re.sub(r'^(\s*)\*\(ra_ua_u128 \*\)\((.*)\) = (.*);$', r'\1ra_sq(RA_AT(\2), \3);', line)
+    at = 0
+    while (at := line.find('*(ra_ua_u128 *)(', at)) >= 0:
+        start = at + len('*(ra_ua_u128 *)')
+        depth, end = 0, start
+        while True:
+            depth += {'(': 1, ')': -1}.get(line[end], 0)
+            end += 1
+            if not depth:
+                break
+        line = f'{line[:at]}ra_lq(RA_AT{line[start:end]}){line[end:]}'
+    return line
+
+
+def volatile(text):
+    """The structures of the program's memory with volatile members, so that they are read as they were."""
+    out, inside = [], False
+    for line in text.split('\n'):
+        if re.match(r'^(RA_PACKED_BEGIN )?(struct|union) \w+ \{', line):
+            inside = 'State' not in line
+        elif line.startswith('}'):
+            inside = False
+            line = line.replace('RA_PACKED_END', '__attribute__((packed, aligned(16)))')
+        elif inside and re.match(r'^\s+(u?int\d+_t|float|struct|union|void|ra_\w+)\b', line):
+            line = re.sub(r'^(\s+)', r'\1volatile ', line)
+        out.append(line)
+    return '\n'.join(out)
+
+
+def sections(directory, name):
+    """The sections of an object: name -> size, and what each refers to."""
+    sizes, refs, of = {}, collections.defaultdict(set), None
+    for line in run('objdump', '-h', name, cwd=directory).stdout.split('\n'):
+        m = re.match(r'\s*\d+ (\S+)\s+([0-9a-f]{8}) ', line)
+        if m:
+            sizes[m[1]] = int(m[2], 16)
+    # A constant's own label (`.LC3`) is its section's.
+    label = {}
+    for line in run('objdump', '-t', '--special-syms', name, cwd=directory).stdout.split('\n'):
+        m = re.match(r'[0-9a-f]+ .{7} (\S+)\t[0-9a-f]+ (\.L\S+)$', line)
+        if m:
+            label[m[2]] = m[1]
+    for line in run('objdump', '-r', name, cwd=directory).stdout.split('\n'):
+        m = re.match(r'RELOCATION RECORDS FOR \[(\S+)\]', line)
+        if m:
+            of = m[1]
+        elif of and (m := re.match(r'[0-9a-f]+ R_\w+\s+(\S+?)([-+]0x[0-9a-f]+)?$', line)):
+            refs[of].add(label.get(m[1], m[1]))
+    return sizes, refs
+
+
+def targets(elf, at, size):
+    """Where the branches and jumps of machine code go."""
+    code = elf.read(at, size)
+    for n in range(0, len(code) - 3, 4):
+        w, = struct.unpack_from('<I', code, n)
+        op = w >> 26
+        if op in (2, 3):
+            yield (at + n) & 0xf0000000 | (w & 0x3ffffff) << 2
+        elif op in (4, 5, 6, 7, 20, 21, 22, 23) or op == 1 and (w >> 16 & 31) in (0, 1, 2, 3, 16, 17, 18, 19) \
+                or op in (16, 17, 18) and (w >> 21 & 31) == 8:
+            yield at + n + 4 + ((w & 0xffff ^ 0x8000) - 0x8000) * 4
+
+
+def breaks(body):
+    """Whether what the lift has no more of a function for is its own `break` instructions."""
+    traps = re.findall(r'\bra_(unsupported|trap)\(\w+, (\w+)\)', '\n'.join(body))
+    return bool(traps) and all(kind == 'trap' and code == '1ull' for kind, code in traps)
+
+
+def build(directory, path, out, only=None):
+    with open(path, 'rb') as f:
+        elf = Elf(f.read())
+    if only:
+        with open(only, encoding='utf-8') as f:
+            only = set(f.read().split())
+    with open(os.path.join(directory, 'functions.json'), encoding='utf-8') as f:
+        functions = {f['name']: f for f in json.load(f)}
+    found, files = sources(directory)
+    work = os.path.join(directory, 'console')
+    os.makedirs(work, exist_ok=True)
+    kept = {}
+    for name, f in functions.items():
+        if name not in found:
+            kept[name] = 'it was not written'
+        elif f['status'] != 'lifted' and not breaks(files[found[name][0]][found[name][1] + 1:found[name][2]]):
+            kept[name] = 'the lift does not cover it'
+        elif only is not None and name not in only:
+            kept[name] = 'it was not asked for'
+        elif any(w >> 26 in (9, 25) and w >> 16 & 31 == 28 or w >> 26 == 0 and w >> 11 & 31 == 28 and w & 63 > 7
+                 for w, in struct.iter_unpack('<I', elf.read(int(f['addr'], 16), f['size'] & ~3))):
+            kept[name] = 'it sets $gp'
+    # A function that still names the machine's state takes or leaves something in the upper half of a
+    # register, which C has no way to say: it stays, and so does who calls it and whom it calls.
+    calls, quad = {}, set()
+    for name, (file, start, end, params) in found.items():
+        lines = files[file]
+        lines[start + 1:end] = upper_halves(lines[start + 1:end], params)
+        body = '\n'.join(lines[start + 1:end])
+        calls[name] = {c for c in re.findall(r'\b([A-Za-z_]\w*)\(', body) if c in found}
+        if re.search(r'\bstate\b', body):
+            quad.add(name)
+    for name in quad:
+        kept.setdefault(name, 'it takes or leaves a quadword in a register')
+        file, start, end, _ = found[name]
+        if not re.search(r'\bstate\b.* = ', '\n'.join(re.sub(r'^\s*[\w ]+\*?\w+ = ', '', line) for line in files[file][start + 1:end])):
+            continue  # It only looks at what is there, which is nothing anyone gave it.
+        for other in calls[name] | {n for n, c in calls.items() if name in c}:
+            kept.setdefault(other, 'it may pass a quadword in a register')
+
+    platform = ''
+    if os.path.exists(os.path.join(directory, 'platform.h')):
+        with open(os.path.join(directory, 'platform.h'), encoding='utf-8') as f:
+            platform = f.read()
+    with open(os.path.join(work, 'platform.h'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write('#pragma once\n#include "console.h"\n' + machine(platform))
+    if os.path.exists(os.path.join(directory, 'program.h')):
+        with open(os.path.join(directory, 'program.h'), encoding='utf-8') as f:
+            text = f.read()
+        text = re.sub(r'^\w[\w ]*\bra_(?:ee|[a-z0-9]+_(?:read|write)\d+)\w*\(.*\);\n', '', text, flags=re.M)
+        with open(os.path.join(work, 'program.h'), 'w', encoding='utf-8', newline='\n') as f:
+            text = text.replace('static inline ', '__attribute__((always_inline)) static inline ')
+            f.write(volatile(text).replace('"rhipper.h"', '"platform.h"').replace('"runtime/rhipper.h"', '"platform.h"'))
+    with open(os.path.join(work, 'console.h'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write(CONSOLE)
+
+    def small(m):
+        """A section of small data, all of it within reach of `$gp`, by its distance from it."""
+        start, size = elf.sections.get(m[2][4:]), elf.sizes.get(m[2][4:])
+        if not elf.gp or start is None or not elf.gp - 0x8000 <= start <= start + size <= elf.gp + 0x7ff0:
+            return m[0]
+        return f'#define {m[2]} (*(struct {m[1]} *)(ra_gp + ({start - elf.gp})))'
+
+    def write(file):
+        lines = list(files[file])
+        for name, (its, start, end, _) in found.items():
+            if its == file and name in kept:
+                lines[start] = f'{HEAD.match(lines[start])["head"]}; // {kept[name]}'
+                lines[start + 1:end + 1] = [''] * (end - start)
+        text = own_frame(waits(volatile('\n'.join(quadwords(strings(line, elf)) for line in lines))))
+        # Its own declarations of what the header above defines go.
+        text = re.sub(r'^\w[\w ]*\bra_(?:ee|[a-z0-9]+_(?:read|write)\d+)\w*\(.*\);$', '', text, flags=re.M)
+        text = re.sub(r'^extern struct (\w+_t) (sec_\w+);$', small, text, flags=re.M)
+        with open(os.path.join(work, file), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text.replace('"rhipper.h"', '"platform.h"').replace('"runtime/rhipper.h"', '"platform.h"'))
+
+    def compile_all(which):
+        for file in which:
+            write(file)
+        errors = dict(gcc(which, ['-I.', '-I..', '-S'], '', '.s'))
+        for file in which:
+            if ': error: ' not in errors[file] and os.path.exists(os.path.join(work, file + '.s')):
+                with open(os.path.join(work, file + '.s'), encoding='utf-8') as f:
+                    text = frames(f.read())
+                with open(os.path.join(work, file + '.s'), 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(text)
+        good = [file for file in which if ': error: ' not in errors[file]]
+        for file, more in gcc(good, ['-c'], '.s', '.o'):
+            errors[file] += more
+        return [(file, errors[file]) for file in which]
+
+    def gcc(which, how, source, result):
+        jobs = []
+        for file in which:
+            command = [PREFIX + 'gcc', '-Os', *FLAGS, *how, file + source, '-o', file + result]
+            if DISTRO:
+                command = ['wsl', '-d', DISTRO, '--cd', here(work), '--', *command]
+            jobs.append((file, subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=work,
+                                                env={**os.environ, 'MSYS_NO_PATHCONV': '1'})))
+            if len(jobs) % 8 == 0:
+                jobs[-8][1].wait()
+        return [(file, job.communicate()[1].decode('utf-8', 'replace')) for file, job in jobs]
+
+    todo = sorted(files)
+    for _ in range(12):
+        again = []
+        for file, errors in compile_all(todo):
+            places = sorted((start, name) for name, (its, start, _, _) in found.items() if its == file)
+            wrong = False
+            for m in re.finditer(r'^(\S+?):(\d+):\d+: error: (.*)$', errors, re.M):
+                n = bisect.bisect(places, (int(m[2]) - 1, '\x7f')) - 1
+                if m[1] != file or n < 0:
+                    raise SystemExit(f'{file}: {m[0][:300]}')
+                if places[n][1] not in kept:
+                    kept[places[n][1]] = f'it does not compile: {m[3][:100]}'
+                    wrong = True
+            if wrong:
+                again.append(file)
+            elif 'error' in errors:
+                raise SystemExit(f'{file}: {errors[:600]}')
+        todo = again
+        if not todo:
+            break
+    else:
+        raise SystemExit('the sources never compile')
+
+    # What each function needs of its own object, and of the others.
+    size, refs, where = {}, {}, {}
+    for file in files:
+        sizes, its = sections(work, file + '.o')
+        for section, n in sizes.items():
+            key = section if section.startswith('.text.') else f'{file}{section}'
+            if n and section.split('.')[1] in ('text', 'rodata', 'data', 'sdata', 'bss', 'sbss'):
+                size[key], refs[key], where[key] = n, set(), (file, section)
+                for symbol in its.get(section, ()):
+                    refs[key].add(f'{file}{symbol}' if symbol.startswith('.') and not symbol.startswith('.text.') else symbol)
+    made = {k[6:] for k in size if k.startswith('.text.')}
+    address = {name: int(f['addr'], 16) for name, f in functions.items()}
+    base = {}
+    for name in set(re.findall(r'\bsec_\w+', ' '.join(s for r in refs.values() for s in r))):
+        if name[4:] in elf.sections:
+            base[name] = elf.sections[name[4:]]
+    base_of = lambda s: s in base or s in address
+
+    def closure(name, seen):
+        """The sections a function brings with it, or None if one needs what the console has not."""
+        key = f'.text.{name}'
+        if key in seen:
+            return seen
+        seen.add(key)
+        for s in refs[key]:
+            s = s[6:] if s.startswith('.text.') else s
+            if s in size:
+                if '.bss' in s or '.data' in s or '.sdata' in s or '.sbss' in s:
+                    raise KeyError(f'it has data of its own ({s})')
+                seen.add(s)
+                if refs[s]:
+                    raise KeyError(f'it has a table of addresses ({s})')
+            elif s in address or s in base:
+                pass
+            elif s in made:
+                closure(s, seen)
+            else:
+                raise KeyError(f'it needs {s}')
+        return seen
+
+    needs = {}
+    for name in sorted(made & set(address)):
+        try:
+            needs[name] = closure(name, set())
+        except KeyError as why:
+            kept[name] = why.args[0]
+
+    # The room a function leaves: its own bytes up to the next function, unless something that
+    # stays, or a word of the program's data, goes into the middle of them.
+    starts = sorted(address.values())
+    room = {}
+    for name in needs:
+        at = address[name]
+        after = bisect.bisect(starts, at)
+        end = at + functions[name]['size']
+        room[name] = min(end, starts[after]) - at if after < len(starts) else end - at
+    into = set()
+    for name, f in functions.items():
+        inner = set(targets(elf, address[name], f['size']))
+        into |= {t for t in inner if not address[name] <= t < address[name] + f['size']} if name in needs else inner
+    code = [(address[n], address[n] + functions[n]['size']) for n in functions]
+    first, last = min(a for a, _ in code), max(b for _, b in code)
+    covered = sorted(code)
+    for _, offset, start, _, length, *_ in elf.segments:
+        words = struct.unpack_from(f'<{length // 4}I', elf.data, offset)
+        for n, w in enumerate(words):
+            if first <= w < last and not w % 4:
+                at = start + n * 4
+                k = bisect.bisect(covered, (at, 1 << 40)) - 1
+                if not (k >= 0 and covered[k][0] <= at < covered[k][1]):
+                    into.add(w)
+    into = sorted(into)
+    for name in list(needs):
+        at = address[name]
+        k = bisect.bisect_right(into, at)
+        if room[name] < 8 or k < len(into) and into[k] < at + room[name]:
+            kept[name] = 'something goes into the middle of it'
+            del needs[name]
+
+    # In their own places first; the rest where there is room, the largest first.
+    align = lambda n, by: (n + by - 1) // by * by
+
+    def place():
+        """Where every piece goes, or the function that has to stay for want of room."""
+        placed, free, moved = {}, [], set()
+        for name in needs:
+            key, at = f'.text.{name}', address[name]
+            if size[key] <= room[name]:
+                placed[key] = at
+                free.append([align(at + size[key], 8), at + room[name]])
+            else:
+                moved.add(name)
+                free.append([align(at + 8, 8), at + room[name]])
+
+        def put(key, by):
+            fits = (r for r in free if align(r[0], by) + size[key] <= r[1])
+            best = min(fits, key=lambda r: r[1] - r[0], default=None)
+            if best is None:
+                return False
+            placed[key] = align(best[0], by)
+            best[0] = align(placed[key] + size[key], 8)
+            return True
+
+        for name in sorted(needs, key=lambda n: -size[f'.text.{n}']):
+            its = [k for k in needs[name] if k[6:] not in address]
+            for key in [*sorted(its, key=lambda k: -size[k]), f'.text.{name}']:
+                if key not in placed and not put(key, 8 if key.startswith('.text.') else 16):
+                    # The one that takes the most over its own place makes the most room by staying.
+                    over = [n for n in moved if size[f'.text.{n}'] >= size[key]]
+                    return None, max(over, key=lambda n: size[f'.text.{n}'] - room[n], default=name)
+        return placed, None
+
+    while True:
+        placed, name = place()
+        if name is None:
+            break
+        # The room of one that stays goes with it, so all of them are placed again.
+        kept[name] = 'there is no room for it'
+        del needs[name]
+
+    script = ['OUTPUT_FORMAT("elf32-littlemips") ENTRY(_start) _start = 0;']
+    script += [f'{name} = {at:#x};' for name, at in sorted(base.items())]
+    script += [f'{name} = {at:#x};' for name, at in sorted(address.items()) if f'.text.{name}' not in placed]
+    script.append('SECTIONS {')
+    for key, at in sorted(placed.items(), key=lambda p: p[1]):
+        file, section = where[key]
+        script.append(f'  .p{at:x} {at:#x} : SUBALIGN(4) {{ {file}.o({section}) }}')
+    script.append('  /DISCARD/ : { *(*) }\n}')
+    with open(os.path.join(work, 'link.ld'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write('\n'.join(script) + '\n')
+    done = run('ld', '-T', 'link.ld', '-o', 'linked.elf', *(f'{f}.o' for f in sorted(files)), cwd=work)
+    if done.returncode:
+        raise SystemExit(done.stderr[:2000])
+    with open(os.path.join(work, 'linked.elf'), 'rb') as f:
+        linked = f.read()
+    at, (each, count, _) = struct.unpack_from('<I', linked, 32)[0], struct.unpack_from('<HHH', linked, 46)
+    spans = []
+    for n in range(count):
+        head = struct.unpack_from('<10I', linked, at + n * each)
+        if head[1] == 1 and head[2] & 2 and head[5]:
+            spans.append((head[3], linked[head[4]:head[4] + head[5]]))
+    if len(spans) != len(placed):
+        raise SystemExit(f'{len(placed)} pieces were placed and {len(spans)} linked')
+    for name in needs:
+        elf.write(address[name], struct.pack('<I', 0xd) * (room[name] // 4))
+    for name in needs:
+        now = placed[f'.text.{name}']
+        if now != address[name]:
+            elf.write(address[name], struct.pack('<II', 2 << 26 | now >> 2 & 0x3ffffff, 0))
+    for at, data in sorted(spans):
+        elf.write(at, data)
+    with open(out, 'wb') as f:
+        f.write(elf.data)
+
+    report = {name: {'at': f['addr'], 'size': f['size'], 'c': name in needs,
+                     'new': size.get(f'.text.{name}'), 'moved': name in needs and placed[f'.text.{name}'] != address[name],
+                     **({} if name in needs else {'why': kept.get(name, 'it was left out')})}
+              for name, f in functions.items()}
+    with open(os.path.join(directory, 'report.json'), 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(report, f, indent=1)
+    total = sum(f['size'] for f in functions.values())
+    bytes_of = sum(functions[n]['size'] for n in needs)
+    print(f'{len(needs)} of {len(functions)} functions are C, {bytes_of} of {total} bytes ({100 * bytes_of // total}%); '
+          f'{sum(r["moved"] for r in report.values())} moved')
+    for why, n in collections.Counter(re.sub(r'\bF_\w+|\bra_\w+|\(.*\)|:.*', 'X', r['why']) for r in report.values() if 'why' in r).most_common():
+        print(f'  {n} stay: {why}')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) in (5, 6) and sys.argv[1] == 'build':
+        build(*sys.argv[2:])
+    else:
+        raise SystemExit(__doc__)

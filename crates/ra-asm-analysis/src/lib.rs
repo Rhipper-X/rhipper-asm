@@ -270,9 +270,37 @@ pub fn analyze(image: &Image) -> Analysis<'_> {
 /// [`analyze`] with the `facts` of a traced run: a target an indirect call reached is a function,
 /// and the call resolves to the functions it reached.
 pub fn analyze_with<'a>(image: &'a Image, facts: &Facts) -> Analysis<'a> {
+    analyze_without(image, facts, HashSet::new())
+}
+
+/// The starts that are only the cases of a switch: named by the entries of a table some function's
+/// jump reads, and by no call.
+fn cases_only(state: &State<'_>) -> Vec<u64> {
+    let mut slots = HashSet::new();
+    for block in state.functions.values().flat_map(|f| &f.blocks) {
+        if let Terminator::Switch { table, cases, .. } = &block.terminator {
+            slots.extend(cases.iter().map(|(n, _)| table.wrapping_add(4 * n)));
+        }
+    }
+    let of_a_switch = |va: &u64| {
+        state.origins.get(va).is_some_and(|origins| {
+            origins.iter().any(|o| matches!(o, Origin::Pointer(slot) if slots.contains(slot)))
+                && origins.iter().all(|o| match o {
+                    Origin::Pointer(slot) => slots.contains(slot),
+                    Origin::TailCall(_) => true,
+                    _ => false,
+                })
+        })
+    };
+    state.functions.keys().copied().filter(of_a_switch).collect()
+}
+
+/// [`analyze_with`], where no address of `rejected` starts a function by a pointer alone.
+fn analyze_without<'a>(image: &'a Image, facts: &Facts, rejected: HashSet<u64>) -> Analysis<'a> {
     let arch = arch_of(image);
     let cxx_frames: BTreeMap<u64, CxxFrame> = ra_asm_pe::exception::cxx_frames(image).into_iter().map(|f| (f.entry.begin, f)).collect();
     let mut state = State::new(image, arch.as_ref(), &cxx_frames);
+    state.rejected.clone_from(&rejected);
 
     // The RTTI read is Microsoft's; a toolset of the Itanium ABI lays its classes out otherwise.
     let toolset = Toolset::of(image);
@@ -375,14 +403,41 @@ pub fn analyze_with<'a>(image: &'a Image, facts: &Facts) -> Analysis<'a> {
         state.run();
     }
 
-    // Pointers in data: a function only a pointer reaches, such as a callback in a table.
-    for (va, origin) in pointer_seeds(image) {
-        if state.cover.covered(va) || state.functions.contains_key(&va) {
-            continue;
+    // A PlayStation 2 program hands out most callbacks by an address its code builds in two halves,
+    // and nothing tells the pointers of its data from the entries of its jump tables: the
+    // functions the code names come first, then the ones that take a frame, so that a switch is
+    // read before an entry of its table can cut its function.
+    if image.platform() == Some("ps2") {
+        let framed = |va: u64| image.u32(va).is_ok_and(|w| matches!(w >> 16, 0x27bd | 0x67bd) && w & 0x8000 != 0);
+        for _ in 0..4 {
+            let mut seeds = mips_pair_seeds(image, &state.functions, &state.cover);
+            seeds.retain(|(va, _)| framed(*va));
+            if seeds.is_empty() {
+                break;
+            }
+            for (va, origin) in seeds {
+                state.seed(va, origin);
+            }
+            state.run();
         }
-        state.seed(va, origin);
+        for (va, origin) in pointer_seeds(image) {
+            if framed(va) && !state.cover.covered(va) && !state.functions.contains_key(&va) {
+                state.seed(va, origin);
+            }
+        }
+        state.run();
     }
-    state.run();
+
+    // Pointers in data: a function only a pointer reaches, such as a callback in a table.
+    if image.platform() != Some("ps2") {
+        for (va, origin) in pointer_seeds(image) {
+            if state.cover.covered(va) || state.functions.contains_key(&va) {
+                continue;
+            }
+            state.seed(va, origin);
+        }
+        state.run();
+    }
 
     // An IOP module hands the IOP's kernel its thread and its RPC dispatcher by an address its
     // code builds in a `lui` pair, which its relocations name.
@@ -398,7 +453,7 @@ pub fn analyze_with<'a>(image: &'a Image, facts: &Facts) -> Analysis<'a> {
     // its code builds in two halves.
     for _ in 0..4 {
         let mut seeds = immediate_seeds(image, &state.functions, &state.cover);
-        if image.platform() == Some("psx") {
+        if matches!(image.platform(), Some("psx" | "ps2")) {
             seeds.extend(mips_pair_seeds(image, &state.functions, &state.cover));
         }
         if seeds.is_empty() {
@@ -408,6 +463,17 @@ pub fn analyze_with<'a>(image: &'a Image, facts: &Facts) -> Analysis<'a> {
             state.seed(va, origin);
         }
         state.run();
+    }
+
+    // The functions with no frame that only a PlayStation 2 program's data names, one at a time:
+    // what the ones before cover is no start.
+    if image.platform() == Some("ps2") {
+        for (va, origin) in pointer_seeds(image) {
+            if !state.cover.covered(va) && !state.functions.contains_key(&va) {
+                state.seed(va, origin);
+                state.run();
+            }
+        }
     }
 
     // The pointers in the data an image keeps in its code section (a DLL whose `.rdata` is merged
@@ -457,8 +523,12 @@ pub fn analyze_with<'a>(image: &'a Image, facts: &Facts) -> Analysis<'a> {
     // (`/Od` keeps every function of an object it pulls in). An ARM64 image has no such fill: its
     // exception table names every function with a frame, a Thumb image keeps its literal pools in
     // the gaps, and a MIPS image pads with zero words, which are `nop`s.
+    // A PlayStation 2 program's functions may be named by another program of its disc alone, so
+    // what is between the found ones is searched there (`ps2_gap_seeds`).
     for _ in 0..MAX_ROUNDS {
-        let seeds = if matches!(image.machine(), Machine::Arm64 | Machine::Arm | Machine::Mips | Machine::Other(EM_MIPS) | Machine::Sh4) {
+        let seeds = if image.platform() == Some("ps2") {
+            ps2_gap_seeds(image, &state)
+        } else if matches!(image.machine(), Machine::Arm64 | Machine::Arm | Machine::Mips | Machine::Other(EM_MIPS) | Machine::Sh4) {
             Vec::new()
         } else {
             gap_seeds(image, &state)
@@ -470,6 +540,16 @@ pub fn analyze_with<'a>(image: &'a Image, facts: &Facts) -> Analysis<'a> {
             state.seed(va, origin);
         }
         state.run();
+    }
+
+    // A PlayStation 2 program's switch whose cases were taken for functions, before the jump that
+    // reads its table was, has its function cut at each of them: the analysis starts again
+    // without those starts. Each round only adds to them.
+    if image.platform() == Some("ps2") {
+        let cases = cases_only(&state);
+        if !cases.is_empty() && cases.iter().any(|va| !rejected.contains(va)) {
+            return analyze_without(image, facts, rejected.into_iter().chain(cases).collect());
+        }
     }
 
     let mut functions = state.functions;
@@ -811,6 +891,42 @@ fn gap_seeds(image: &Image, state: &State<'_>) -> Vec<(u64, Origin)> {
     seeds
 }
 
+/// The functions between the found ones of a PlayStation 2 program: where a function may begin, 8
+/// bytes aligned as its compilers align one, whose trial build has no warning and reads as code up
+/// to the padding, or the function, after it.
+fn ps2_gap_seeds(image: &Image, state: &State<'_>) -> Vec<(u64, Origin)> {
+    let mut seeds = Vec::new();
+    for section in image.sections.iter().filter(|s| s.is_code()) {
+        let start = image.va(section.virtual_address);
+        let Ok(bytes) = image.read_to_section_end(start) else { continue };
+        let end = start + bytes.len() as u64;
+        let word = |at: u64| image.u32(at).unwrap_or(0);
+        let mut va = start.next_multiple_of(8);
+        while va < end {
+            let at = va;
+            va += 8;
+            // The word after a jump is its slot, not a function.
+            let slot = at > start && matches!(word(at - 4), w if w == 0x03e0_0008 || w >> 26 == 2);
+            if word(at) == 0 || slot || state.cover.covered(at) || state.known_starts.contains(&at) || !state.begins_there(at) {
+                continue;
+            }
+            let ranges = state.ranges_of(at);
+            let built = builder::build(image, state.arch, at, &ranges, &state.known_starts, &state.noreturn, state.frames.get(&at));
+            let blocks = &built.function.blocks;
+            let last = blocks.iter().map(|b| b.end).max().unwrap_or(at);
+            let first = blocks.iter().map(|b| b.start).min();
+            let bounded = last >= end || word(last) == 0 || state.known_starts.contains(&last) || state.begins_there(last);
+            if first != Some(at) || !built.warnings.is_empty() || !bounded || !reads_as_code(blocks) {
+                continue;
+            }
+            let after = state.functions.range(..at).next_back().map_or(at, |(entry, _)| *entry);
+            seeds.push((at, Origin::Gap(after)));
+            va = last.next_multiple_of(8);
+        }
+    }
+    seeds
+}
+
 /// Fills each function's vtable slots from `classes`, and names a function nothing else names after
 /// its first slot: the class with the fewest bases first, so an inherited function takes the name
 /// of the class that introduced it.
@@ -1001,6 +1117,33 @@ impl<'a> State<'a> {
         emptied
     }
 
+    /// Whether a MIPS function may begin at `va`: it takes a frame there, or what is before it, past
+    /// the padding, does not run on into it (a jump with its delay slot). A number in a program's
+    /// data that is an address in the middle of a function would cut that function in two.
+    fn begins_there(&self, va: u64) -> bool {
+        let word = |at: u64| self.image.u32(at).ok();
+        // addiu, daddiu $sp, $sp, -n
+        if word(va).is_some_and(|w| matches!(w >> 16, 0x27bd | 0x67bd) && w & 0x8000 != 0) {
+            return true;
+        }
+        // A word that is the address of code begins a table of them, not a function.
+        if word(va).is_some_and(|w| w % 4 == 0 && self.image.is_code(u64::from(w))) {
+            return false;
+        }
+        let mut at = va;
+        while at > va.saturating_sub(16) && word(at - 4) == Some(0) {
+            at -= 4;
+        }
+        // The slot may be one of the `nop`s, or the word before them.
+        let ends = |w: u32| {
+            // `jr $ra`, `eret`, and `j`, a call at the end of a function; a `b` or the jump of a switch
+            // ends a case as often, in the middle of its function.
+            w == 0x03e0_0008 || w == 0x4200_0018 || w >> 26 == 2
+        };
+        let near = [at.wrapping_sub(4), at.wrapping_sub(8)];
+        word(va - 4).is_none() || near.into_iter().any(|at| word(at).is_some_and(ends))
+    }
+
     fn seed(&mut self, va: u64, origin: Origin) {
         if !self.image.is_code(va) || self.rejected.contains(&va) {
             return;
@@ -1008,7 +1151,12 @@ impl<'a> State<'a> {
         // A PlayStation 2 program is linked at one address of each place, and the words of its
         // data that would be another (`addi` and `andi` begin as the uncached mirrors do) are no
         // pointers: one of them would have the whole program built a second time over there.
-        if self.image.platform() == Some("ps2") && (!va.is_multiple_of(4) || self.image.memory_region(va).is_some_and(|(_, at)| at != va)) {
+        // So is a number that would be one in the middle of a function.
+        if self.image.platform() == Some("ps2")
+            && (!va.is_multiple_of(4)
+                || self.image.memory_region(va).is_some_and(|(_, at)| at != va)
+                || (matches!(origin, Origin::Pointer(_)) && !self.begins_there(va)))
+        {
             return;
         }
         // A pointer into the code section of an image that keeps its data there names a string, a

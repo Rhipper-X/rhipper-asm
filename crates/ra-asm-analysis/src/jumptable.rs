@@ -511,7 +511,15 @@ fn mips_constant(image: &Image, function: &[&[Instr]], blocks: &[&[Instr]], unti
 /// address the compiler formed once ahead of a loop (`vsnprintf` keeps it in `$t9` across the
 /// format loop), which the blocks that lead into the jump, the loop's own, never write.
 fn mips_hoisted(image: &Image, function: &[&[Instr]], reg: Register) -> Option<u64> {
-    let writes = |i: &Instr| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, reg));
+    // A PlayStation 2 program's `$s0` to `$s7` and `$s8` keep what they hold across a call, and a
+    // load of one from the frame is the function's end putting its caller's value back.
+    let saved = image.platform() == Some("ps2") && matches!(reg.full, 16..=23 | 30);
+    let restores = |i: &Instr| {
+        saved
+            && matches!(i.mnemonic.as_str(), "ld" | "lq" | "lw")
+            && matches!(i.operands.get(1), Some(Operand::Mem(m)) if m.base.is_some_and(|b| b.full == SP))
+    };
+    let writes = |i: &Instr| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, reg)) && !restores(i);
     let mut held: Option<(u64, u64)> = None;
     for block in function {
         let Some(at) = block.iter().rposition(writes) else { continue };
@@ -523,7 +531,8 @@ fn mips_hoisted(image: &Image, function: &[&[Instr]], reg: Register) -> Option<u
         }
     }
     let (value, last) = held?;
-    let clobbered = function.iter().flat_map(|b| b.iter()).any(|i| i.address > last && matches!(i.flow, Flow::Call(_) | Flow::Interrupt));
+    let clobbered =
+        !saved && function.iter().flat_map(|b| b.iter()).any(|i| i.address > last && matches!(i.flow, Flow::Call(_) | Flow::Interrupt));
     (!clobbered).then_some(value)
 }
 

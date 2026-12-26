@@ -455,7 +455,9 @@ fn terminator_operand_type(t: &Terminator) -> Option<Type> {
 /// The instruction with its operands blanked: what two instructions must agree on besides them.
 fn skeleton(inst: &Inst) -> Inst {
     let mut s = inst.clone();
-    for o in s.operands_mut() {
+    // The word a `ra_r5900_` call runs is the instruction itself, not a value a caller could pass.
+    let word = matches!(inst, Inst::Call { callee: Callee::Direct(name), .. } if name.starts_with("ra_r5900_"));
+    for o in s.operands_mut().into_iter().skip(usize::from(word)) {
         *o = Operand::Undef;
     }
     if let Inst::Phi { incoming, .. } = &mut s {

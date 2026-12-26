@@ -242,6 +242,9 @@ struct Facts {
     writes_rax: bool,
     /// The float kind the function writes to `xmm0`, when it does.
     writes_xmm0: Option<Kind>,
+    /// Whether what it leaves in the integer result register and in the float one at a return is
+    /// a value nothing else in it uses: that one is the result of a function that writes both.
+    leaves: (bool, bool),
     /// The slots the function writes, itself or through what it calls, as far as the signatures
     /// of the callees say so far.
     writes: SlotSet,
@@ -722,6 +725,14 @@ fn infer_from(
     traced: &BTreeMap<u64, Vec<u64>>,
 ) -> HashMap<String, Signature> {
     let names = source.names();
+    // Another program of a PlayStation 2 disc may call any function of this one by its address.
+    let all: BTreeSet<String>;
+    let roots = if target.open() {
+        all = names.iter().cloned().collect();
+        &all
+    } else {
+        roots
+    };
     let mut signatures: HashMap<String, Signature> = names.iter().map(|n| (n.clone(), Signature::default())).collect();
     let lifted_names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
     let lifted = |name: &str| lifted_names.contains(name);
@@ -833,8 +844,14 @@ fn infer_from(
                     }
                 }
             }
-            if roots.contains(&fact.name) {
-                if let (true, Some(kind)) = (target.register_arguments(), fact.writes_xmm0) {
+            if let (true, Some(kind)) = (fact.leaves == (false, true), fact.writes_xmm0) {
+                // What it leaves in the integer register is a step of its own work, whatever a
+                // caller that only hands the result on seems to read.
+                returns.insert(fact.name.clone(), Some(kind));
+            } else if target.open() && returns.get(&fact.name).is_some_and(Option::is_some) {
+                // Every function of such a program is a root, and a caller that is seen knows best.
+            } else if roots.contains(&fact.name) {
+                if let (true, Some(kind), false) = (target.register_arguments(), fact.writes_xmm0, fact.leaves == (true, false)) {
                     returns.insert(fact.name.clone(), Some(kind));
                 } else if fact.writes_rax {
                     returns.insert(fact.name.clone(), Some(Kind::Int));
@@ -997,7 +1014,10 @@ fn infer_from(
                 (returns, _) => (returns, Vec::new()),
             };
             let frame_below = (-fact.stack.min_offset).max(0) as u64;
-            let mut preserves = caller_saved(target);
+            // The PlayStation 2's compilers never count on a call to leave one of them alone. Taken
+            // as kept, an argument register a callee happens not to write came through it from the
+            // function's own caller, and so did fifteen parameters it does not take.
+            let mut preserves = if target.open() { NO_SLOTS } else { caller_saved(target) };
             for (kept, written) in preserves.iter_mut().zip(fact.writes) {
                 *kept &= !written;
             }
@@ -1595,6 +1615,33 @@ fn gather(
         let entry = flows.live_in.first().copied().unwrap_or([false; SLOTS]);
         changed.into_iter().map(|slot| (slot, entry[slot.index()])).collect()
     };
+    // A float put together from its bits (`mtc1 $a2, $f0`) is stored as an integer: it is a result
+    // where the function hands it back, and a step of its work elsewhere.
+    let moved = |inst: &Inst| matches!(inst, Inst::Store { ty: Type::Int(32), ptr: Operand::Local(p), .. } if pointers.get(p) == Some(&Slot::Xmm(0)));
+    if target.open()
+        && writes_xmm0.is_none()
+        && f.blocks.iter().any(|b| b.instrs.iter().any(|i| moved(&i.inst)))
+        && leaves(f, &pointers, Slot::Xmm(0))
+    {
+        writes_xmm0 = Some(Kind::Float);
+    }
+    // A function that ends in a call of one with a float result hands that on, as one that ends in
+    // a call of any other does the integer.
+    let handed = if target.open() {
+        f.blocks.iter().enumerate().filter(|&(bi, _)| returns_from[bi] && hands_back[bi]).find_map(|(_, b)| {
+            b.instrs.iter().rev().find_map(|i| match &i.inst {
+                Inst::Store { ptr: Operand::Local(p), .. } if matches!(pointers.get(p), Some(s) if *s == low || *s == Slot::Xmm(0)) => {
+                    Some(None)
+                }
+                Inst::Call { callee: Callee::Direct(name), .. } if signatures.contains_key(name) => {
+                    Some(signatures[name].returns.filter(|kind| matches!(kind, Kind::Float | Kind::Double)))
+                }
+                inst => super::liveness::call_kind(inst).is_some().then_some(None),
+            })?
+        })
+    } else {
+        None
+    };
     Facts {
         name: f.name.clone(),
         changes,
@@ -1603,7 +1650,14 @@ fn gather(
         room_only,
         float_positions,
         stack,
-        writes_xmm0,
+        writes_xmm0: handed.or(writes_xmm0),
+        leaves: if handed.is_some() {
+            (false, true)
+        } else if target.open() && writes_rax && writes_xmm0.is_some() {
+            (leaves(f, &pointers, low), leaves(f, &pointers, Slot::Xmm(0)))
+        } else {
+            (false, false)
+        },
         uses_xmm0_of,
         writes_rax,
         writes,
@@ -1612,6 +1666,41 @@ fn gather(
         sets_before_calls,
         noreturn: f.attrs.iter().any(|a| a == "noreturn"),
     }
+}
+
+/// Whether a value `f` writes to the register `slot`, last before a return or a jump to one, is
+/// used by nothing but that write: it was computed to be handed back. A constant is one when it is
+/// small, as an answer is and an address is not.
+fn leaves(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot) -> bool {
+    // A write to another register is no use: the value was worked out there and then moved.
+    let written = |inst: &Inst| matches!(inst, Inst::Store { ptr: Operand::Local(p), .. } if pointers.contains_key(p));
+    let mut uses: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+    for b in &f.blocks {
+        let operands = b.instrs.iter().filter(|i| !written(&i.inst)).flat_map(|i| i.inst.operands());
+        uses.extend(operands.chain(b.terminator.operands()).filter_map(|o| match o {
+            Operand::Local(v) => Some(*v),
+            _ => None,
+        }));
+    }
+    // Whether the last thing a block leaves in the register is an answer; `None` where it leaves
+    // the register as it came in.
+    let last = |b: &ra_asm_ir::Block| {
+        b.instrs.iter().rev().find_map(|i| match &i.inst {
+            Inst::Store { value, ptr: Operand::Local(p), .. } if pointers.get(p) == Some(&slot) => Some(match value {
+                Operand::Local(v) => !uses.contains(v),
+                Operand::Int(n) => (-0x8000..0x8000).contains(n),
+                _ => true,
+            }),
+            // Read again after it was written: a step of the function's own work.
+            Inst::Load { ptr: Operand::Local(p), .. } if pointers.get(p) == Some(&slot) => Some(false),
+            inst => super::liveness::call_kind(inst).is_some().then_some(false),
+        })
+    };
+    let returning = || f.blocks.iter().filter(|b| matches!(b.terminator, ra_asm_ir::Terminator::Ret(_)));
+    // The blocks before a return count where the one that returns does not write it itself.
+    let open: std::collections::HashSet<_> = returning().filter(|b| last(b).is_none()).map(|b| b.id).collect();
+    returning().any(|b| last(b) == Some(true))
+        || f.blocks.iter().any(|b| b.terminator.successors().iter().any(|s| open.contains(s)) && last(b) == Some(true))
 }
 
 /// The loads of `f` that save a callee-saved register of `slots` for its caller: the register is

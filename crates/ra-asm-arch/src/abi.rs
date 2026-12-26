@@ -53,6 +53,11 @@ pub struct Abi {
     pub stack_pointer: Reg,
     /// The register that addresses the small-data area, on the conventions that have one.
     pub global_pointer: Option<Reg>,
+    /// Whether a float register holds a single and nothing wider.
+    pub single_floats: bool,
+    /// Whether any function may have callers the program does not show: a `PlayStation` 2 disc's
+    /// programs call each other by address. What is read off the callers is then not all there is.
+    pub open: bool,
 }
 
 impl Abi {
@@ -123,6 +128,8 @@ pub const WIN64: Abi = Abi {
     return_address: ReturnAddress::Stack,
     stack_pointer: Gpr(4),
     global_pointer: None,
+    single_floats: false,
+    open: false,
 };
 
 /// The 32-bit x86 conventions as one: the stack carries the parameters (`cdecl`, `stdcall`),
@@ -143,6 +150,8 @@ pub const X86: Abi = Abi {
     return_address: ReturnAddress::Stack,
     stack_pointer: Gpr(4),
     global_pointer: None,
+    single_floats: false,
+    open: false,
 };
 
 /// The Arm 64-bit procedure call standard: `x0` to `x7` and `v0` to `v7` by their place in each
@@ -184,6 +193,8 @@ pub const AAPCS64: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(30)),
     stack_pointer: Gpr(31),
     global_pointer: None,
+    single_floats: false,
+    open: false,
 };
 
 /// The Arm 32-bit procedure call standard, base variant: `r0` to `r3` carry every parameter,
@@ -202,6 +213,8 @@ pub const AAPCS32: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(14)),
     stack_pointer: Gpr(13),
     global_pointer: None,
+    single_floats: false,
+    open: false,
 };
 
 /// MIPS o32: `a0` to `a3` (`$4` to `$7`) by their place, `$f12` and `$f14` for the floats while
@@ -247,6 +260,8 @@ pub const O32: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(31)),
     stack_pointer: Gpr(29),
     global_pointer: Some(Gpr(28)),
+    single_floats: false,
+    open: false,
 };
 
 /// MIPS n32: `a0` to `a7` (`$4` to `$11`) and `$f12` to `$f19`, no home space, the 64-bit FPU
@@ -284,6 +299,8 @@ pub const N32: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(31)),
     stack_pointer: Gpr(29),
     global_pointer: Some(Gpr(28)),
+    single_floats: false,
+    open: false,
 };
 
 /// MIPS EABI as the programs of the `PlayStation` 2's main processor keep it: the registers of
@@ -327,6 +344,8 @@ pub const EABI64: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(31)),
     stack_pointer: Gpr(29),
     global_pointer: Some(Gpr(28)),
+    single_floats: true,
+    open: true,
 };
 
 /// Every convention the lift knows.

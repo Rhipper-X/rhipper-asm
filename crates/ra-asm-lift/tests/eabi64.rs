@@ -1,0 +1,196 @@
+//! What the lift makes of a PlayStation 2 program's functions: their arguments and results by the
+//! convention its compiler uses, and what goes over a call. Each case writes a few functions of
+//! machine code over one of the ps2sdk fixture's and reads the raised IR and the signatures.
+
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// `_svfprintf_r`, whose 14 KB the cases' code is written over; the rest of it is cleared.
+const AT: u64 = 0x10_6d38;
+const SIZE: usize = 0x3000;
+const TEXT_OFFSET: u64 = 0x80;
+const TEXT: u64 = 0x10_0000;
+/// Where a case's second and third functions go.
+const SECOND: u64 = AT + 0x100;
+const THIRD: u64 = AT + 0x200;
+
+const JR_RA: u32 = 0x03e0_0008;
+const NOP: u32 = 0;
+const A0: u32 = 4;
+const A1: u32 = 5;
+const V0: u32 = 2;
+const S0: u32 = 16;
+const SP: u32 = 29;
+const RA: u32 = 31;
+
+fn i(op: u32, rs: u32, rt: u32, imm: u16) -> u32 {
+    (op << 26) | (rs << 21) | (rt << 16) | u32::from(imm)
+}
+
+fn r(rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
+    (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
+}
+
+fn jal(to: u64) -> u32 {
+    3 << 26 | (to as u32 >> 2 & 0x3ff_ffff)
+}
+
+fn jalr(rs: u32) -> u32 {
+    r(rs, 0, RA, 0, 9)
+}
+
+fn mtc1(rt: u32, fs: u32) -> u32 {
+    0x11 << 26 | 4 << 21 | rt << 16 | fs << 11
+}
+
+fn sd(rt: u32, at: u16) -> u32 {
+    i(0x3f, SP, rt, at)
+}
+
+fn ld(rt: u32, at: u16) -> u32 {
+    i(0x37, SP, rt, at)
+}
+
+fn addiu(rt: u32, rs: u32, by: i16) -> u32 {
+    i(0x09, rs, rt, by as u16)
+}
+
+fn or(rd: u32, rs: u32, rt: u32) -> u32 {
+    r(rs, rt, rd, 0, 0x25)
+}
+
+/// Calls `to` and hands back what it does.
+fn calls(to: u64) -> Vec<u32> {
+    vec![addiu(SP, SP, -16), sd(RA, 0), jal(to), NOP, ld(RA, 0), JR_RA, addiu(SP, SP, 16)]
+}
+
+struct Raised {
+    /// Where the analysis found functions.
+    found: Vec<u64>,
+    module: ra_asm_ir::Module,
+    signatures: std::collections::HashMap<String, ra_asm_lift::raise::abi::Signature>,
+}
+
+impl Raised {
+    fn function(&self, at: u64) -> &ra_asm_ir::Function {
+        let name = format!("F_{at:08x}");
+        self.module.functions.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name} is not raised"))
+    }
+
+    /// The kinds of the parameters and of the result, as text.
+    fn signature(&self, at: u64) -> (String, String) {
+        let s = &self.signatures[&self.function(at).name];
+        (format!("{:?}", s.params), format!("{:?}", s.returns))
+    }
+}
+
+fn raised(functions: &[(u64, Vec<u32>)]) -> Raised {
+    let mut bytes = std::fs::read(root().join("testdata/ps2/hello.elf")).unwrap();
+    let offset = |va: u64| (va - TEXT + TEXT_OFFSET) as usize;
+    bytes[offset(AT)..offset(AT) + SIZE].fill(0);
+    for (at, words) in functions {
+        for (k, word) in words.iter().enumerate() {
+            bytes[offset(*at) + 4 * k..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    let image = ra_asm_pe::Image::parse(bytes).unwrap();
+    let analysis = ra_asm_analysis::analyze(&image);
+    let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
+    let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
+    let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Abi);
+    let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
+    Raised { found: analysis.functions.keys().copied().collect(), module: lifted.module, signatures }
+}
+
+/// A float put together from its bits and moved to `$f0` last is the result, not the mask left in
+/// `$v0` on the way; and a function that ends in a call of that one hands the float on.
+#[test]
+fn a_float_made_of_its_bits_is_the_result() {
+    let packs = vec![
+        i(0x0f, 0, V0, 0x7fff),
+        i(0x0d, V0, V0, 0xffff),
+        r(A0, V0, A0, 0, 0x24), // and $a0, $a0, $v0
+        mtc1(A0, 0),
+        JR_RA,
+        NOP,
+    ];
+    let program = raised(&[(AT, calls(SECOND)), (SECOND, packs)]);
+    assert_eq!(program.signature(SECOND).1, "Some(Float)");
+    assert_eq!(program.signature(AT).1, "Some(Float)", "the caller hands it on");
+}
+
+/// An integer answer stays one where `$f0` was only worked in.
+#[test]
+fn a_float_register_worked_in_is_no_result() {
+    let truncates = vec![
+        mtc1(A0, 0),
+        0x4600_0024,           // cvt.w.s $f0, $f0
+        0x11 << 26 | V0 << 16, // mfc1 $v0, $f0
+        JR_RA,
+        addiu(V0, V0, 1),
+    ];
+    let program = raised(&[(AT, calls(SECOND)), (SECOND, truncates)]);
+    assert_eq!(program.signature(SECOND).1, "Some(Int)");
+}
+
+/// What a caller that is not seen left in the upper bits of a register is there: a parameter of
+/// which only a byte is read is no byte.
+#[test]
+fn a_parameter_is_no_narrower_than_a_word() {
+    let byte = vec![JR_RA, i(0x0c, A0, V0, 0xff)]; // andi $v0, $a0, 0xff
+    let program = raised(&[(AT, calls(SECOND)), (SECOND, byte)]);
+    let f = program.function(SECOND);
+    assert!(f.ty.params.iter().all(|ty| matches!(ty, ra_asm_ir::Type::Int(32 | 64) | ra_asm_ir::Type::Ptr)), "{:?}", f.ty.params);
+}
+
+/// A float goes to a function called through a pointer, and its float comes back; a second call has
+/// nothing in the register, which the first left as it liked.
+#[test]
+fn floats_go_through_a_pointer_and_do_not_last_over_the_call() {
+    let twice = vec![
+        addiu(SP, SP, -32),
+        sd(RA, 16),
+        sd(S0, 0),
+        or(S0, A1, 0),
+        jalr(A0),
+        mtc1(6, 12), // mtc1 $a2, $f12
+        jalr(S0),
+        NOP,
+        0x4600_0000, // add.s $f0, $f0, $f0
+        ld(RA, 16),
+        ld(S0, 0),
+        JR_RA,
+        addiu(SP, SP, 32),
+    ];
+    let program = raised(&[(AT, calls(SECOND)), (SECOND, twice)]);
+    let f = program.function(SECOND);
+    let calls: Vec<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .filter_map(|i| match &i.inst {
+            ra_asm_ir::Inst::Call { fn_ty, callee: ra_asm_ir::Callee::Indirect(_), args, .. } => {
+                // After the eight integers.
+                let (ty, value) = &args[8];
+                assert_eq!(*ty, ra_asm_ir::Type::Float);
+                Some((fn_ty.ret.clone(), *value == ra_asm_ir::Operand::Undef))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [(ra_asm_ir::Type::I64, false), (ra_asm_ir::Type::Float, true)]);
+}
+
+/// A function that nothing in the program calls, between two that are, is found: another program
+/// of the disc may call it by its address.
+#[test]
+fn a_function_nothing_calls_is_found_in_the_gap() {
+    let answer = |n| vec![addiu(V0, A0, n), JR_RA, r(V0, A1, V0, 0, 0x21)];
+    // Right after the one before it, which its end is told by.
+    let between = AT + 0x20;
+    let program = raised(&[(AT, calls(THIRD)), (between, answer(1)), (THIRD, answer(2))]);
+    assert!(program.found.contains(&between), "{between:#x} was not found");
+}
