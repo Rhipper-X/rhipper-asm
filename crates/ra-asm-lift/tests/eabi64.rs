@@ -376,6 +376,50 @@ fn a_whole_register_saved_beside_a_local_a_callee_fills_is_not_stored() {
     assert!(body.contains("Store { ty: Int(32)") && !body.contains("Int(128)"), "{body}");
 }
 
+/// What a call through a pointer returns is what is worked with after it, the pointer in `$v0`,
+/// kept here past a branch, though the function hands on what is left in `$f0` where it ends early.
+#[test]
+fn a_pointer_worked_with_after_a_call_is_its_result_beside_a_float_left_at_the_end() {
+    let raised = raised(&[
+        (
+            AT,
+            vec![
+                addiu(SP, SP, -16),
+                sd(RA, 0),
+                sd(S0, 8),
+                jalr(A1),
+                NOP,
+                i(0x23, GP, 3, 8), // lw $v1, 8($gp)
+                i(4, 3, 0, 3),     // beqz $v1, past the call
+                or(S0, V0, 0),
+                jal(THIRD),
+                NOP,
+                i(4, S0, 0, 5), // beqz $s0, to the end
+                NOP,
+                i(0x23, S0, 3, 28), // lw $v1, 28($s0)
+                i(0x2b, GP, 3, 0),  // sw $v1, 0($gp)
+                i(0x31, GP, 0, 4),  // lwc1 $f0, 4($gp)
+                NOP,
+                ld(S0, 8),
+                ld(RA, 0),
+                JR_RA,
+                addiu(SP, SP, 16),
+            ],
+        ),
+        // A caller that takes a float from it.
+        (SECOND, vec![addiu(SP, SP, -16), sd(RA, 0), jal(AT), sd(S0, 8), i(0x39, GP, 0, 0), ld(RA, 0), JR_RA, addiu(SP, SP, 16)]),
+        (THIRD, vec![JR_RA, i(0x2b, GP, 0, 12)]),
+    ]);
+    assert_eq!(raised.signature(AT).1, "Some(Float)");
+    let instrs = raised.function(AT).blocks.iter().flat_map(|b| &b.instrs);
+    let through_a_pointer = |i: &ra_asm_ir::Instruction| match &i.inst {
+        ra_asm_ir::Inst::Call { fn_ty, callee: ra_asm_ir::Callee::Indirect(_), .. } => Some(fn_ty.ret.clone()),
+        _ => None,
+    };
+    let returned: Vec<_> = instrs.filter_map(through_a_pointer).collect();
+    assert_eq!(returned, [ra_asm_ir::Type::Int(64)]);
+}
+
 /// A float handed on over a branch stays one: what the ways bring together is a float, and none of
 /// it goes through the word of its bits.
 #[test]

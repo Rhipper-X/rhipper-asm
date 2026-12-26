@@ -1138,7 +1138,10 @@ def build(directory, path, out, only=None):
 
     # Where a function was, a jump to where it is now, if anything goes by its old address: the data,
     # the C, which takes a function's address as it was, and the machine code that stays.
+    # A program from a disc, which may grow, may load more code from there that calls it by address.
     by_code, by_all = called(elf, functions, address)
+    if GROW:
+        by_all = set(address)
     for file in files.values():
         for line in file:
             if line.startswith('//'):

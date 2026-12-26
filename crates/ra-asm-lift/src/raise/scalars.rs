@@ -83,7 +83,8 @@ pub fn vectors(f: &mut Function, arguments: &[Slot]) {
 
 /// The floats of the calls through a pointer, which the promotion gives their integers alone: a
 /// call takes what the registers of `arguments` hold, up to the last the function has a local of,
-/// and one after which `$f0` is read before it is written returns a float.
+/// and one after which `$f0` is read before it is written returns a float, unless something works
+/// with the integer it returns: `$f0` may only be what the function leaves there at its end.
 fn pointer_calls(f: &mut Function, locals: &HashMap<i128, ValueId>, arguments: &[Slot]) {
     let taken: Vec<Option<ValueId>> =
         arguments.iter().map(|slot| if let Slot::Xmm(n) = slot { locals.get(&i128::from(*n)).copied() } else { None }).collect();
@@ -115,12 +116,14 @@ fn pointer_calls(f: &mut Function, locals: &HashMap<i128, ValueId>, arguments: &
             break;
         }
     }
+    let worked = worked_with(f);
     let mut nothing = HashMap::new();
     for bi in 0..f.blocks.len() {
         let instrs = std::mem::take(&mut f.blocks[bi].instrs);
         let floats: Vec<bool> = (0..instrs.len())
             .map(|n| {
                 matches!(instrs[n].inst, Inst::Call { callee: Callee::Indirect(_), .. })
+                    && instrs[n].result.is_none_or(|v| !worked.contains(&v))
                     && reads(&instrs[n + 1..]).unwrap_or_else(|| next[bi].iter().any(|s| live[*s]))
             })
             .collect();
@@ -165,6 +168,52 @@ fn pointer_calls(f: &mut Function, locals: &HashMap<i128, ValueId>, arguments: &
     if !nothing.is_empty() {
         f.replace_uses(&nothing);
     }
+}
+
+/// The results of the calls through a pointer that something is done with. One that is only handed
+/// on, by a return or a phi that brings it together with others, may be what `$v0` happened to
+/// hold; a phi of nothing else, as a register kept over a branch has, is the result itself.
+fn worked_with(f: &Function) -> HashSet<ValueId> {
+    let calls = || {
+        f.blocks.iter().flat_map(|b| &b.instrs).filter_map(|i| match &i.inst {
+            Inst::Call { callee: Callee::Indirect(_), .. } => i.result,
+            _ => None,
+        })
+    };
+    let mut users: HashMap<ValueId, Vec<&Instruction>> = HashMap::new();
+    if calls().next().is_some() {
+        for i in f.blocks.iter().flat_map(|b| &b.instrs) {
+            for v in i.inst.uses() {
+                users.entry(v).or_default().push(i);
+            }
+        }
+    }
+    let used = |v: &ValueId| users.get(v).into_iter().flatten().copied();
+    let hands_on = |i: &Instruction| matches!(i.inst, Inst::Phi { .. } | Inst::Cast { .. });
+    let is_result = |call: &ValueId| {
+        let mut same: HashMap<ValueId, &Inst> = HashMap::new();
+        let mut work = vec![*call];
+        while let Some(v) = work.pop() {
+            for i in used(&v).filter(|i| hands_on(i)) {
+                if let Some(to) = i.result
+                    && same.insert(to, &i.inst).is_none()
+                {
+                    work.push(to);
+                }
+            }
+        }
+        // Without those another value comes to, and without what is only theirs.
+        loop {
+            let other = |o: &&Operand| !matches!(o, Operand::Undef) && o.local().is_none_or(|v| v != *call && !same.contains_key(&v));
+            let mixed: Vec<ValueId> = same.iter().filter(|(_, inst)| inst.operands().iter().any(other)).map(|(v, _)| *v).collect();
+            if mixed.is_empty() {
+                break;
+            }
+            same.retain(|v, _| !mixed.contains(v));
+        }
+        std::iter::once(call).chain(same.keys()).any(|v| used(v).any(|i| !hands_on(i)))
+    };
+    calls().filter(is_result).collect()
 }
 
 /// The registers of `f` that [`vectors`] split, as values. A word that nothing set is nothing as a
