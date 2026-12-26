@@ -156,6 +156,7 @@ fn lift(image: &Image, lifted: &mut Lifted, f: &Function, interpreted: Option<u6
         r3000,
         kernel: r3000 && image.psx_kernel(),
         slot_of: None,
+        slot_edge: None,
         whole: false,
         allegrex,
         r5900,
@@ -237,6 +238,15 @@ fn single_predecessors(f: &Function) -> HashMap<u64, u64> {
         }
     }
     predecessors.into_iter().filter(|(to, from)| *to != f.entry && from.len() == 1).map(|(to, from)| (to, from[0])).collect()
+}
+
+/// The blocks of a likely branch: `from` asks and goes on to `slot`, which `end` ends unless it
+/// left on its own, or to `next`, where both meet for what the branch itself does.
+struct SlotEdge {
+    from: BlockId,
+    slot: BlockId,
+    end: Option<BlockId>,
+    next: BlockId,
 }
 
 /// Whether the branch `w` leaves the registers as the block had them, its slot run: it links
@@ -447,6 +457,8 @@ struct Lifter<'a, 'b> {
     kernel: bool,
     /// The branch whose delay slot the instruction being lifted is in, when it is in one.
     slot_of: Option<u64>,
+    /// The blocks of the likely branch lifted last, whose slot shares its block.
+    slot_edge: Option<SlotEdge>,
     /// The merging instruction being lifted stands for its pair ([`merging_pair`]).
     whole: bool,
     /// A PSP program: the Allegrex, whose own `SPECIAL` and `SPECIAL3` forms replace MIPS III's.
@@ -576,6 +588,21 @@ impl Lifter<'_, '_> {
                     self.m.trap(block, last, trap::INVALID);
                     return;
                 };
+                // A likely branch goes on from its slot to where it is taken, and past both where it
+                // is not. Asked again after the slot, a path that ran no slot and still took the
+                // branch read `$f0` after a call as it was before, and made a float its result.
+                if let Some(edge) = self.slot_edge.take()
+                    && edge.next == block
+                    && self.m.b.take_back(block)
+                {
+                    let then = self.target_block(*taken);
+                    let els = self.target_block(*fallthrough);
+                    if let Some(end) = edge.end {
+                        self.m.b.terminate(end, Terminator::Br(then));
+                    }
+                    self.m.b.terminate(edge.from, Terminator::CondBr { cond: cond.into(), then: edge.slot, els });
+                    return;
+                }
                 let then = self.target_block(*taken);
                 let els = self.target_block(*fallthrough);
                 self.m.b.terminate(block, Terminator::CondBr { cond: cond.into(), then, els });
@@ -763,13 +790,16 @@ impl Lifter<'_, '_> {
                 self.slot_of = Some(ip);
                 if let (true, Some(c)) = (likely, cond) {
                     let then = self.m.b.block(&format!("slot_{:x}", s.address));
-                    let next = self.m.b.block(&format!("taken_{ip:x}"));
-                    self.m.b.terminate(block, Terminator::CondBr { cond: c.into(), then, els: next });
                     let end = self.lift_instr(then, sw, s.address);
                     self.slot_of = None;
-                    if !self.vfpu_pending(end) && !self.m.b.has_terminator(end) {
+                    self.m.b.address = Some(s.address);
+                    let next = self.m.b.block(&format!("taken_{ip:x}"));
+                    self.m.b.terminate(block, Terminator::CondBr { cond: c.into(), then, els: next });
+                    let ends = !self.vfpu_pending(end) && !self.m.b.has_terminator(end);
+                    if ends {
                         self.m.b.terminate(end, Terminator::Br(next));
                     }
+                    self.slot_edge = Some(SlotEdge { from: block, slot: then, end: ends.then_some(end), next });
                     return self.after_slot(next, ip, cond, jump, call);
                 }
                 let made = self.m.b.block_count();

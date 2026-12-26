@@ -147,6 +147,8 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
                         dynamic = true;
                     }
                 }
+                // A mask that leaves an aligned slot's address as it is.
+                Inst::Bin { op: BinOp::And, .. } if tracked => {}
                 Inst::Bin { lhs, rhs, .. } if consumes_address(lhs).is_some() || consumes_address(rhs).is_some() => dynamic = true,
                 Inst::ICmp { lhs, rhs, .. } if consumes_address(lhs).is_some() || consumes_address(rhs).is_some() => dynamic = true,
                 Inst::Select { then, els, .. } if consumes_address(then).is_some() || consumes_address(els).is_some() => dynamic = true,
@@ -473,9 +475,21 @@ fn track(f: &Function, rsp0: ValueId) -> HashMap<ValueId, i64> {
     }
 }
 
+/// Where the frame's top lies in the frame's `alloca`, and what that is aligned to.
+fn aligned_base(f: &Function, rsp0: ValueId) -> Option<(i64, i64)> {
+    let entry = &f.blocks.first()?.instrs;
+    let def = |v: ValueId| entry.iter().find(|i| i.result == Some(v)).map(|i| &i.inst);
+    let Inst::Cast { cast: Cast::PtrToInt, value: Operand::Local(top), .. } = def(rsp0)? else { return None };
+    let Inst::Gep { base_ty: Type::I8, ptr: Operand::Local(frame), indices, .. } = def(*top)? else { return None };
+    let [(_, Operand::Int(at))] = indices.as_slice() else { return None };
+    let Inst::Alloca { align, .. } = def(*frame)? else { return None };
+    Some((i64::try_from(*at).ok()?, i64::from(*align)))
+}
+
 fn track_with(f: &Function, rsp0: ValueId, dropped: &HashSet<ValueId>) -> HashMap<ValueId, i64> {
     let mut offsets: HashMap<ValueId, i64> = HashMap::new();
     offsets.insert(rsp0, 0);
+    let base = aligned_base(f, rsp0);
     loop {
         let mut changed = false;
         for b in &f.blocks {
@@ -493,6 +507,14 @@ fn track_with(f: &Function, rsp0: ValueId, dropped: &HashSet<ValueId>) -> HashMa
                     }
                     Inst::Bin { op: BinOp::Add, ty: Type::Int(bits), lhs: Operand::Int(c), rhs: Operand::Local(r) } => {
                         offsets.get(r).map(|k| k + signed(*c, *bits))
+                    }
+                    // The mask a quadword's access puts on its address (`lq`, `sq`) is nothing to
+                    // one that is aligned already.
+                    Inst::Bin { op: BinOp::And, ty: Type::Int(bits), lhs: Operand::Local(l), rhs: Operand::Int(c) } => {
+                        let unit = signed(*c, *bits).wrapping_neg();
+                        offsets.get(l).copied().filter(|k| {
+                            base.is_some_and(|(at, align)| unit > 0 && unit <= align && unit & (unit - 1) == 0 && (at + k) % unit == 0)
+                        })
                     }
                     // The 32-bit model narrows the address to a dword and widens it back.
                     Inst::Cast { cast: Cast::IntToPtr | Cast::Trunc | Cast::ZExt | Cast::SExt, value: Operand::Local(p), .. } => {

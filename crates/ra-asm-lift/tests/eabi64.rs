@@ -336,6 +336,47 @@ fn a_table_whose_index_is_scaled_before_its_check_is_a_switch() {
     assert!((100..104).all(|n| body.contains(&n.to_string())), "{body}");
 }
 
+/// A register saved whole, all 128 bits of it, leaves no trace: the mask `sq` and `lq` put on
+/// their address does nothing to a stack slot's, so the slot is a save's like any other.
+#[test]
+fn a_whole_register_saved_on_the_stack_leaves_no_frame() {
+    let raised = raised(&[
+        (AT, vec![addiu(SP, SP, -16), i(0x1f, SP, RA, 0), jal(SECOND), NOP, i(0x1e, SP, RA, 0), JR_RA, addiu(SP, SP, 16)]),
+        (SECOND, vec![JR_RA, i(0x23, A0, V0, 0)]),
+    ]);
+    let body = format!("{:?}", raised.function(AT).blocks);
+    assert!(body.contains("F_00106e38") && !body.contains("Alloca") && !body.contains("Store"), "{body}");
+}
+
+/// The slot of a likely branch runs where the branch is taken and nowhere else: a float it loads
+/// after a call, read past the branch, is not the call's result, which `$v0` holds.
+#[test]
+fn a_float_a_likely_branch_loads_is_not_the_result_of_the_call_before() {
+    let raised = raised(&[(
+        AT,
+        vec![
+            addiu(SP, SP, -16),
+            sd(RA, 0),
+            sd(S0, 8),
+            jalr(A1),
+            or(S0, A0, 0),
+            i(0x23, V0, 3, 200), // lw $v1, 200($v0)
+            i(0x14, 3, 0, 3),    // beqzl $v1, to the store
+            i(0x31, S0, 0, 0),   // lwc1 $f0, 0($s0)
+            i(4, 0, 0, 2),       // b, past it
+            NOP,
+            i(0x39, S0, 0, 4), // swc1 $f0, 4($s0)
+            ld(S0, 8),
+            ld(RA, 0),
+            JR_RA,
+            addiu(SP, SP, 16),
+        ],
+    )]);
+    let body = format!("{:?}", raised.function(AT));
+    assert!(body.contains("Indirect") && body.contains("fn_ty: FnType { ret: Int(64)"), "{body}");
+    assert!(!body.contains("Undef"), "{body}");
+}
+
 /// A value the caller leaves in an argument register over a call that does not touch it is still
 /// there after; after one that writes the register it is gone. Neither makes a parameter of it.
 #[test]

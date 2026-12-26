@@ -102,6 +102,17 @@ impl FunctionBuilder {
         id
     }
 
+    /// Takes back `block` if it is the last one made and nothing is in it, which no other block may
+    /// lead to any more once its caller has seen to it. Returns whether it did.
+    pub fn take_back(&mut self, block: BlockId) -> bool {
+        let last = self.function.blocks.last().is_some_and(|b| b.id == block && b.instrs.is_empty());
+        if last && !self.has_terminator(block) {
+            self.function.blocks.pop();
+            return true;
+        }
+        false
+    }
+
     /// How many blocks were made so far: the next one made is the `BlockId` of the number.
     pub fn block_count(&self) -> u32 {
         self.function.blocks.len() as u32
