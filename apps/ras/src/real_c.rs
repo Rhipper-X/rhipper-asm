@@ -91,6 +91,15 @@ impl Facts {
     fn frame(&self) -> (BTreeSet<i32>, Option<i32>, Option<i32>, BTreeSet<i32>) {
         (self.memory.clone(), self.escaped, self.arguments, self.saves.clone())
     }
+
+    /// How much of the frame's top only keeps the caller's registers, which the compiler sees to
+    /// itself: with it a function would take that much more of a thread's stack than it did.
+    fn saved(&self) -> i32 {
+        // An odd number of them leaves a word above.
+        let first = if self.saves.contains(&-4) || self.memory.contains(&-4) { 4 } else { 8 };
+        let count = (0..).take_while(|n| self.saves.contains(&-(first + 4 * n))).count();
+        if count == 0 { 0 } else { first - 4 + 4 * i32::try_from(count).unwrap_or(0) }
+    }
 }
 
 pub(crate) struct Real {
@@ -1375,7 +1384,7 @@ fn once(
         .flat_map(|b| b.instrs.iter().flat_map(|i| i.inst.uses()).chain(b.terminator.operands().into_iter().filter_map(Operand::local)))
         .collect();
     if used.contains(&frame) {
-        let size = (-b_lowest(facts)).max(4).cast_unsigned().next_multiple_of(4);
+        let size = (-facts.lowest - facts.saved()).max(4).cast_unsigned().next_multiple_of(4);
         let alloca = Inst::Alloca { ty: Type::array(u64::from(size), Type::I8), align: 4 };
         out.blocks[0].instrs.insert(0, Instruction { result: Some(frame), inst: alloca, address: None });
     }
@@ -1427,10 +1436,6 @@ fn opposite(cond: ICond) -> ICond {
         ICond::Slt => ICond::Sge,
         ICond::Sle => ICond::Sgt,
     }
-}
-
-fn b_lowest(facts: &Facts) -> i32 {
-    facts.lowest
 }
 
 fn lost(value: Value) -> String {
@@ -1739,6 +1744,12 @@ fn bios_stub(at: u64, words: Words) -> Option<(u64, u64)> {
     (word(1)? == 0x0140_0008).then_some((table, u64::from(number & 0xffff)))
 }
 
+/// Whether the code at `at` is a module's place for a function of another, which the loader has
+/// jump there: `jr ra`, `li zero, number`.
+fn imports(at: u64, words: Words) -> bool {
+    words(at) == Some(0x03e0_0008) && words(at + 4).is_some_and(|word| word >> 16 == 0x2400)
+}
+
 /// The functions `module` has at the addresses `ours`, each as a function of C or with why it is
 /// kept as it is. `twice` are those a call of which comes back twice; `gp` is what the program's
 /// start gives that register for good, when it does.
@@ -1761,6 +1772,9 @@ pub(crate) fn functions(
     for f in &ours {
         if let Some((table, number)) = f.address.and_then(|at| bios_stub(at, words)) {
             signatures.get_mut(&f.name).expect("every function has a signature").calls_bios(table, number);
+        } else if f.address.is_some_and(|at| imports(at, words)) {
+            // What it calls is another module's, which may give something.
+            signatures.get_mut(&f.name).expect("every function has a signature").kept = Some("it calls another module".to_owned());
         }
     }
     for f in &ours {
