@@ -27,7 +27,8 @@ int main(void) {
     let (source, exe) = (dir.join("address.c"), dir.join("address.exe"));
     std::fs::write(&source, format!("{}static ra_host_t ra_host;{}{main}", super::PRELUDE, super::ACCESSORS))
         .expect("the source is written");
-    let built = std::process::Command::new("clang").args(["-O2", "-std=c23", "-w"]).arg(&source).arg("-o").arg(&exe).output();
+    // The port's C is a Windows program's: elsewhere clang takes its `__declspec` only when asked.
+    let built = std::process::Command::new("clang").args(["-O2", "-std=c23", "-fdeclspec", "-w"]).arg(&source).arg("-o").arg(&exe).output();
     let built = built.expect("clang runs");
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     let ran = std::process::Command::new(&exe).status().expect("the program runs");

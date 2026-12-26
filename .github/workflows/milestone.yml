@@ -1,6 +1,6 @@
 # The whole suites, on a milestone: a pull request labelled `milestone`, when it gets the label and
 # on each push to it after, a tag `milestone-<name>`, or a run by hand. They are every test of the
-# workspace, the lint, and nightly.yml's oracles. A pull request without the label skips them.
+# workspace on Windows and on Linux, the lint, and nightly.yml's oracles. A pull request without the label skips them.
 #   gh pr edit <number> --add-label milestone
 name: milestone
 
@@ -66,6 +66,32 @@ jobs:
           name: rhipper-asm-debug-windows
           path: target/debug/ras.exe
           retention-days: 7
+
+  # what a release tests on Linux before it publishes: here, before the merge
+  linux:
+    name: whole suite (linux)
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'milestone') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'milestone'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install LLVM
+        run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+
+      - name: test
+        run: cargo test --workspace --locked --no-fail-fast
 
   slow:
     name: slow tier
