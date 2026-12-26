@@ -10,6 +10,7 @@
 //!
 //! [`machine`] is the whole console, both processors with their devices, started at its boot ROM.
 
+pub mod card;
 pub mod cdvd;
 mod draw;
 pub mod drivers;
@@ -25,6 +26,7 @@ pub mod machine;
 pub mod meters;
 pub mod native;
 pub mod sio2;
+pub mod spu2;
 mod usb;
 pub mod vif;
 pub mod vu;

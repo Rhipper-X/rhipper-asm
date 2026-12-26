@@ -22,6 +22,11 @@ fn main() {
     if let Some(disc) = std::env::var_os("PS2_DISC") {
         machine.hardware.drivers.cdvd.insert(disc.as_ref()).expect("the disc opens");
     }
+    // PS2_CARD: the file of the memory card in the first socket.
+    if let Some(card) = std::env::var_os("PS2_CARD") {
+        let card = ra_asm_platform::ps2::card::Card::open(card.as_ref()).expect("the memory card opens");
+        machine.hardware.drivers.sio2.cards[0] = Some(card);
+    }
     #[cfg(windows)]
     if let Some(dir) = std::env::var_os("PS2_CODE") {
         let [main, drivers] = ra_asm_port::ee::Beside::new(dir.as_ref()).expect("the compiler starts");
@@ -43,6 +48,9 @@ fn main() {
         machine.hardware.drivers.sio2.pads[0] = Some(ra_asm_platform::ps2::sio2::Pad::default());
     }
     let (mut said, mut answered) = (0, 0);
+    // PS2_SOUND: a WAV file for what was heard.
+    let recording = std::env::var_os("PS2_SOUND");
+    let mut sound = Vec::new();
     for frame in 1..=frames {
         if let Some(pad) = &mut machine.hardware.drivers.sio2.pads[0] {
             let held = presses.iter().filter(|(at, _)| (*at..at + 6).contains(&frame));
@@ -55,6 +63,10 @@ fn main() {
                 *seen_at.entry((false, machine.ee.pc >> 6)).or_insert(0u32) += 1;
                 *seen_at.entry((true, machine.iop.pc >> 6)).or_insert(0) += 1;
             }
+        }
+        let heard = std::mem::take(&mut machine.hardware.drivers.spu.out);
+        if recording.is_some() {
+            sound.extend(heard);
         }
         let screen = machine.hardware.gs.screen();
         meter::frame(std::time::Duration::from_micros(16_683), std::time::Duration::ZERO);
@@ -105,6 +117,9 @@ fn main() {
         let mut most: Vec<_> = seen_at.iter().filter(|((of, _), _)| *of == iop).map(|((_, at), times)| (*times, at << 6)).collect();
         most.sort_unstable_by(|a, b| b.cmp(a));
         println!("{} was at {:x?}", if iop { "iop" } else { "ee" }, &most[..most.len().min(24)]);
+    }
+    if let Some(path) = recording {
+        std::fs::write(path, ra_asm_port::wav(&sound, ra_asm_platform::ps2::spu2::RATE)).expect("the sound writes");
     }
     let hardware = &machine.hardware;
     println!("{}", hardware.report());

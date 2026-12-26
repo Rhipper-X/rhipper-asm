@@ -205,7 +205,7 @@ fn loaded_dir(entries: &std::path::Path) -> PathBuf {
 }
 
 /// The sound a headless run kept as a WAV file's bytes: sixteen bits, two channels, at `rate`.
-fn wav(samples: &[[i16; 2]], rate: u32) -> Vec<u8> {
+pub fn wav(samples: &[[i16; 2]], rate: u32) -> Vec<u8> {
     let rate = if rate == 0 { 44_100 } else { rate };
     let data = (samples.len() * 4) as u32;
     let mut out = Vec::with_capacity(44 + data as usize);

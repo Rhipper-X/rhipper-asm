@@ -1,12 +1,13 @@
 //! The devices of the I/O processor's side: its memory, its interrupt controller, its two banks of
-//! DMA channels, its counters, the disc drive, and as much of the pads' port and the sound
-//! processor as answers that nothing is plugged in and that a transfer is done.
+//! DMA channels, its counters, and what they reach: the disc drive, the port of the pads and the
+//! memory cards, the USB ports and the sound processor.
 
 use std::collections::BTreeMap;
 
 use super::cdvd::Cdvd;
 use super::native::Watch;
 use super::sio2::Sio2;
+use super::spu2::Spu2;
 use super::usb::Usb;
 
 pub const RAM: usize = 2 << 20;
@@ -17,6 +18,7 @@ pub mod line {
     pub const SBUS: u32 = 1 << 1;
     pub const CDVD: u32 = 1 << 2;
     pub const DMA: u32 = 1 << 3;
+    pub const SPU: u32 = 1 << 9;
     pub const VBLANK_END: u32 = 1 << 11;
     pub const SIO2: u32 = 1 << 17;
     pub const USB: u32 = 1 << 22;
@@ -70,6 +72,7 @@ pub struct Drivers {
     counters: [Counter; 6],
     pub cdvd: Cdvd,
     pub sio2: Sio2,
+    pub spu: Spu2,
     usb: Usb,
     /// The registers that only keep what is written, by address.
     kept: BTreeMap<u32, u32>,
@@ -109,6 +112,7 @@ impl Drivers {
             counters: [Counter { count: 0, mode: 0x400, target: 0, fraction: 0, fired: false }; 6],
             cdvd: Cdvd::new(),
             sio2: Sio2::default(),
+            spu: Spu2::new(),
             usb: Usb::default(),
             kept: BTreeMap::new(),
             text: Vec::new(),
@@ -176,8 +180,10 @@ impl Drivers {
             0x1f80_8200..=0x1f80_823f => self.sio2.command((at >> 2 & 15) as usize),
             0x1f80_826c => self.sio2.status(),
             0x1f80_8270 => 0xf,
-            // The sound processor's two cores: a transfer is always done.
-            0x1f90_0344 | 0x1f90_0744 => 0x80,
+            0x1f90_0000..=0x1f90_07ff => {
+                let at = (at & 0x7ff) as usize;
+                u32::from(self.spu.read(at)) | u32::from(self.spu.read(at + 2)) << 16
+            }
             _ => self.kept.get(&at).copied().unwrap_or(0),
         }
     }
@@ -226,6 +232,8 @@ impl Drivers {
                         *control = merge(*control);
                         if *control & BUSY != 0 {
                             self.start(n);
+                        } else if matches!(n, SPU_0 | SPU_1) {
+                            self.spu.stop(usize::from(n == SPU_1));
                         }
                     }
                     _ => *tag = merge(*tag) & 0x00ff_ffff,
@@ -256,6 +264,13 @@ impl Drivers {
                 self.kept.insert(at, merge(old) & !2);
             }
             0x1f80_1600..=0x1f80_165b => self.usb.write((at >> 2 & 31) as usize, value & mask),
+            0x1f90_0000..=0x1f90_07ff => {
+                for half in 0..2 {
+                    if mask >> (16 * half) & 0xffff != 0 {
+                        self.spu.write((at & 0x7ff) as usize + 2 * half, (value >> (16 * half)) as u16);
+                    }
+                }
+            }
             0x1f80_8200..=0x1f80_823f => self.sio2.set_command((at >> 2 & 15) as usize, value & mask),
             // The pads' port starts what its queue holds, and has it done at once.
             0x1f80_8268 => {
@@ -300,8 +315,32 @@ impl Drivers {
             self.sio2.waited_for = true;
             return;
         }
-        let each = if matches!(n, SPU_0 | SPU_1) { 12 } else { 1 };
-        self.end_after(n, words * each);
+        if matches!(n, SPU_0 | SPU_1) {
+            return self.move_sound(n, address, words);
+        }
+        self.end_after(n, words);
+    }
+
+    /// The transfer of a channel of the sound processor, to it or from it.
+    fn move_sound(&mut self, n: usize, address: u32, words: u32) {
+        /// The cycles a word takes.
+        const EACH: u32 = 12;
+        let core = usize::from(n == SPU_1);
+        if self.spu.streams(core) {
+            return;
+        }
+        if self.dma[n].control & 1 == 0 {
+            for (at, half) in (0..).step_by(2).zip(self.spu.give(core, 2 * words as usize)) {
+                self.write_ram(address + at, 2, u32::from(half));
+            }
+        } else {
+            let halves: Vec<u16> = (0..2 * words).map(|at| get(&self.ram, (address + 2 * at) as usize & (RAM - 1), 2) as u16).collect();
+            if !self.spu.take(core, &halves) {
+                return;
+            }
+        }
+        self.dma[n].address = address + 4 * words;
+        self.end_after(n, words * EACH);
     }
 
     /// The port's answers to where their channel says.
@@ -371,6 +410,19 @@ impl Drivers {
                 self.raise(line::USB);
             }
         }
+        self.spu.advance(cycles);
+        for (core, n) in [SPU_0, SPU_1].into_iter().enumerate() {
+            if self.spu.streams(core) {
+                let (taken, last) = self.spu.streamed(core);
+                self.dma[n].address += 2 * taken;
+                if last {
+                    self.end(n);
+                }
+            }
+        }
+        if self.spu.interrupted() {
+            self.raise(line::SPU);
+        }
         if let Some(bytes) = self.cdvd.waiting() {
             self.take_sector(bytes);
         }
@@ -378,6 +430,9 @@ impl Drivers {
         while at < self.ending.len() {
             if self.ending[at].0 <= cycles {
                 let (_, n) = self.ending.remove(at);
+                if matches!(n, SPU_0 | SPU_1) {
+                    self.spu.moved(usize::from(n == SPU_1));
+                }
                 self.end(n);
             } else {
                 self.ending[at].0 -= cycles;

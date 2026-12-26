@@ -1,8 +1,10 @@
 //! The port of the pads and the memory cards: a queue of commands, each a run of bytes to one of
-//! the sockets with as many coming back. Two pads may be plugged in; the memory cards' sockets and
-//! the multitaps are empty.
+//! the sockets with as many coming back. Two pads and two memory cards may be plugged in; there are
+//! no multitaps.
 
 use std::collections::VecDeque;
+
+use super::card::Card;
 
 /// What the port says of a queue some device answered, and of one nothing did.
 const ANSWERED: u32 = 0x1100;
@@ -89,6 +91,7 @@ impl Pad {
 #[derive(Default)]
 pub struct Sio2 {
     pub pads: [Option<Pad>; 2],
+    pub cards: [Option<Card>; 2],
     /// The commands of the queue: the socket and the length of each, to the first empty one.
     queue: [u32; 16],
     sent: VecDeque<u8>,
@@ -146,14 +149,14 @@ impl Sio2 {
             let taken = if self.block == 0 { length } else { length.next_multiple_of(self.block) };
             let mut bytes: Vec<u8> = self.sent.drain(..taken.min(self.sent.len())).collect();
             bytes.resize(length, 0);
-            let pad = self.pads[(command & 1) as usize].as_mut().filter(|_| bytes.first() == Some(&1));
-            let mut out = match pad {
-                Some(pad) => {
-                    self.answered = true;
-                    pad.answer(&bytes)
-                }
-                None => vec![0xff; length],
+            let socket = (command & 1) as usize;
+            let answer = match bytes.first() {
+                Some(0x01) => self.pads[socket].as_mut().map(|pad| pad.answer(&bytes)),
+                Some(0x81) => self.cards[socket].as_mut().map(|card| card.answer(&bytes)),
+                _ => None,
             };
+            self.answered |= answer.is_some();
+            let mut out = answer.unwrap_or_else(|| vec![0xff; length]);
             out.resize(taken, 0);
             self.answers.extend(out);
         }

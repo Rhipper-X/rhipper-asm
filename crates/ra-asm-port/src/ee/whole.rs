@@ -376,7 +376,7 @@ impl Compiler for Built {
     }
 }
 
-/// The `main` of a ROM's executable: `NAME [--headless FRAMES [PICTURE EVERY]]`.
+/// The `main` of a ROM's executable: `NAME [DISC | --headless FRAMES [PICTURE EVERY]]`.
 ///
 /// # Safety
 /// `program` is what the executable's C has, and `argv` the `argc` arguments of its `main`.
@@ -419,6 +419,7 @@ fn run(rom: Vec<u8>, kept: [Vec<Compiled>; 2], args: &[String]) -> anyhow::Resul
     machine.compile_drivers_with(Box::new(Built { kept: of_drivers, beside: drivers }));
     plug(&mut machine);
     if !headless {
+        load(&mut machine, args.first().map(Path::new))?;
         return play(&mut machine);
     }
     let frames: u64 = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(250);
@@ -457,6 +458,23 @@ fn run(rom: Vec<u8>, kept: [Vec<Compiled>; 2], args: &[String]) -> anyhow::Resul
     Ok(())
 }
 
+/// Puts the disc of the image at `disc` in the tray, if there is one, and the user's memory card
+/// for its title in the first socket: a file in a folder a title, as the first console's are.
+pub fn load(machine: &mut Machine, disc: Option<&Path>) -> anyhow::Result<()> {
+    use ra_asm_platform::{host::Directory, ps2::card::Card};
+    let drivers = &mut machine.hardware.drivers;
+    if let Some(disc) = disc {
+        drivers.cdvd.insert(disc).map_err(|why| anyhow::anyhow!("cannot read the disc {}: {why}", disc.display()))?;
+    }
+    if let Some(saves) = Directory::user_saves() {
+        let title = drivers.cdvd.title().unwrap_or("bios").replace(['/', '\\', ':'], "_");
+        let path = saves.join(title).join("card0.ps2");
+        let card = Card::open(&path).with_context(|| format!("cannot open the memory card {}", path.display()))?;
+        drivers.sio2.cards[0] = Some(card);
+    }
+    Ok(())
+}
+
 /// Puts a pad in the first port.
 fn plug(machine: &mut Machine) {
     machine.hardware.drivers.sio2.pads[0] = Some(ra_asm_platform::ps2::sio2::Pad::default());
@@ -480,7 +498,8 @@ fn hold(machine: &mut Machine, press: &[(u64, u16)], frame: u64) {
 
 /// Runs the machine in a window until it is closed.
 pub fn play(machine: &mut Machine) -> anyhow::Result<()> {
-    use ra_asm_platform::host::{Input as _, Video as _};
+    use ra_asm_platform::host::{Audio as _, Input as _, Video as _};
+    use ra_asm_platform::ps2::spu2;
     use ra_asm_platform::window::{Shared, Window, windowed};
     let poll = |machine: &mut Machine, window: &mut Shared| {
         if let (Some(pad), Some(state)) = (&mut machine.hardware.drivers.sio2.pads[0], window.pad(0)) {
@@ -506,6 +525,7 @@ pub fn play(machine: &mut Machine) -> anyhow::Result<()> {
             }
         }
         poll(machine, &mut window);
+        window.play(&std::mem::take(&mut machine.hardware.drivers.spu.out), spu2::RATE);
         if !window.present(&machine.hardware.gs.screen()) {
             return Ok(());
         }

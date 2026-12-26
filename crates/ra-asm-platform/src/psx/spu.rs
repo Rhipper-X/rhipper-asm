@@ -10,7 +10,7 @@ const RAM_SIZE: usize = 512 * 1024;
 const VOICES: usize = 24;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     #[default]
     Off,
     Attack,
@@ -19,36 +19,37 @@ enum Phase {
     Release,
 }
 
+/// A voice, of this processor or of the second console's.
 #[derive(Debug, Clone, Default)]
-struct Voice {
+pub(crate) struct Voice {
     /// The address of the block being played, in bytes, and the loop's start.
-    at: usize,
-    repeat: usize,
+    pub at: usize,
+    pub repeat: usize,
     /// The block's samples, and the three before them for the interpolation.
-    samples: [i16; 28],
-    last: [i16; 3],
-    history: History,
+    pub samples: [i16; 28],
+    pub last: [i16; 3],
+    pub history: History,
     /// How far into the block the voice is, in 4096ths of a sample.
-    counter: u32,
-    phase: Phase,
+    pub counter: u32,
+    pub phase: Phase,
     /// The envelope's level, `0..=0x7fff`, and the cycles until its next step.
-    level: i32,
-    wait: u32,
+    pub level: i32,
+    pub wait: u32,
     /// The program set the loop's start itself: a block's own flag does not move it.
-    repeat_set: bool,
+    pub repeat_set: bool,
     /// Keyed on, and its first block not read yet, which lets go of the loop's start the program
     /// set until then: the block's own flag moves it.
-    fresh: bool,
+    pub fresh: bool,
     /// The voice's last output under its envelope, which bends the next voice's pitch when that
     /// one is modulated.
-    out: i32,
+    pub out: i32,
 }
 
 /// A volume as the hardware holds it: its level now, `-0x8000..=0x7fff`, which a sweep moves a
 /// step at a time toward its end, and the counter that times the steps.
 #[derive(Debug, Clone, Copy, Default)]
-struct Sweep {
-    level: i32,
+pub(crate) struct Sweep {
+    pub level: i32,
     counter: u32,
 }
 
@@ -56,7 +57,7 @@ impl Sweep {
     /// One sample's step by the volume register: a fixed volume is taken as written, a sweep
     /// moves linearly or exponentially, up or down, with the phase bit turning its step's sign,
     /// as the hardware's envelope formula has it.
-    fn step(&mut self, register: u16) {
+    pub(crate) fn step(&mut self, register: u16) {
         if register & 0x8000 == 0 {
             self.level = i32::from((register << 1).cast_signed());
             self.counter = 0;
@@ -531,20 +532,7 @@ impl Spu {
     /// step, and each time it passes zero the shift register takes in its parity and the timer is
     /// reloaded by the control register's shift.
     fn noise_step(&mut self) {
-        let control = self.regs[CONTROL / 2];
-        let shift = (control >> 10) & 0xf;
-        let step = i32::from((control >> 8) & 3) + 4;
-        let level = self.noise_level;
-        let parity = ((level >> 15) ^ (level >> 12) ^ (level >> 11) ^ (level >> 10) ^ 1) & 1;
-        self.noise_timer -= step;
-        if self.noise_timer < 0 {
-            self.noise_level = (level << 1) | parity;
-            let reload = 0x20000 >> shift;
-            self.noise_timer += reload;
-            if self.noise_timer < 0 {
-                self.noise_timer += reload;
-            }
-        }
+        step_noise(&mut self.noise_level, &mut self.noise_timer, self.regs[CONTROL / 2]);
     }
 
     /// The voice's sample now, of the four decoded samples about its counter by [`GAUSS`], or the
@@ -598,14 +586,9 @@ impl Spu {
         let sample = if ended {
             0
         } else {
-            let index = (voice.counter >> 12) as usize;
-            let between = (voice.counter >> 4 & 0xff) as usize;
-            // The decoded sample `back` before the one the counter is at.
-            let sample = |back: usize| i32::from(if index >= back { voice.samples[index - back] } else { voice.last[3 + index - back] });
-            let weighed = [(0xff - between, 3), (0x1ff - between, 2), (0x100 + between, 1), (between, 0)]
-                .map(|(weight, back)| (i32::from(GAUSS[weight]) * sample(back)) >> 15);
+            let weighed = voice.weighed();
             voice.counter += pitch;
-            if noise { noise_level } else { weighed.iter().sum() }
+            if noise { noise_level } else { weighed }
         };
         if reached {
             self.reached();
@@ -615,8 +598,44 @@ impl Spu {
 
     /// One sample's step of the voice's envelope, by the two ADSR registers.
     fn envelope(&mut self, n: usize) {
-        let (low, high) = (u32::from(self.regs[(n * 0x10 + 8) / 2]), u32::from(self.regs[(n * 0x10 + 10) / 2]));
-        let voice = &mut self.voices[n];
+        self.voices[n].envelope(self.regs[(n * 0x10 + 8) / 2], self.regs[(n * 0x10 + 10) / 2]);
+    }
+}
+
+/// One sample's step of a noise generator under the control register `control`.
+pub(crate) fn step_noise(noise: &mut u16, timer: &mut i32, control: u16) {
+    let shift = (control >> 10) & 0xf;
+    let step = i32::from((control >> 8) & 3) + 4;
+    let level = *noise;
+    let parity = ((level >> 15) ^ (level >> 12) ^ (level >> 11) ^ (level >> 10) ^ 1) & 1;
+    *timer -= step;
+    if *timer < 0 {
+        *noise = (level << 1) | parity;
+        let reload = 0x20000 >> shift;
+        *timer += reload;
+        if *timer < 0 {
+            *timer += reload;
+        }
+    }
+}
+
+impl Voice {
+    /// The sample at the counter, of the four decoded ones about it.
+    pub(crate) fn weighed(&self) -> i32 {
+        let index = (self.counter >> 12) as usize;
+        let between = (self.counter >> 4 & 0xff) as usize;
+        // The decoded sample `back` before the one the counter is at.
+        let sample = |back: usize| i32::from(if index >= back { self.samples[index - back] } else { self.last[3 + index - back] });
+        [(0xff - between, 3), (0x1ff - between, 2), (0x100 + between, 1), (between, 0)]
+            .map(|(weight, back)| (i32::from(GAUSS[weight]) * sample(back)) >> 15)
+            .iter()
+            .sum()
+    }
+
+    /// One sample's step of the envelope, by the two ADSR registers.
+    pub(crate) fn envelope(&mut self, low: u16, high: u16) {
+        let (low, high) = (u32::from(low), u32::from(high));
+        let voice = self;
         let sustain_level = (((low & 0xf) + 1) * 0x800) as i32;
         // Each phase's rate: exponential or linear, rising or falling, a shift and a step.
         let (exponential, rising, shift, step) = match voice.phase {
