@@ -545,8 +545,9 @@ impl Class {
             4 if rs == rt => Self::Ends(End::Jump(taken)),
             4..=7 | 20..=23 => branch,
             16 if rs == 8 || rs == 16 && word & 63 == 24 => Self::Leaves,
-            17 if rs == 8 => branch,
-            18 if rs == 8 => Self::Leaves,
+            // On the one condition there is. Another names none: that word is data.
+            17 if rs == 8 && rt < 4 => branch,
+            17 | 18 if rs == 8 => Self::Leaves,
             19 | 29 | 48 | 50 | 52 | 53 | 56 | 58..=61 => Self::Leaves,
             _ => Self::Plain,
         }
@@ -876,6 +877,8 @@ mod tests {
         let region = region(&[ADDIU, SYSCALL]).expect("there is code");
         assert_eq!(region.blocks, [Block { start: 0x8000_1000, words: vec![ADDIU], end: End::Leaves(0x8000_1004) }]);
         assert_eq!(self::region(&[SYSCALL]), None);
+        // The float 2500, which reads as a branch on a condition the float unit has not.
+        assert_eq!(self::region(&[0x451c_4000, ADDIU]), None);
     }
 
     #[test]

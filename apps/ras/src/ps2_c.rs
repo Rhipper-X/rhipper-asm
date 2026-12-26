@@ -677,6 +677,21 @@ mod tests {
         with_builder("strings", script);
     }
 
+    /// Who registers a handler keeps the `$gp` of the program that asks, which only machine code can
+    /// take; a base of the program's own data is none of it.
+    #[test]
+    fn a_function_that_keeps_its_callers_gp_is_seen() {
+        let script = "import ee, struct\n\
+            elf = type('Elf', (), {})()\n\
+            def asks(gp, *words):\n\
+            \x20   elf.gp, elf.read = gp, lambda at, size: struct.pack(f'<{len(words)}I', *words)\n\
+            \x20   return ee.keeps_gp(elf, 0x1000, 4 * len(words))\n\
+            move, store, load, back = 0x0380102d, 0xac5c000c, 0x8f820010, 0x03e00008\n\
+            assert asks(0, move, back) and asks(0, store, back)\n\
+            assert not asks(0, load, back) and not asks(0x2000, move, back)\n";
+        with_builder("gp", script);
+    }
+
     /// Who may go by a function's address: the code that calls it or makes its address, and the
     /// words of the data. One nobody else names needs no jump where it was.
     #[test]

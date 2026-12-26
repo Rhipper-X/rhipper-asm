@@ -788,6 +788,15 @@ def asks(elf, at, size, changes):
     return liveness(elf, at, size, changes)[0][0] & NO_ARGUMENT
 
 
+def keeps_gp(elf, at, size):
+    """Whether a function of a program whose header has no `$gp`, as the kernel's, moves or stores its
+    caller's: who registers a handler has it called with it. C has no name for that."""
+    def takes(w):
+        op, rs, rt = w >> 26, w >> 21 & 31, w >> 16 & 31
+        return op == 0 and 28 in (rs, rt) or op in (31, 40, 41, 43, 63) and rt == 28
+    return not elf.gp and any(takes(w) for w, in struct.iter_unpack('<I', elf.read(at, size & ~3)))
+
+
 def relies(elf, at, size, changes):
     """The functions machine code calls with a value of its own in a register the convention gives to
     the callee, and reads after, since its compiler knew that the callee `changes` it not."""
@@ -879,6 +888,8 @@ def build(directory, path, out, only=None):
         elif any(w >> 26 in (9, 25) and w >> 16 & 31 == 28 or w >> 26 == 0 and w >> 11 & 31 == 28 and w & 63 > 7
                  for w, in struct.iter_unpack('<I', elf.read(int(f['addr'], 16), f['size'] & ~3))):
             kept[name] = 'it sets $gp'
+        elif keeps_gp(elf, int(f['addr'], 16), f['size']):
+            kept[name] = "it keeps its caller's $gp"
     # A function with a list of arguments as long as its caller likes puts the registers' at the top
     # of its frame, right below those on the stack, and walks from the one to the other. The C has
     # no more than the registers', so it stays, and so does who puts arguments of its on the stack.
