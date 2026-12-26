@@ -277,6 +277,20 @@ fn a_table_of_jumps_ends_at_its_bound() {
     }
 }
 
+/// A callback without a frame begins where its address says, not at what is left of dead code
+/// before it, which only runs into it.
+#[test]
+fn a_callback_begins_where_its_address_says() {
+    let callback = THIRD + 0x10;
+    let (high, low) = (i(0x0f, 0, A1, (callback >> 16) as u16), addiu(A1, A1, callback as u16 as i16));
+    let hands_over = vec![addiu(SP, SP, -16), sd(RA, 0), high, low, jal(SECOND), NOP, ld(RA, 0), JR_RA, addiu(SP, SP, 16)];
+    let takes = vec![r(A0, A1, V0, 0, 0x21), JR_RA, NOP];
+    let dead = vec![addiu(V0, 0, 1), NOP, addiu(V0, V0, 1), NOP];
+    let answers = vec![addiu(V0, A0, 5), addiu(V0, V0, 2), JR_RA, NOP];
+    let raised = raised(&[(AT, hands_over), (SECOND, takes), (THIRD, [dead, answers].concat())]);
+    assert!(raised.found.contains(&callback), "{callback:#x} was not found");
+}
+
 /// The middle of an interrupt's handler, where it changes to a stack of its own in two halves, is
 /// no function: compiled as one it would change registers the handler has yet to save.
 #[test]

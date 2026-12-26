@@ -117,7 +117,8 @@ fn kind_color(kind: Kind) -> Color32 {
     theme::lane(match kind {
         Kind::Ps1Disc => 0,
         Kind::Ps1Program => 1,
-        Kind::Ps1Bios => 2,
+        Kind::Ps1Bios | Kind::Ps2Bios => 2,
+        Kind::Ps2Disc => 3,
         Kind::Console => 4,
         Kind::Windows => 6,
         Kind::Library => 7,
@@ -276,22 +277,37 @@ impl App {
         }
     }
 
+    /// Whether the title open is a PS2's, whose BIOS is another.
+    fn is_ps2(&self) -> bool {
+        matches!(&self.title, Late::Here(title) if title.kind.is_ps2())
+    }
+
     fn pick_bios(&mut self) {
-        let dialog = rfd::FileDialog::new().set_title("The PS1 BIOS ROM").add_filter("BIOS ROMs", &["bin", "rom"]);
+        let title = if self.is_ps2() { "The PS2 BIOS ROM" } else { "The PS1 BIOS ROM" };
+        let dialog = rfd::FileDialog::new().set_title(title).add_filter("BIOS ROMs", &["bin", "rom"]);
         if let Some(path) = dialog.pick_file() {
             self.set_bios(path);
         }
     }
 
+    /// Has the titles of the open one's console boot through the ROM at `path`.
     fn set_bios(&mut self, path: PathBuf) {
-        self.settings.bios = Some(path);
-        self.settings.use_bios = true;
+        if self.is_ps2() {
+            self.settings.ps2_bios = Some(path);
+        } else {
+            self.settings.bios = Some(path);
+            self.settings.use_bios = true;
+        }
         self.preview = None;
         self.save();
     }
 
-    /// The BIOS the PS1 titles boot through, when one is chosen and on.
+    /// The BIOS the open title boots through: the PS1's when one is chosen and on, the PS2's when
+    /// one is chosen.
     fn bios(&self) -> Option<PathBuf> {
+        if self.is_ps2() {
+            return self.settings.ps2_bios.clone();
+        }
         self.settings.bios.clone().filter(|_| self.settings.use_bios)
     }
 
@@ -378,7 +394,8 @@ impl App {
     fn start_preview(&mut self) {
         let (Some(ras), Late::Here(title)) = (&self.ras, &self.title) else { return };
         let bios = self.bios().filter(|_| title.kind.takes_bios());
-        let frames = if bios.is_some() || title.kind == Kind::Ps1Bios { PREVIEW_BIOS_FRAMES } else { PREVIEW_FRAMES };
+        let frames =
+            if bios.is_some() || title.kind == Kind::Ps1Bios || title.kind.is_ps2() { PREVIEW_BIOS_FRAMES } else { PREVIEW_FRAMES };
         // the last preview ends, and its directory goes, before this one's is made
         self.preview = None;
         let dir = std::env::temp_dir().join(format!("rhipper-asm-preview-{}", std::process::id()));
@@ -420,6 +437,14 @@ impl App {
     }
 
     fn bios_choice(&mut self, ui: &mut Ui) {
+        if self.is_ps2() {
+            let label =
+                self.settings.ps2_bios.as_ref().map_or("Choose a PS2 BIOS…".to_owned(), |bios| format!("PS2 BIOS: {}", file_name(bios)));
+            if ui.button(label).on_hover_text("PS2 discs start from this ROM").clicked() {
+                self.pick_bios();
+            }
+            return;
+        }
         let Some(bios) = self.settings.bios.clone() else {
             if ui.button("Choose a PS1 BIOS…").on_hover_text("PS1 titles run without one, on the engine's own BIOS calls").clicked() {
                 self.pick_bios();
@@ -584,6 +609,12 @@ impl App {
             ui.label(RichText::new(why).color(theme::warn_text()));
             return;
         }
+        if title.kind == Kind::Ps2Disc && self.settings.ps2_bios.is_none() {
+            ui.label(
+                RichText::new("A PS2 disc starts from the console's BIOS: choose its ROM at the top right.").color(theme::warn_text()),
+            );
+            return;
+        }
         let mut work = None;
         ui.horizontal(|ui| {
             if widgets::action(ui, "▶  Run from IR", theme::debug(), !busy)
@@ -602,7 +633,11 @@ impl App {
             }
             if title.exports() {
                 let out = title.port(&self.ports).exported(&self.ports);
-                let hover = format!("A folder that runs by itself, with the game's data in it: no disc needed.\nThe C of the game and the BIOS, and a report of how much is C, go along. In\n{}", out.display());
+                let hover = format!(
+                    "A folder that runs by itself, with the game's data in it: no disc needed.\n\
+                     The C of the game and the BIOS, and a report of how much is C, go along. In\n{}",
+                    out.display()
+                );
                 if widgets::action(ui, "Export", theme::accent(), !busy && self.built).on_hover_text(hover).clicked() {
                     work = Some(Work::Export);
                 }
@@ -661,6 +696,12 @@ impl App {
                         if ui.button("Use this BIOS for PS1 titles").on_hover_text(hover).clicked() {
                             bios = Some(title.path.clone());
                         }
+                    }
+                    if title.kind == Kind::Ps2Bios
+                        && self.settings.ps2_bios.as_ref() != Some(&title.path)
+                        && ui.button("Use this BIOS for PS2 discs").on_hover_text("PS2 discs then start from this ROM").clicked()
+                    {
+                        bios = Some(title.path.clone());
                     }
                 });
                 if console {

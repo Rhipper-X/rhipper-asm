@@ -17,6 +17,8 @@ pub(crate) struct Settings {
     pub bios: Option<PathBuf>,
     /// Whether they do: without it the engine answers the BIOS calls itself.
     pub use_bios: bool,
+    /// The BIOS ROM the PS2 discs start from.
+    pub ps2_bios: Option<PathBuf>,
     pub theme: String,
 }
 

@@ -38,7 +38,7 @@ pub(crate) struct Options {
 
 /// Where the run's library is: the directory `RA_PORT_LIBRARY` names, else beside this
 /// executable, where the same build of the workspace puts it.
-fn library_dir() -> Result<PathBuf> {
+pub(crate) fn library_dir() -> Result<PathBuf> {
     let dir = if let Some(dir) = std::env::var_os("RA_PORT_LIBRARY") {
         PathBuf::from(dir)
     } else {

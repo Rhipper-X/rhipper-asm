@@ -492,6 +492,13 @@ fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
     machine.compile_drivers_with(Box::new(Built { kept: of_drivers, beside: drivers }));
     machine.compile_programs_with(Programs::beside(&cache, programs)?);
     plug(&mut machine);
+    // An export has its disc as a folder beside it.
+    let folder = std::env::current_exe()?.with_file_name(ra_asm_lift::port::DATA);
+    let disc = if folder.is_dir() {
+        Some(folder.join(ra_asm_platform::extract::MAP)).filter(|map| map.is_file()).map(|map| map.to_string_lossy().into_owned())
+    } else {
+        disc
+    };
     if !headless {
         load(&mut machine, args.first().or(disc.as_ref()).map(Path::new))?;
         return play(&mut machine);
@@ -536,10 +543,69 @@ fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A run of a ROM that nothing was built of: its code is compiled as it is met.
+pub struct Run<'a> {
+    pub rom: Vec<u8>,
+    pub disc: Option<&'a Path>,
+    /// Without a window, and for that many frames.
+    pub frames: Option<u64>,
+    /// Where each frame goes as a picture, `frame-<n>.png`.
+    pub pictures: Option<&'a Path>,
+    /// The state of the first pad, each from a frame on.
+    pub pads: &'a [(u64, ra_asm_platform::pad::State)],
+    /// Where the code compiled is kept for the next run.
+    pub kept: &'a Path,
+}
+
+/// Runs a ROM in a window, or its first frames without one.
+pub fn run_rom(run: Run) -> anyhow::Result<()> {
+    let mut machine = Machine::new(run.rom);
+    let [main, drivers] = if run.frames.is_some() { Beside::new(run.kept)? } else { Beside::shown(run.kept)? };
+    machine.compile_with(Box::new(main));
+    machine.compile_drivers_with(Box::new(drivers));
+    machine.compile_programs_with(Programs::both(run.kept)?);
+    plug(&mut machine);
+    let Some(frames) = run.frames else {
+        load(&mut machine, run.disc)?;
+        return play(&mut machine);
+    };
+    // A run that is looked at changes nothing of the user's.
+    if let Some(disc) = run.disc {
+        insert(&mut machine, disc)?;
+    }
+    if let Some(dir) = run.pictures {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot make {}", dir.display()))?;
+    }
+    for frame in 1..=frames {
+        if let (Some(pad), Some((_, state))) =
+            (&mut machine.hardware.drivers.sio2.pads[0], run.pads.iter().rev().find(|(from, _)| *from <= frame))
+        {
+            pad.buttons = !state.buttons;
+            pad.sticks = state.sticks;
+        }
+        machine.frame();
+        machine.hardware.drivers.spu.out.clear();
+        let screen = machine.hardware.gs.screen();
+        if let Some(dir) = run.pictures {
+            std::fs::write(dir.join(format!("frame-{frame:05}.png")), ra_asm_platform::png::encode(&screen))?;
+        }
+    }
+    Ok(())
+}
+
+/// The file the console's own settings (its language, its clock's zone) are kept in.
+fn settings() -> Option<std::path::PathBuf> {
+    ra_asm_platform::host::Directory::user_saves().map(|saves| saves.join("ps2-settings.bin"))
+}
+
 /// Puts the disc of the image at `disc` in the tray, if there is one, and the user's memory card
-/// for its title in the first socket: a file in a folder a title, as the first console's are.
+/// for its title in the first socket: a file in a folder a title, as the first console's are. The
+/// console has the settings it was left with.
 pub fn load(machine: &mut Machine, disc: Option<&Path>) -> anyhow::Result<()> {
     use ra_asm_platform::host::Directory;
+    if let Some(kept) = settings().and_then(|path| std::fs::read(path).ok()) {
+        machine.hardware.drivers.cdvd.set_settings(&kept);
+    }
     if let Some(disc) = disc {
         insert(machine, disc)?;
     }
@@ -591,7 +657,8 @@ pub fn play(machine: &mut Machine) -> anyhow::Result<()> {
         }
     };
     windowed();
-    let window = Window::open("PlayStation 2 BIOS").context("cannot open a window")?;
+    let title = machine.hardware.drivers.cdvd.title().unwrap_or("PlayStation 2 BIOS").to_owned();
+    let window = Window::open(&title).context("cannot open a window")?;
     let mut window = Shared(std::rc::Rc::new(std::cell::RefCell::new(window)));
     loop {
         let before = machine.hardware.frames;
@@ -608,6 +675,13 @@ pub fn play(machine: &mut Machine) -> anyhow::Result<()> {
             }
         }
         poll(machine, &mut window);
+        let drive = &mut machine.hardware.drivers.cdvd;
+        if std::mem::take(&mut drive.changed)
+            && let Some(path) = settings()
+            && let Err(why) = std::fs::create_dir_all(path.with_file_name("")).and_then(|()| std::fs::write(&path, drive.settings()))
+        {
+            eprintln!("ra: the console's settings are not kept: {why}");
+        }
         window.play(&std::mem::take(&mut machine.hardware.drivers.spu.out), spu2::RATE);
         if !window.present(&machine.hardware.gs.screen()) {
             return Ok(());

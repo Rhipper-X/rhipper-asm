@@ -2431,6 +2431,7 @@ dependencies = [
  "ra-asm-msp430",
  "ra-asm-pe",
  "ra-asm-platform",
+ "ra-asm-port",
  "ra-asm-ppc",
  "ra-asm-riscv",
  "ra-asm-sh",

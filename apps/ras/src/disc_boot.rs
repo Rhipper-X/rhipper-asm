@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::Context;
 use ra_asm_platform::disc::{Cooked, Disc};
 use ra_asm_platform::iso::Iso;
+use ra_asm_platform::ps2::cdvd::boot_line;
 
 /// The twelve bytes that open every raw 2352-byte sector.
 const SYNC: [u8; 12] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
@@ -47,13 +48,23 @@ pub(crate) fn programs(path: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
     Ok(programs)
 }
 
+/// Whether the disc at `path` is one of the second console's, whose `SYSTEM.CNF` has a `BOOT2` line.
+pub(crate) fn is_second(path: &Path) -> bool {
+    let iso = Disc::open(path).ok().and_then(|disc| Iso::open(Cooked::new(disc)).ok());
+    let cnf = iso.and_then(|mut iso| iso.file("\\SYSTEM.CNF;1"));
+    cnf.is_some_and(|cnf| boot_line(&String::from_utf8_lossy(&cnf), "BOOT2").is_some())
+}
+
 fn boot(path: &Path) -> anyhow::Result<((String, Vec<u8>), Iso<Cooked>)> {
     let disc = Disc::open(path).map_err(anyhow::Error::msg)?;
     let Ok(mut iso) = Iso::open(Cooked::new(disc)) else {
         anyhow::bail!("{} holds no ISO 9660 file system on its first data track", path.display());
     };
     let name = match iso.file("\\SYSTEM.CNF;1") {
-        Some(cnf) => boot_name(&String::from_utf8_lossy(&cnf)).context("SYSTEM.CNF has no BOOT line")?,
+        Some(cnf) => {
+            let cnf = String::from_utf8_lossy(&cnf);
+            boot_line(&cnf, "BOOT2").or_else(|| boot_name(&cnf)).context("SYSTEM.CNF has no BOOT line")?
+        }
         None => "PSX.EXE".to_owned(),
     };
     let bytes = iso.file(&name).with_context(|| format!("{name} is not on the disc {}", path.display()))?;
