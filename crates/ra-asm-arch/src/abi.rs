@@ -63,6 +63,9 @@ pub struct Abi {
     pub open: bool,
     /// Whether a result in two registers is all 64 bits of each, not the halves of 64.
     pub whole_pairs: bool,
+    /// Whether the raised code runs on the stacks the program made for its threads, which have
+    /// room for the frames it had and not for wider ones.
+    pub own_stacks: bool,
 }
 
 impl Abi {
@@ -137,6 +140,7 @@ pub const WIN64: Abi = Abi {
     single_floats: false,
     open: false,
     whole_pairs: false,
+    own_stacks: false,
 };
 
 /// The 32-bit x86 conventions as one: the stack carries the parameters (`cdecl`, `stdcall`),
@@ -161,6 +165,7 @@ pub const X86: Abi = Abi {
     single_floats: false,
     open: false,
     whole_pairs: false,
+    own_stacks: false,
 };
 
 /// The Arm 64-bit procedure call standard: `x0` to `x7` and `v0` to `v7` by their place in each
@@ -206,6 +211,7 @@ pub const AAPCS64: Abi = Abi {
     single_floats: false,
     open: false,
     whole_pairs: false,
+    own_stacks: false,
 };
 
 /// The Arm 32-bit procedure call standard, base variant: `r0` to `r3` carry every parameter,
@@ -228,6 +234,7 @@ pub const AAPCS32: Abi = Abi {
     single_floats: false,
     open: false,
     whole_pairs: false,
+    own_stacks: false,
 };
 
 /// MIPS o32: `a0` to `a3` (`$4` to `$7`) by their place, `$f12` and `$f14` for the floats while
@@ -277,6 +284,7 @@ pub const O32: Abi = Abi {
     single_floats: false,
     open: false,
     whole_pairs: false,
+    own_stacks: false,
 };
 
 /// MIPS n32: `a0` to `a7` (`$4` to `$11`) and `$f12` to `$f19`, no home space, the 64-bit FPU
@@ -318,6 +326,7 @@ pub const N32: Abi = Abi {
     single_floats: false,
     open: false,
     whole_pairs: false,
+    own_stacks: false,
 };
 
 /// MIPS EABI as the programs of the `PlayStation` 2's main processor keep it: the registers of
@@ -365,6 +374,7 @@ pub const EABI64: Abi = Abi {
     single_floats: true,
     open: true,
     whole_pairs: true,
+    own_stacks: true,
 };
 
 /// Every convention the lift knows.

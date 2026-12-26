@@ -370,12 +370,14 @@ fn run(f: &mut Function, abi: Option<&Abi<'_>>, target: Target) {
             (true, false) => abi.own.dynamic_below,
             (true, true) => abi.own.dynamic_below.max(4096),
         };
-        let below = abi.own.frame_below.max(16) + 16 + slack;
+        // On the program's own stacks a frame is as large as it was.
+        let own = target.own_stacks();
+        let below = if own { abi.own.frame_below } else { abi.own.frame_below.max(16) + 16 } + slack;
         let entry = target.entry_misalignment();
         let above = target.first_stack_arg() as u64 + (abi.own.stack_bytes(target) as u64).max(copied);
         // A call through a pointer reads the universal dwords above its stack pointer, whatever
         // lies there: the room above covers them.
-        let size = below + entry + above + 64 + 4 * abi.extra_dwords as u64;
+        let size = below + entry + above + if own { 0 } else { 64 + 4 * abi.extra_dwords as u64 };
         let frame = f.new_value("frame", Type::Ptr);
         prologue.push(Instruction {
             result: Some(frame),

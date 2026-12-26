@@ -435,6 +435,11 @@ impl Target {
         self.abi().whole_pairs
     }
 
+    /// Whether the raised code runs on the program's own stacks.
+    pub fn own_stacks(self) -> bool {
+        self.abi().own_stacks
+    }
+
     /// Whether any function may have callers the program does not show.
     pub fn open(self) -> bool {
         self.abi().open

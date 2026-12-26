@@ -714,6 +714,40 @@ mod tests {
         with_builder("asks", script);
     }
 
+    /// A word of the data that lies alone leads into the middle of a function only where code can
+    /// begin: past a jump that is always taken and its slot.
+    #[test]
+    fn a_number_that_looks_like_an_address_leads_nowhere() {
+        let script = "import ee, struct\n\
+            class Elf: pass\n\
+            elf = Elf()\n\
+            add, back, branch = 0x24420001, 0x03e00008, 0x10000003\n\
+            memory = struct.pack('<8I', add, add, back, add, 0, add, branch, 0)\n\
+            elf.read = lambda at, size: memory[at - 0x1000:at - 0x1000 + size]\n\
+            assert [n for n in range(1, 9) if ee.begins(elf, 0x1000, 0x1000 + 4 * n)] == [3, 4, 5, 7, 8]\n\
+            assert not ee.by_register(elf, 0x1000, 32)\n";
+        with_builder("begins", script);
+    }
+
+    /// Who loads a quadword into an argument's register hands it on whole, through one that only
+    /// calls too; who sets the register to something else on the way does not.
+    #[test]
+    fn who_passes_a_quadword_in_a_register_is_seen() {
+        let script = "import ee, struct\n\
+            class Elf: pass\n\
+            elf = Elf()\n\
+            call = lambda at: 3 << 26 | at >> 2\n\
+            back, load, sets = 0x03e00008, 0x78650000, 0x24050001\n\
+            code = [[back, 0, 0], [call(0x1000), 0, back], [call(0x1010), load, back], [sets, call(0x1000), back], [load, call(0x1030), back]]\n\
+            memory = b''.join(struct.pack('<4I', *words, 0) for words in code)\n\
+            elf.read = lambda at, size: memory[at - 0x1000:at - 0x1000 + size]\n\
+            functions = {name: {'addr': hex(0x1000 + 16 * n), 'size': 16} for n, name in enumerate(['takes', 'between', 'loads', 'other', 'far'])}\n\
+            give = ee.givers(elf, functions)\n\
+            assert give(0x1000, 5) == {'between', 'loads'}, give(0x1000, 5)\n\
+            assert not give(0x1000, 4)\n";
+        with_builder("givers", script);
+    }
+
     /// The upper half of a register a function hands back is a variable of its C; that of an
     /// argument may hold something, and the function stays as it was.
     #[test]

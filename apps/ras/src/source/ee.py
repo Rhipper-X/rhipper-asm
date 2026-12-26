@@ -517,6 +517,23 @@ def targets(elf, at, size):
             yield at + n + 4 + ((w & 0xffff ^ 0x8000) - 0x8000) * 4
 
 
+def by_register(elf, at, size):
+    """Whether machine code jumps by a register that is not `$ra`."""
+    return any(w & 0xfc1fffff == 8 and w >> 21 != 31 for w, in struct.iter_unpack('<I', elf.read(at, size & ~3)))
+
+
+def begins(elf, at, to):
+    """Whether code can begin at `to`, in the middle of a function at `at`, for an address that lies
+    alone in the data: past a jump that is always taken, its slot and the padding. Any other such
+    word is a number that looks like an address: a pair of coordinates, a float, a few letters."""
+    words = struct.unpack(f'<{(to - at) // 4}I', elf.read(at, to - at))
+    n = len(words) - 1
+    while n >= 0 and not words[n]:
+        n -= 1
+    # `j`, `jr` and `b` (`beq $0, $0`); the last word that is no `nop` is one, or its slot.
+    return any(w >> 26 == 2 or w & 0xfc1fffff == 8 or w >> 16 == 0x1000 for w in words[max(n - 1, 0):n + 1])
+
+
 def stored(elf, at, size):
     """Where machine code stores registers in its frame: the frame's size, and offset -> registers."""
     frame, stores = 0, collections.defaultdict(set)
@@ -613,6 +630,54 @@ def changed_by(elf, functions):
 
     memo = {}
     return lambda at: memo[at] if at in memo else memo.setdefault(at, changes(at))
+
+
+def whole(w):
+    """The register an instruction writes all 128 bits of, if it does: `lq`, `qmfc2`, a parallel one."""
+    if w >> 26 == 30 or w >> 21 == 0x241:
+        return w >> 16 & 31
+    if w >> 26 == 28 and w & 63 in (8, 9, 40, 41):
+        return w >> 11 & 31
+    return None
+
+
+def givers(elf, functions):
+    """Who hands a function a quadword in a register, as a function of its address and the register:
+    those that call it and make one there, and those between, that leave there what they were given."""
+    callers, makes, writes = collections.defaultdict(set), {}, {}
+    for f in functions.values():
+        at = int(f['addr'], 16)
+        for to in targets(elf, at, f['size']):
+            callers[to].add(at)
+        words = [w for w, in struct.iter_unpack('<I', elf.read(at, f['size'] & ~3))]
+        makes[at] = {whole(w) for w in words}
+        writes[at] = 0
+        for w in words:
+            writes[at] |= effects(w)[1]
+    named = {int(f['addr'], 16): name for name, f in functions.items()}
+
+    def give(at, register):
+        # From the function up through those that write nothing there, then down again from each
+        # that makes a quadword to those it reaches the function by.
+        above, work = {at: set()}, [at]
+        while work:
+            to = work.pop()
+            for its in callers[to]:
+                if its in above:
+                    above[its].add(to)
+                    continue
+                above[its] = {to}
+                if register not in makes[its] and not writes[its] >> register & 1:
+                    work.append(its)
+        out, work = set(), [its for its in above if its != at and register in makes[its]]
+        while work:
+            its = work.pop()
+            if its != at and its not in out:
+                out.add(its)
+                work += above[its]
+        return {named[its] for its in out}
+
+    return give
 
 
 # What a caller by the convention hands nothing in: `$at` to `$v1`, `$t4` to `$t7`, `$t8` and `$t9`,
@@ -742,7 +807,7 @@ def build(directory, path, out, only=None):
             kept.setdefault(name, 'it may pass a value in a register that carries no arguments')
     # A function that still names the machine's state takes or leaves something in the upper half of a
     # register, which C has no way to say: it stays, and so does who calls it and whom it calls.
-    calls, quad, switches = {}, set(), set()
+    calls, quad, switches, give = {}, set(), set(), givers(elf, functions)
     for name, (file, start, end, params) in found.items():
         lines = files[file]
         lines[start + 1:end] = upper_halves(lines[start + 1:end], params)
@@ -756,7 +821,12 @@ def build(directory, path, out, only=None):
         kept.setdefault(name, 'it takes or leaves a quadword in a register')
         file, start, end, _ = found[name]
         if not re.search(r'\bstate\b.* = ', '\n'.join(re.sub(r'^\s*[\w ]+\*?\w+ = ', '', line) for line in files[file][start + 1:end])):
-            continue  # It only looks at what is there, which is nothing anyone gave it.
+            # It only looks at what is there: a quadword in an argument's register, where one gave it any.
+            looks = {int(n) - 5 for line in files[file][start + 1:end] for n in re.findall(r'\bstate \+ (\d+)', line)}
+            for n in looks & {*range(4, 12)}:
+                for other in give(int(functions[name]['addr'], 16), n):
+                    kept.setdefault(other, 'it passes a quadword in a register')
+            continue
         for other in calls[name] | {n for n, c in calls.items() if name in c}:
             kept.setdefault(other, 'it may pass a quadword in a register')
 
@@ -922,10 +992,15 @@ def build(directory, path, out, only=None):
     def jumps(at):
         """Whether the function at `at` jumps by a register that is not `$ra`, and its C has a `switch`:
         where the lift found no table, the C still goes through it into the machine code."""
-        if named_at[at] not in switches:
-            return False
-        words = struct.iter_unpack('<I', elf.read(at, functions[named_at[at]]['size'] & ~3))
-        return any(w & 0xfc1fffff == 8 and w >> 21 != 31 for w, in words)
+        return named_at[at] in switches and by_register(elf, at, functions[named_at[at]]['size'])
+
+    def lone(at, table):
+        """The words of `table`, too few for a table of jumps, that may lead into the function at `at`:
+        all of them where it jumps by a register and the lift found no table."""
+        name = named_at.get(at)
+        if name is None or name not in switches and by_register(elf, at, functions[name]['size']):
+            return table
+        return [w for w in table if begins(elf, at, w)]
 
     for _, offset, start, _, length, *_ in elf.segments:
         words = struct.unpack_from(f'<{length // 4}I', elf.data, offset)
@@ -941,7 +1016,7 @@ def build(directory, path, out, only=None):
                     its = covered[k] if covered[k][0] <= w < covered[k][1] else (w, w)
             if its != whose:
                 if whose and not (len(table) >= 3 and named_at.get(whose[0]) in needs and jumps(whose[0])):
-                    into.update(table)
+                    into.update(table if len(table) >= 3 else lone(whose[0], table))
                 table, whose = [], its
             if its:
                 table.append(w)
