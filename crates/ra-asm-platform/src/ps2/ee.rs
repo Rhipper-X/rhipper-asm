@@ -142,9 +142,9 @@ pub struct Ee {
     pages: Vec<u32>,
     /// The instructions run.
     pub steps: u64,
-    /// The last exceptions but the system calls and interrupts: the code, the instruction and the
-    /// address it was about.
-    pub faults: std::collections::VecDeque<(u32, u32, u32)>,
+    /// The last exceptions but the system calls and interrupts: the code, the instruction, the
+    /// address it was about, and the registers there.
+    pub faults: std::collections::VecDeque<(u32, u32, u32, [u32; 32])>,
 }
 
 impl Default for Ee {
@@ -430,7 +430,7 @@ impl Ee {
             if self.faults.len() == 16 {
                 self.faults.pop_front();
             }
-            self.faults.push_back((code, current, self.cop0[BAD_ADDRESS]));
+            self.faults.push_back((code, current, self.cop0[BAD_ADDRESS], self.r.map(|r| r as u32)));
         }
         let status = self.cop0[STATUS];
         self.cop0[CAUSE] = self.cop0[CAUSE] & !0x7c | code << 2;

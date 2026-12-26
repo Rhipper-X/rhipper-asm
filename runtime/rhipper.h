@@ -41,7 +41,9 @@
 #define RA_PACKED_END __attribute__((packed))
 #define RA_UNREACHABLE() __builtin_unreachable()
 #define RA_CONSTRUCTOR(name) __attribute__((constructor)) static void name(void)
-#define RA_UNALIGNED(type, name) typedef type __attribute__((aligned(1))) name;
+// Reading a field's address back by such a type is the field to GCC, which is aligned: `may_alias`
+// keeps the two apart.
+#define RA_UNALIGNED(type, name) typedef type __attribute__((aligned(1), may_alias)) name;
 #endif
 
 typedef unsigned __int128 ra_u128;

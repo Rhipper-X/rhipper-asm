@@ -400,7 +400,8 @@ pub fn resolve_mips(image: &Image, block: &[Instr], predecessors: &[&[Instr]], f
         Some((mips_constant(image, function, &context, add_at, high)?, mips_scaled_index(&context, add_at, scaled)?))
     })?;
     let address = base.wrapping_add(entry.disp as u64) & 0xffff_ffff;
-    let (count, bound) = mips_bound(&context, shifted, index).unzip();
+    let bound = mips_bound(&context, shifted, index).or_else(|| mips_bound_above(predecessors, function, index));
+    let (count, bound) = bound.unzip();
     let table = read_table(image, address, 4, count, Relative::Absolute, index, load.address)?;
     Some(Table { bound, ..table })
 }
@@ -596,20 +597,37 @@ fn mips_scaled_index(blocks: &[&[Instr]], until: usize, reg: Register) -> Option
 
 /// The number of entries `sltiu c, idx, n` bounds a MIPS index to, with the compare's address,
 /// when a `beqz c` or `bnez c` after it in its block branches on the result and nothing writes the
-/// index between the compare and its shift at `shifted`, from where the search goes back.
+/// index between the compare and its shift at `shifted`, from where the search goes on to the end
+/// of the block and then back.
 fn mips_bound(blocks: &[&[Instr]], shifted: (usize, usize), index: Register) -> Option<(usize, u64)> {
+    let compares = |block: &[Instr], n: usize| {
+        let i = &block[n];
+        let (Some(c), Some(Operand::Reg(r)), Some(Operand::Imm { value, .. })) =
+            (i.operands.first().and_then(reg_of), i.operands.get(1), i.operands.get(2))
+        else {
+            return None;
+        };
+        let branches =
+            |b: &Instr| matches!(b.mnemonic.as_str(), "beqz" | "bnez") && b.operands.first().and_then(reg_of).is_some_and(|t| same(t, c));
+        (i.mnemonic == "sltiu" && same(*r, index) && block[n + 1..].iter().any(branches))
+            .then(|| usize::try_from(*value).ok().map(|entries| (entries, i.address)))
+            .flatten()
+    };
+    let block = blocks.get(shifted.0)?;
+    for (n, i) in block.iter().enumerate().skip(shifted.1) {
+        if let Some(bound) = compares(block, n) {
+            return Some(bound);
+        }
+        if writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, index)) {
+            break;
+        }
+    }
     for (place, block) in blocks.iter().enumerate().skip(shifted.0) {
         let until = if place == shifted.0 { shifted.1 } else { block.len() };
         for (n, i) in block[..until].iter().enumerate().rev() {
             let dst = i.operands.first().and_then(reg_of);
-            if i.mnemonic == "sltiu"
-                && let (Some(c), Some(Operand::Reg(r)), Some(Operand::Imm { value, .. })) = (dst, i.operands.get(1), i.operands.get(2))
-                && same(*r, index)
-                && block[n + 1..].iter().any(|b| {
-                    matches!(b.mnemonic.as_str(), "beqz" | "bnez") && b.operands.first().and_then(reg_of).is_some_and(|t| same(t, c))
-                })
-            {
-                return usize::try_from(*value).ok().map(|entries| (entries, i.address));
+            if let Some(bound) = compares(block, n) {
+                return Some(bound);
             }
             // An index masked to its low bits needs no compare: `andi idx, x, 3` is four entries.
             if i.mnemonic == "andi"
@@ -626,6 +644,24 @@ fn mips_bound(blocks: &[&[Instr]], shifted: (usize, usize), index: Register) -> 
         }
     }
     None
+}
+
+/// The bound of a MIPS index whose compare is not in the block that branches on it, as where
+/// several paths that each compare meet at the branch: the nearest `sltiu c, idx, n` above that
+/// branch in the `function`.
+fn mips_bound_above(predecessors: &[&[Instr]], function: &[&[Instr]], index: Register) -> Option<(usize, u64)> {
+    let [before] = predecessors else { return None };
+    let branch = before.iter().find(|i| matches!(i.mnemonic.as_str(), "beqz" | "bnez"))?;
+    let c = branch.operands.first().and_then(reg_of)?;
+    let above = function.iter().flat_map(|block| block.iter()).filter(|i| i.address < branch.address);
+    let i =
+        above.filter(|i| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, c))).max_by_key(|i| i.address)?;
+    match (i.mnemonic.as_str(), i.operands.get(1), i.operands.get(2)) {
+        ("sltiu", Some(Operand::Reg(r)), Some(Operand::Imm { value, .. })) if same(*r, index) => {
+            usize::try_from(*value).ok().map(|entries| (entries, i.address))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]

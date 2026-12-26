@@ -416,6 +416,20 @@ impl Target {
         self.abi().single_floats
     }
 
+    /// The IR type of a result of `kind`: that in two registers is as wide as both.
+    pub(crate) fn result_type(self, kind: Option<abi::Kind>) -> Type {
+        match kind {
+            None => Type::Void,
+            Some(abi::Kind::Wide) if self.whole_pairs() => Type::I128,
+            Some(kind) => abi::KindType::ty(kind),
+        }
+    }
+
+    /// Whether a result in two registers is all 64 bits of each, not the halves of 64.
+    pub fn whole_pairs(self) -> bool {
+        self.abi().whole_pairs
+    }
+
     /// Whether any function may have callers the program does not show.
     pub fn open(self) -> bool {
         self.abi().open

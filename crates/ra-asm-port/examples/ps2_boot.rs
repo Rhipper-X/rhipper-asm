@@ -110,9 +110,10 @@ fn main() {
     println!("compiled (asked, had) {:?}, entered {}", machine.compiled(), machine.entered());
     let (entered, interpreted) = machine.drivers_run();
     println!("iop entered {entered}, {interpreted} of {} instructions interpreted", machine.iop.steps);
-    for (code, at, address) in &machine.ee.faults {
-        println!("exception {code} at {at:#010x} for {address:#010x}");
+    for (code, at, address, registers) in &machine.ee.faults {
+        println!("exception {code} at {at:#010x} for {address:#010x}, registers {registers:x?}");
     }
+    println!("ee registers {:x?}", machine.ee.r.map(|r| r as u32));
     println!("ee cop0 {:x?}", &machine.ee.cop0[8..17]);
     println!("iop cop0 {:x?}", &machine.iop.cop0[8..15]);
     for ((iop, at), times) in machine.hardware.strays.iter().take(40) {

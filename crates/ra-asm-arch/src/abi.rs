@@ -58,6 +58,8 @@ pub struct Abi {
     /// Whether any function may have callers the program does not show: a `PlayStation` 2 disc's
     /// programs call each other by address. What is read off the callers is then not all there is.
     pub open: bool,
+    /// Whether a result in two registers is all 64 bits of each, not the halves of 64.
+    pub whole_pairs: bool,
 }
 
 impl Abi {
@@ -130,6 +132,7 @@ pub const WIN64: Abi = Abi {
     global_pointer: None,
     single_floats: false,
     open: false,
+    whole_pairs: false,
 };
 
 /// The 32-bit x86 conventions as one: the stack carries the parameters (`cdecl`, `stdcall`),
@@ -152,6 +155,7 @@ pub const X86: Abi = Abi {
     global_pointer: None,
     single_floats: false,
     open: false,
+    whole_pairs: false,
 };
 
 /// The Arm 64-bit procedure call standard: `x0` to `x7` and `v0` to `v7` by their place in each
@@ -195,6 +199,7 @@ pub const AAPCS64: Abi = Abi {
     global_pointer: None,
     single_floats: false,
     open: false,
+    whole_pairs: false,
 };
 
 /// The Arm 32-bit procedure call standard, base variant: `r0` to `r3` carry every parameter,
@@ -215,6 +220,7 @@ pub const AAPCS32: Abi = Abi {
     global_pointer: None,
     single_floats: false,
     open: false,
+    whole_pairs: false,
 };
 
 /// MIPS o32: `a0` to `a3` (`$4` to `$7`) by their place, `$f12` and `$f14` for the floats while
@@ -262,6 +268,7 @@ pub const O32: Abi = Abi {
     global_pointer: Some(Gpr(28)),
     single_floats: false,
     open: false,
+    whole_pairs: false,
 };
 
 /// MIPS n32: `a0` to `a7` (`$4` to `$11`) and `$f12` to `$f19`, no home space, the 64-bit FPU
@@ -301,6 +308,7 @@ pub const N32: Abi = Abi {
     global_pointer: Some(Gpr(28)),
     single_floats: false,
     open: false,
+    whole_pairs: false,
 };
 
 /// MIPS EABI as the programs of the `PlayStation` 2's main processor keep it: the registers of
@@ -346,6 +354,7 @@ pub const EABI64: Abi = Abi {
     global_pointer: Some(Gpr(28)),
     single_floats: true,
     open: true,
+    whole_pairs: true,
 };
 
 /// Every convention the lift knows.

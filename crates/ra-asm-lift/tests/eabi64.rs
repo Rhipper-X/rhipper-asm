@@ -199,6 +199,24 @@ fn a_temporary_lasts_over_a_call_that_leaves_it_alone() {
     assert_eq!(returned, Some(ra_asm_ir::Operand::Int(42)));
 }
 
+/// A result in `$v0` and `$v1` is all 64 bits of both, as the console's compiler has a structure of
+/// two words or a 128-bit integer.
+#[test]
+fn two_results_are_whole_registers() {
+    const V1: u32 = 3;
+    let uses = vec![addiu(SP, SP, -16), sd(RA, 0), jal(THIRD), NOP, ld(RA, 0), r(V0, V1, V0, 0, 0x2d), JR_RA, addiu(SP, SP, 16)];
+    let program = raised(&[(AT, calls(SECOND)), (SECOND, uses), (THIRD, vec![or(V0, A0, 0), JR_RA, or(V1, A1, 0)])]);
+    assert_eq!(program.function(THIRD).ty.ret, ra_asm_ir::Type::I128);
+    // Neither side cuts a half to 32 bits.
+    for at in [SECOND, THIRD] {
+        let cut =
+            program.function(at).blocks.iter().flat_map(|b| &b.instrs).any(|i| {
+                matches!(i.inst, ra_asm_ir::Inst::Bin { op: ra_asm_ir::BinOp::And, rhs: ra_asm_ir::Operand::Int(0xffff_ffff), .. })
+            });
+        assert!(!cut, "{at:#x}");
+    }
+}
+
 /// A callee through a pointer leaves the stack as it was, whoever it is: a function that keeps a
 /// register's 128 bits over one still knows its frame, and takes no block of its caller's stack.
 #[test]
@@ -232,6 +250,31 @@ fn a_function_nothing_calls_is_found_in_the_gap() {
     let between = AT + 0x20;
     let program = raised(&[(AT, calls(THIRD)), (between, answer(1)), (THIRD, answer(2))]);
     assert!(program.found.contains(&between), "{between:#x} was not found");
+}
+
+/// A `switch` whose index is compared after it is scaled, or in a block above the branch, has as
+/// many cases as the compare says: the words after them are another function's.
+#[test]
+fn a_table_of_jumps_ends_at_its_bound() {
+    const V1: u32 = 3;
+    const A2: u32 = 6;
+    let shift = r(0, A0, A2, 2, 0);
+    let compare = i(0x0b, A0, V0, 2);
+    let (high, low) = (i(0x0f, 0, V1, (THIRD >> 16) as u16), addiu(V1, V1, THIRD as u16 as i16));
+    let jump = [r(A2, V1, V1, 0, 0x21), i(0x23, V1, V0, 0), r(V0, 0, 0, 0, 8), NOP];
+    let cases = [JR_RA, addiu(V0, 0, 1), JR_RA, addiu(V0, 0, 2), JR_RA, addiu(V0, 0, 3)];
+    // `beqz` to the last of the cases, four instructions past the first.
+    let default = |reg: u32, from: usize, first: usize| i(4, reg, 0, (first + 4 - from - 1) as u16);
+    let after = [vec![shift, compare, default(V0, 2, 10), NOP, high, low], jump.to_vec(), cases.to_vec()].concat();
+    let above = [vec![i(4, A1, 0, 3), compare, NOP, NOP, default(V0, 4, 12), high, shift, low], jump.to_vec(), cases.to_vec()].concat();
+    let other = vec![addiu(V0, 0, 1), addiu(V0, V0, 1), addiu(V0, V0, 1), JR_RA, NOP];
+    for (code, first) in [(after, 10), (above, 12)] {
+        let case = |n: u64| (AT + 4 * (first + n)) as u32;
+        let table = vec![case(0), case(2), SECOND as u32 + 8, SECOND as u32 + 8];
+        let raised = raised(&[(AT, code), (SECOND, other.clone()), (THIRD, table)]);
+        assert!(raised.found.contains(&AT));
+        assert!(!raised.found.contains(&(SECOND + 8)), "the next function's case is a function");
+    }
 }
 
 /// The middle of an interrupt's handler, where it changes to a stack of its own in two halves, is

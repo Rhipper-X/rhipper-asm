@@ -11,6 +11,9 @@ console's compiler does not take, what needs the host's runtime and what takes a
 stack stays as it was. DIR/console has the sources as they are compiled, DIR/report.json what
 became of each function.
 
+With EE_GROW, a number of bytes, the program may also get that much longer: the rest goes after its
+end, which moves, and its heap starts that much later. OUT is then a larger file.
+
 EE_GCC is the compiler's prefix, WSL_DISTRO the distribution it runs in (none: it runs here).
 """
 
@@ -25,6 +28,7 @@ import sys
 
 PREFIX = os.environ.get('EE_GCC', '/usr/local/ps2dev/ee/bin/mips64r5900el-ps2-elf-')
 DISTRO = os.environ.get('WSL_DISTRO')
+GROW = int(os.environ.get('EE_GROW', '0'), 0)
 FLAGS = ('-mabi=eabi -mno-abicalls -mgp64 -mlong32 -msingle-float -mno-check-zero-division -G0 -ffreestanding -fwrapv -fno-strict-aliasing -fno-builtin '
          # A function that stays as it was takes the place of its C: no other may count on what the
          # compiler saw in that, the registers it leaves alone or that it is another's twin.
@@ -170,7 +174,9 @@ class Elf:
                 if h[3]:
                     name = data[text + h[0]:data.index(b'\0', text + h[0])].decode()
                     name = re.sub(r'\W', '_', name.lstrip('.'))
-                    self.sections[name], self.sizes[name] = h[3], h[5]
+                    # Where several have one name, as those of a file without names, the first that holds anything.
+                    if h[5] and name not in self.sections:
+                        self.sections[name], self.sizes[name] = h[3], h[5]
                     if h[1] == 0x70000006:  # .reginfo, whose last word is $gp
                         self.gp, = struct.unpack_from('<I', data, h[4] + 20)
         else:
@@ -190,6 +196,63 @@ class Elf:
     def write(self, at, data):
         o = self.offset(at)
         self.data[o:o + len(data)] = data
+
+    def end(self):
+        """Where the program ends in memory, what the linker calls `_end`."""
+        return max(p[2] + p[5] for p in self.segments)
+
+    def slot(self):
+        """Where the headers have room for one more segment, or None."""
+        at, (size, count) = struct.unpack_from('<I', self.data, 28)[0], struct.unpack_from('<HH', self.data, 42)
+        for n in range(count):
+            p = struct.unpack_from('<8I', self.data, at + n * size)
+            if p[0] == 1 and not p[4] and not p[5]:
+                return at + n * size
+        after = at + count * size
+        first = min((p[1] for p in self.segments if p[4]), default=0)
+        return after if after + size <= first and not any(self.data[after:after + size]) else None
+
+    def add(self, start, data):
+        """One more segment, at `start`, with its bytes at the end of the file."""
+        slot, (size, count) = self.slot(), struct.unpack_from('<HH', self.data, 42)
+        self.data += bytes(-len(self.data) % 128)
+        struct.pack_into('<8I', self.data, slot, 1, len(self.data), start, start, len(data), len(data), 7, 128)
+        if slot == struct.unpack_from('<I', self.data, 28)[0] + count * size:
+            struct.pack_into('<H', self.data, 44, count + 1)
+        self.data += data
+
+
+def names_of(elf, functions, value):
+    """Where the program names the address `value`: the pairs of instructions that make it, each
+    with its function, and the words of data; None where a pair is not one that can be changed.
+    The start-up code's first, before its first system call, is left out: it clears the memory up to
+    there."""
+    entry, = struct.unpack_from('<I', elf.data, 24)
+    pairs, inside = [], set()
+    for name, f in functions.items():
+        start = int(f['addr'], 16)
+        words = struct.unpack(f'<{f["size"] // 4}I', elf.read(start, f['size'] // 4 * 4))
+        inside.update(range(start, start + len(words) * 4, 4))
+        high, starting = {}, start <= entry < start + f['size']
+        for n, w in enumerate(words):
+            op, rs, rt, low = w >> 26, w >> 21 & 31, w >> 16 & 31, w & 0xffff
+            starting = starting and w != 12
+            if op == 15:
+                high[rt] = [low, start + n * 4, 0]
+                continue
+            if rs in high and (op in (9, 13, 25) or op >= 32 or op in (26, 27, 30, 31)):
+                its = high[rs]
+                its[2] += 1
+                if (its[0] << 16) + (low if op == 13 else (low ^ 0x8000) - 0x8000) == value and not starting:
+                    if op not in (9, 25) or rs != rt or its[2] > 1:
+                        return None
+                    pairs.append((name, its[1], start + n * 4))
+            high.pop((w >> 11 & 31) if op in (0, 28) else rt, None)
+    data = []
+    for _, offset, start, _, length, *_ in elf.segments:
+        words = struct.unpack_from(f'<{length // 4}I', elf.data, offset)
+        data += [start + n * 4 for n, w in enumerate(words) if w == value and start + n * 4 not in inside]
+    return pairs, data
 
 
 def sources(directory):
@@ -433,9 +496,11 @@ def stored(elf, at, size):
 
 
 def breaks(body):
-    """Whether what the lift has no more of a function for is its own `break` instructions."""
+    """Whether what the lift has no more of a function for is where the machine code stops too: its
+    own `break` (1, and 2 past one), the sum that overflows of an `add` (9), and past the end of a
+    table of jumps (7), where it goes anywhere."""
     traps = re.findall(r'\bra_(unsupported|trap)\(\w+, (\w+)\)', '\n'.join(body))
-    return bool(traps) and all(kind == 'trap' and code == '1ull' for kind, code in traps)
+    return bool(traps) and all(kind == 'trap' and code in ('1ull', '2ull', '7ull', '9ull') for kind, code in traps)
 
 
 def build(directory, path, out, only=None):
@@ -478,9 +543,7 @@ def build(directory, path, out, only=None):
             kept.setdefault(name, 'it passes arguments on the stack to one that takes any number')
     # A function that still names the machine's state takes or leaves something in the upper half of a
     # register, which C has no way to say: it stays, and so does who calls it and whom it calls.
-    # So do a function with a result in `$v0` and another in `$v1`, which the C has as the halves of
-    # one, and who calls it.
-    calls, quad, pairs = {}, set(), set()
+    calls, quad = {}, set()
     for name, (file, start, end, params) in found.items():
         lines = files[file]
         lines[start + 1:end] = upper_halves(lines[start + 1:end], params)
@@ -488,11 +551,6 @@ def build(directory, path, out, only=None):
         calls[name] = {c for c in re.findall(r'\b([A-Za-z_]\w*)\(', body) if c in found}
         if re.search(r'\bstate\b', body):
             quad.add(name)
-        if re.search(r'return \(.* & 4294967295ull\) \| \(.* << 32ull\);', body):
-            pairs.add(name)
-    for name, called in calls.items():
-        if name in pairs or called & pairs:
-            kept.setdefault(name, 'it has two results, or calls one that has')
     for name in quad:
         kept.setdefault(name, 'it takes or leaves a quadword in a register')
         file, start, end, _ = found[name]
@@ -506,7 +564,10 @@ def build(directory, path, out, only=None):
         with open(os.path.join(directory, 'platform.h'), encoding='utf-8') as f:
             platform = f.read()
     with open(os.path.join(work, 'platform.h'), 'w', encoding='utf-8', newline='\n') as f:
-        f.write('#pragma once\n#include "console.h"\n' + machine(platform, 0xa0000000 if elf.segments[0][2] >> 29 == 4 else 0))
+        # A function's address, where it is a value, is what the machine code has too, wherever the C
+        # goes: the program may look for one that it put into a table before.
+        taken = sorted({n for lines in files.values() for n in re.findall(r'&(F_\w+)', '\n'.join(lines))})
+        f.write('#pragma once\n#include "console.h"\n' + ''.join(f'extern uint8_t ra_at_{n}[];\n' for n in taken) + machine(platform, 0xa0000000 if elf.segments[0][2] >> 29 == 4 else 0))
     if os.path.exists(os.path.join(directory, 'program.h')):
         with open(os.path.join(directory, 'program.h'), encoding='utf-8') as f:
             text = f.read()
@@ -534,6 +595,7 @@ def build(directory, path, out, only=None):
         # Its own declarations of what the header above defines go.
         text = re.sub(r'^\w[\w ]*\bra_(?:ee|[a-z0-9]+_(?:read|write)\d+)\w*\(.*\);$', '', text, flags=re.M)
         text = re.sub(r'^extern struct (\w+_t) (sec_\w+);$', small, text, flags=re.M)
+        text = re.sub(r'&(?=F_\w)', '&ra_at_', text)
         with open(os.path.join(work, file), 'w', encoding='utf-8', newline='\n') as f:
             f.write(text.replace('"rhipper.h"', '"platform.h"').replace('"runtime/rhipper.h"', '"platform.h"'))
 
@@ -600,7 +662,7 @@ def build(directory, path, out, only=None):
                     refs[key].add(f'{file}{symbol}' if symbol.startswith('.') and not symbol.startswith('.text.') else symbol)
     made = {k[6:] for k in size if k.startswith('.text.')}
     address = {name: int(f['addr'], 16) for name, f in functions.items()}
-    base = {}
+    base = {f'ra_at_{name}': at for name, at in address.items()}
     for name in set(re.findall(r'\bsec_\w+', ' '.join(s for r in refs.values() for s in r))):
         # A large one's bytes and its structure are a union, `sec_<name>_storage`.
         section = name[4:] if name[4:] in elf.sections else name[4:].removesuffix('_storage')
@@ -653,14 +715,31 @@ def build(directory, path, out, only=None):
     code = [(address[n], address[n] + functions[n]['size']) for n in functions]
     first, last = min(a for a, _ in code), max(b for _, b in code)
     covered = sorted(code)
+    named_at = {at: name for name, at in address.items()}
+
+    def jumps(at):
+        """Whether the function at `at` jumps by a register that is not `$ra`."""
+        words = struct.iter_unpack('<I', elf.read(at, functions[named_at[at]]['size'] & ~3))
+        return any(w & 0xfc1fffff == 8 and w >> 21 != 31 for w, in words)
+
     for _, offset, start, _, length, *_ in elf.segments:
         words = struct.unpack_from(f'<{length // 4}I', elf.data, offset)
-        for n, w in enumerate(words):
+        # Three or more words in a row into one function that jumps by a register are its own table
+        # of jumps, which its C has as a `switch`: nothing reads it once the function is C.
+        table, whose = [], None
+        for n, w in enumerate((*words, 0)):
+            at, its = start + n * 4, None
             if first <= w < last and not w % 4:
-                at = start + n * 4
                 k = bisect.bisect(covered, (at, 1 << 40)) - 1
                 if not (k >= 0 and covered[k][0] <= at < covered[k][1]):
-                    into.add(w)
+                    k = bisect.bisect(covered, (w, 1 << 40)) - 1
+                    its = covered[k] if covered[k][0] <= w < covered[k][1] else (w, w)
+            if its != whose:
+                if whose and not (len(table) >= 3 and named_at.get(whose[0]) in needs and jumps(whose[0])):
+                    into.update(table)
+                table, whose = [], its
+            if its:
+                table.append(w)
     into = sorted(into)
     for name in list(needs):
         at = address[name]
@@ -669,46 +748,67 @@ def build(directory, path, out, only=None):
             kept[name] = 'something goes into the middle of it'
             del needs[name]
 
+    # The program may get longer, as if it had been linked so: what names its end is given the new one.
+    end, named = elf.end(), names_of(elf, functions, elf.end()) if GROW and elf.slot() else None
+    # The start-up code clears the memory up to the old end by quadwords, and may go past it.
+    more = end + 64 + 127 & ~127
+    if named:
+        for name, *_ in named[0]:
+            if needs.pop(name, None):
+                kept[name] = 'it names where the program ends'
+
     # In their own places first; the rest where there is room, the largest first.
     align = lambda n, by: (n + by - 1) // by * by
 
     def place():
-        """Where every piece goes, or the function that has to stay for want of room."""
+        """Where every piece goes, or the functions that have to stay for want of room."""
         placed, free, moved = {}, [], set()
         for name in needs:
             key, at = f'.text.{name}', address[name]
+            start = align(at + (size[key] if size[key] <= room[name] else 8), 8)
             if size[key] <= room[name]:
                 placed[key] = at
-                free.append([align(at + size[key], 8), at + room[name]])
             else:
                 moved.add(name)
-                free.append([align(at + 8, 8), at + room[name]])
+            if start < at + room[name]:
+                free.append((at + room[name] - start, start))
+        if named:
+            free.append((GROW, more))
+        free.sort()
 
         def put(key, by):
-            fits = (r for r in free if align(r[0], by) + size[key] <= r[1])
-            best = min(fits, key=lambda r: r[1] - r[0], default=None)
-            if best is None:
-                return False
-            placed[key] = align(best[0], by)
-            best[0] = align(placed[key] + size[key], 8)
-            return True
+            """Into the smallest place that is large enough."""
+            for n in range(bisect.bisect(free, (size[key], 0)), len(free)):
+                length, start = free[n]
+                at = align(start, by)
+                if at + size[key] <= start + length:
+                    del free[n]
+                    placed[key] = at
+                    left = align(at + size[key], 8)
+                    if left < start + length:
+                        bisect.insort(free, (start + length - left, left))
+                    return True
+            return False
 
         for name in sorted(needs, key=lambda n: -size[f'.text.{n}']):
             its = [k for k in needs[name] if k[6:] not in address]
             for key in [*sorted(its, key=lambda k: -size[k]), f'.text.{name}']:
                 if key not in placed and not put(key, 8 if key.startswith('.text.') else 16):
-                    # The one that takes the most over its own place makes the most room by staying.
-                    over = [n for n in moved if size[f'.text.{n}'] >= size[key]]
-                    return None, max(over, key=lambda n: size[f'.text.{n}'] - room[n], default=name)
-        return placed, None
+                    # The ones that take the most over their own place make the most room by staying:
+                    # one of them, or a small part of many.
+                    over = [n for n in moved if size[f'.text.{n}'] >= size[key]] or [name]
+                    over.sort(key=lambda n: (room[n] - size[f'.text.{n}'], n))
+                    return None, over[:1 + len(over) // 64]
+        return placed, []
 
     while True:
-        placed, name = place()
-        if name is None:
+        placed, over = place()
+        if placed is not None:
             break
         # The room of one that stays goes with it, so all of them are placed again.
-        kept[name] = 'there is no room for it'
-        del needs[name]
+        for name in over:
+            kept[name] = 'there is no room for it'
+            del needs[name]
 
     script = ['OUTPUT_FORMAT("elf32-littlemips") ENTRY(_start) _start = 0;']
     script += [f'{name} = {at:#x};' for name, at in sorted(base.items())]
@@ -739,8 +839,22 @@ def build(directory, path, out, only=None):
         now = placed[f'.text.{name}']
         if now != address[name]:
             elf.write(address[name], struct.pack('<II', 2 << 26 | now >> 2 & 0x3ffffff, 0))
+    grown = [(at, data) for at, data in sorted(spans) if at >= more]
     for at, data in sorted(spans):
-        elf.write(at, data)
+        if at < more:
+            elf.write(at, data)
+    if grown:
+        last = grown[-1][0] + len(grown[-1][1]) + 127 & ~127
+        new = bytearray(last - more)
+        for at, data in grown:
+            new[at - more:at - more + len(data)] = data
+        for _, high, low in named[0]:
+            elf.write(high, struct.pack('<H', last + 0x8000 >> 16))
+            elf.write(low, struct.pack('<H', last & 0xffff))
+        for at in named[1]:
+            elf.write(at, struct.pack('<I', last))
+        elf.add(more, new)
+        print(f'the program ends at {last:#x}, {last - end} bytes later')
     with open(out, 'wb') as f:
         f.write(elf.data)
 
