@@ -56,6 +56,16 @@ typedef float ra_al_float;
 #define RA_U32(a) (*(volatile uint32_t *)(uintptr_t)(a))
 #define RA_U64(a) (*(volatile uint64_t *)(uintptr_t)(a))
 #define RA_F32(a) (*(volatile float *)(uintptr_t)(a))
+// The compiler leaves a volatile read and its extension apart, which the processor does in one.
+#define RA_LOAD(op, from, to, a) ({ to v; __asm__ volatile(op " %0,%1" : "=r"(v) : "m"(*(volatile from *)(uintptr_t)(a))); v; })
+#define RA_LB(a) RA_LOAD("lb", int8_t, uint64_t, a)
+#define RA_LH(a) RA_LOAD("lh", int16_t, uint64_t, a)
+#define RA_LW(a) RA_LOAD("lw", int32_t, uint64_t, a)
+#define RA_LBU64(a) RA_LOAD("lbu", uint8_t, uint64_t, a)
+#define RA_LHU64(a) RA_LOAD("lhu", uint16_t, uint64_t, a)
+#define RA_LBU32(a) RA_LOAD("lbu", uint8_t, uint32_t, a)
+#define RA_LHU32(a) RA_LOAD("lhu", uint16_t, uint32_t, a)
+#define RA_FIELD(x) __builtin_choose_expr(__builtin_types_compatible_p(__typeof__(x), uint32_t), RA_LW(&(x)), (uint64_t)(int32_t)(x))
 // A quadword goes in one access, as a device's queue takes it.
 #define RA_AT(a) ((void *)(uintptr_t)(a))
 // The program's `$gp`, which the small data is reached from.
@@ -72,12 +82,12 @@ register uint8_t *ra_gp __asm__("$28");
 // compiler would keep only half of one, and the program's own code may have a quadword there.
 __attribute__((always_inline)) static inline ra_u128 ra_lq(void *at) {
     register uint64_t low __asm__("$2"), high __asm__("$3");
-    __asm__ volatile("lq %0, 0(%2)\\n\\tpcpyud %1, %0, $0" : "=&r"(low), "=r"(high) : "r"(at) : "memory");
+    __asm__ volatile("lq %0,0(%2)\\n\\tpcpyud %1, %0, $0" : "=&r"(low), "=r"(high) : "r"(at) : "memory");
     return (ra_u128)high << 64 | low;
 }
 __attribute__((always_inline)) static inline void ra_sq(void *at, ra_u128 value) {
     register uint64_t both __asm__("$2");
-    __asm__ volatile("pcpyld %0, %1, %2\\n\\tsq %0, 0(%3)"
+    __asm__ volatile("pcpyld %0, %1, %2\\n\\tsq %0,0(%3)"
                      : "=&r"(both) : "r"((uint64_t)(value >> 64)), "r"((uint64_t)value), "r"(at) : "memory");
 }
 // One instruction, by its word, on the system registers, the caches or the first vector unit; what
@@ -132,6 +142,19 @@ RA_FLOAT(sub, "sub.s")
 RA_FLOAT(mul, "mul.s")
 RA_FLOAT(div, "div.s")
 RA_FLOAT(rsqrt, "rsqrt.s")
+// The compiler branches on a compare itself, and must not know what is compared: to it a number of
+// the largest exponent is none.
+#define RA_COMPARE(name, op) __attribute__((always_inline)) static inline uint32_t ra_fpu_##name(uint32_t a, uint32_t b) { \\
+    union { uint32_t w; float f; } x = { .w = a }, y = { .w = b }; \\
+    __asm__("" : "+f"(x.f), "+f"(y.f)); \\
+    return x.f op y.f; \\
+}
+#define ra_f32_ftz_eq ra_fpu_eq
+#define ra_f32_ftz_lt ra_fpu_lt
+#define ra_f32_ftz_le ra_fpu_le
+RA_COMPARE(eq, ==)
+RA_COMPARE(lt, <)
+RA_COMPARE(le, <=)
 #define RA_FLOAT1(name, op) __attribute__((always_inline)) static inline uint32_t ra_fpu_##name(uint32_t a) { \\
     union { uint32_t w; float f; } x = { .w = a }, z; \\
     __asm__(op " %0, %1" : "=f"(z.f) : "f"(x.f)); \\
@@ -281,6 +304,37 @@ def names_of(elf, functions, value):
     return pairs, data
 
 
+def called(elf, functions, address):
+    """Who goes to a function by its address: for each function, the ones its machine code calls or
+    may name, by any upper half and any lower one in it; and those anything else names, which is
+    what lies between the functions, read as code too, a word of the data and the program's entry."""
+    at = {a: name for name, a in address.items()}
+
+    def named(start, size):
+        words = struct.unpack(f'<{size // 4}I', elf.read(start, size // 4 * 4))
+        high = {(w & 0xffff) << 16 for w in words if w >> 26 == 15}
+        low = {w & 0xffff if w >> 26 == 13 else (w & 0xffff ^ 0x8000) - 0x8000 for w in words if w >> 26 in (9, 13, 25)}
+        return {at[t] for t in (*targets(elf, start, size), *(h + n for h in high for n in low)) if t in at}
+
+    by_code = {name: named(address[name], f['size']) for name, f in functions.items()}
+    entry, = struct.unpack_from('<I', elf.data, 24)
+    by_all = {at[entry]} if entry in at else set()
+    spans = sorted((address[n], address[n] + f['size']) for n, f in functions.items())
+    for _, offset, start, _, length, *_ in elf.segments:
+        words = struct.unpack_from(f'<{length // 4}I', elf.data, offset)
+        by_all |= {at[w] for w in words if w in at}
+        past = start
+        for a, b in spans:
+            if start <= a < start + length:
+                if a > past:
+                    by_all |= named(past, a - past)
+                past = max(past, b)
+        code_end = min(past + 0x1000, start + length)
+        if past > start and code_end > past:
+            by_all |= named(past, code_end - past)
+    return by_code, by_all
+
+
 def sources(directory):
     """The functions of the emitted files: name -> its file, its lines and its parameters."""
     found, files = {}, {}
@@ -354,7 +408,43 @@ def machine(platform, window):
     return '\n'.join(out) + '\n'
 
 
-def strings(line, elf):
+class Texts:
+    """Where the program has its strings: never inside a function, whose bytes say `%s` by chance
+    and make room for others, and rather where an instruction or a word of the data points."""
+
+    def __init__(self, elf, functions):
+        self.elf, self.known = elf, {}
+        self.code = sorted((int(f['addr'], 16), int(f['addr'], 16) + f['size']) for f in functions.values())
+        self.named = set()
+        for start, end in self.code:
+            high = {}
+            for w, in struct.iter_unpack('<I', elf.read(start, end - start & ~3)):
+                op, rs, rt, low = w >> 26, w >> 21 & 31, w >> 16 & 31, w & 0xffff
+                if op == 15:
+                    high[rt] = low << 16
+                elif rs in high and op in (9, 13, 25):
+                    self.named.add(high[rs] + (low if op == 13 else (low ^ 0x8000) - 0x8000) & 0xffffffff)
+        for _, offset, _, _, size, *_ in elf.segments:
+            self.named.update(struct.unpack_from(f'<{size // 4}I', elf.data, offset))
+
+    def find(self, text):
+        """The address of `text`, its zero at the end included, or None."""
+        if text not in self.known:
+            places = []
+            for _, offset, address, _, size, *_ in self.elf.segments:
+                found = self.elf.data.find(text, offset, offset + size)
+                while found >= 0:
+                    at = address + found - offset
+                    k = bisect.bisect(self.code, (at, 1 << 40)) - 1
+                    if not (k >= 0 and at < self.code[k][1]) \
+                            and not (k + 1 < len(self.code) and self.code[k + 1][0] < at + len(text)):
+                        places.append((at not in self.named, at))
+                    found = self.elf.data.find(text, found + 1, offset + size)
+            self.known[text] = min(places)[1] if places else None
+        return self.known[text]
+
+
+def strings(line, texts):
     """A line's string literals as the addresses the program has the same text at."""
     if '"' not in line or line.lstrip().startswith(('#', '//')):
         return line
@@ -364,11 +454,8 @@ def strings(line, elf):
             text = m[1].encode('latin-1').decode('unicode_escape').encode('latin-1') + b'\0'
         except UnicodeError:
             return m[0]
-        for _, offset, address, _, size, *_ in elf.segments:
-            found = elf.data.find(text, offset, offset + size)
-            if found >= 0:
-                return f'((uint8_t *){address + found - offset:#x}u)'
-        return m[0]
+        found = texts.find(text)
+        return m[0] if found is None else f'((uint8_t *){found:#x}u)'
     return re.sub(r'(?<![\w"])"((?:[^"\\]|\\.)*)"(?!\s*")', at, line)
 
 
@@ -423,6 +510,8 @@ def frame(body):
     moved = lambda n: n + (shift if n >= args else 0) + (pad if n >= size else 0)
     out = []
     for line in body.split('\n'):
+        # Below the stack pointer's own alignment, which the compiler knows, the two are one.
+        line = re.sub(r'^(\s*)ori(\s+\$\w+,\$sp,)(0x[0-9a-f]+)$', lambda m: f'{m[1]}addiu{m[2]}{int(m[3], 16)}', line)
         if m := re.match(r'(\s*d?addiu\s+\$sp,\$sp,)(-?\d+)$', line):
             if abs(int(m[2])) != size:
                 raise Unknown(f'a stack pointer that moves by part of its frame: {line.strip()}')
@@ -432,8 +521,8 @@ def frame(body):
         elif m := re.match(r'(\s*)move\s+(\$\w+),\$sp$', line):
             if moved(0):
                 line = f'{m[1]}addiu\t{m[2]},$sp,{moved(0)}'
-        elif not moved(0) and re.match(r'\s*d?addu\s+\$\w+,\$\w+,\$sp$', line):
-            pass  # An index into what is at the stack pointer, which stays there.
+        elif not moved(0) and re.match(r'\s*(d?addu\s+\$\w+,(\$\w+,\$sp|\$sp,\$\w+)|mov[nz]\s+\$\w+,\$sp,\$\w+)$', line):
+            pass  # An index into what is at the stack pointer, or its address, which stays there.
         elif '$sp' in line and not line.lstrip().startswith(('.', '#')):
             now = re.sub(r'^(\s*\w+\s+\$\w+,)(\d+)(\(\$sp\))', lambda m: m[1] + str(moved(int(m[2]))) + m[3], line)
             now = re.sub(r'^(\s*d?addiu\s+\$\w+,\$sp,)(\d+)$', lambda m: m[1] + str(moved(int(m[2]))), now)
@@ -465,6 +554,14 @@ def quadwords(line):
                 break
         line = f'{line[:at]}ra_lq(RA_AT{line[start:end]}){line[end:]}'
     return line
+
+
+def extended(line):
+    """A line's reads of a part of a register, extended to the whole, by the instruction that does both."""
+    line = re.sub(r'\(int(8|16)_t\)RA_U\1\(', lambda m: f'RA_L{"B" if m[1] == "8" else "H"}(', line)
+    line = re.sub(r'\(uint(32|64)_t\)RA_U(8|16)\(', lambda m: f'RA_L{"B" if m[2] == "8" else "H"}U{m[1]}(', line)
+    line = line.replace('(uint64_t)(int32_t)RA_U32(', 'RA_LW(')
+    return re.sub(r'\(uint64_t\)\(int32_t\)([a-z]\w*(?:->|\.)f\d+)\b(?![\[.(]|->)', r'RA_FIELD(\1)', line)
 
 
 def volatile(text):
@@ -857,13 +954,15 @@ def build(directory, path, out, only=None):
             return m[0]
         return f'#define {m[2]} (*(struct {m[1]} *)(ra_gp + ({start - elf.gp})))'
 
+    texts = Texts(elf, functions)
+
     def write(file):
         lines = list(files[file])
         for name, (its, start, end, _) in found.items():
             if its == file and name in kept:
                 lines[start] = f'{HEAD.match(lines[start])["head"]}; // {kept[name]}'
                 lines[start + 1:end + 1] = [''] * (end - start)
-        text = own_frame(waits(volatile('\n'.join(of_code(lines, lambda line: quadwords(strings(line, elf)))))))
+        text = own_frame(waits(volatile('\n'.join(of_code(lines, lambda line: extended(quadwords(strings(line, texts))))))))
         # Its own declarations of what the header above defines go.
         text = re.sub(r'^\w[\w ]*\bra_(?:ee|[a-z0-9]+_(?:read|write)\d+)\w*\(.*\);$', '', text, flags=re.M)
         text = re.sub(r'^extern struct (\w+_t) (sec_\w+);$', small, text, flags=re.M)
@@ -1037,6 +1136,17 @@ def build(directory, path, out, only=None):
             if needs.pop(name, None):
                 kept[name] = 'it names where the program ends'
 
+    # Where a function was, a jump to where it is now, if anything goes by its old address: the data,
+    # the C, which takes a function's address as it was, and the machine code that stays.
+    by_code, by_all = called(elf, functions, address)
+    for file in files.values():
+        for line in file:
+            if line.startswith('//'):
+                continue
+            by_all |= {named_at[t] for t in map(lambda m: int(m, 0), re.findall(r'\b(0x[0-9A-Fa-f]{6,}|[1-9]\d{6,})(?=u|l|\b)', line))
+                       if t in named_at}
+            by_all |= {n for n in re.findall(r'&(F_\w+)', line) if n in address}
+
     asked, held = set(), set()
 
     def hold():
@@ -1068,15 +1178,23 @@ def build(directory, path, out, only=None):
     def place():
         """Where every piece goes, or the functions that have to stay for want of room."""
         placed, free, moved = {}, [], set()
-        for name in needs:
+        wanted = by_all.union(*(its for name, its in by_code.items() if name not in needs))
+        left = []
+        for name in sorted(needs, key=address.get):
             key, at = f'.text.{name}', address[name]
-            start = align(at + (size[key] if size[key] <= room[name] else 8), 8)
+            start = at if name not in wanted else at + 8
             if size[key] <= room[name]:
                 placed[key] = at
+                start = at + size[key]
             else:
                 moved.add(name)
-            if start < at + room[name]:
-                free.append((at + room[name] - start, start))
+            start, stop = align(start, 8), at + room[name]
+            # What two next to each other leave is one place, with the padding between them.
+            if left and start == align(at, 8) and at - left[-1][1] < 8 and not any(elf.read(left[-1][1], at - left[-1][1])):
+                left[-1][1] = stop
+            elif start < stop:
+                left.append([start, stop])
+        free += [(stop - start, start) for start, stop in left]
         if named:
             free.append((GROW, more))
         free.sort()
@@ -1103,11 +1221,11 @@ def build(directory, path, out, only=None):
                     # one of them, or a small part of many.
                     over = [n for n in moved if size[f'.text.{n}'] >= size[key]] or [name]
                     over.sort(key=lambda n: (room[n] - size[f'.text.{n}'], n))
-                    return None, over[:1 + len(over) // 64]
-        return placed, []
+                    return None, over[:1 + len(over) // 64], wanted
+        return placed, [], wanted
 
     while True:
-        placed, over = place()
+        placed, over, wanted = place()
         if placed is not None:
             break
         # The room of one that stays goes with it, so all of them are placed again.
@@ -1143,7 +1261,7 @@ def build(directory, path, out, only=None):
         elf.write(address[name], struct.pack('<I', 0xd) * (room[name] // 4))
     for name in needs:
         now = placed[f'.text.{name}']
-        if now != address[name]:
+        if now != address[name] and name in wanted:
             elf.write(address[name], struct.pack('<II', 2 << 26 | now >> 2 & 0x3ffffff, 0))
     grown = [(at, data) for at, data in sorted(spans) if at >= more]
     for at, data in sorted(spans):

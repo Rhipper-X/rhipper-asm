@@ -296,6 +296,16 @@ uint32_t ra_f32_ftz_rsqrt(uint32_t a, uint32_t b) {
     return sign | r;
 }
 
+// A number's place in their order: both zeros and every denormal are one.
+static int32_t ra_ftz_order(uint32_t a) {
+    int32_t magnitude = (a & 0x7f800000) == 0 ? 0 : (int32_t)(a & RA_FTZ_MAX);
+    return (a & RA_FTZ_SIGN) ? -magnitude : magnitude;
+}
+
+uint32_t ra_f32_ftz_eq(uint32_t a, uint32_t b) { return ra_ftz_order(a) == ra_ftz_order(b); }
+uint32_t ra_f32_ftz_lt(uint32_t a, uint32_t b) { return ra_ftz_order(a) < ra_ftz_order(b); }
+uint32_t ra_f32_ftz_le(uint32_t a, uint32_t b) { return ra_ftz_order(a) <= ra_ftz_order(b); }
+
 uint32_t ra_f32_ftz_cvt_s_w(uint32_t a) {
     return ra_ftz_bits((double)(int32_t)a);
 }

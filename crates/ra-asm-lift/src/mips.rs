@@ -2691,7 +2691,7 @@ impl Lifter<'_, '_> {
 
     /// The R5900's FPU: the moves to and from the general registers and the control register as
     /// MIPS's; the `S` format's arithmetic, its conversions and its multiply-adds as calls on
-    /// `ra_f32_ftz_*`; `mov`, `abs` and `neg` on the bits; the compares, `max` and `min` on the
+    /// `ra_f32_ftz_*`, the compares too; `mov`, `abs` and `neg` on the bits; `max` and `min` on the
     /// order of the values; and `cvt.s.w` of the `W` format.
     fn ee_cop1(&mut self, block: BlockId, w: Word, ip: u64) -> BlockId {
         let (fmt, ft, fs, fd, funct) = (w.rs(), w.rt(), w.rd(), w.sa(), w.funct());
@@ -2753,10 +2753,16 @@ impl Lifter<'_, '_> {
                 let c = if funct == 0x30 {
                     self.m.value_of(block, Type::I1, 0i64)
                 } else {
-                    let (a, b) = (self.fpr(block, fs, false), self.fpr(block, ft, false));
-                    let (x, y) = (self.ee_order(block, a), self.ee_order(block, b));
-                    let cond = [ICond::Eq, ICond::Slt, ICond::Sle][((funct - 0x32) / 2) as usize];
-                    self.m.b.icmp(block, cond, Type::I32, x, y, "fcc")
+                    let which = ((funct - 0x32) / 2) as usize;
+                    if self.interpreted.is_some() {
+                        // Compiled as it runs, a call takes longer than the compare.
+                        let (a, b) = (self.fpr(block, fs, false), self.fpr(block, ft, false));
+                        let (x, y) = (self.ee_order(block, a), self.ee_order(block, b));
+                        self.m.b.icmp(block, [ICond::Eq, ICond::Slt, ICond::Sle][which], Type::I32, x, y, "fcc")
+                    } else {
+                        let holds = self.ee_on(block, ["eq", "lt", "le"][which], &[fs, ft]);
+                        self.m.b.icmp(block, ICond::Ne, Type::I32, holds, 0i64, "fcc")
+                    }
                 };
                 self.set_fcc(block, 0, c);
             }

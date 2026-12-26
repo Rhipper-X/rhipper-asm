@@ -284,11 +284,16 @@ fn conditions(f: &mut Function, _: &Context<'_>, _: &[Global]) {
 
 fn frame(f: &mut Function, cx: &Context<'_>, _: &[Global]) {
     // Ahead of the frame's own locals, which become values with these.
-    if cx.options.level == Level::Abi && cx.options.target().single_floats() {
+    let fields = cx.options.level == Level::Abi && cx.options.target().single_floats();
+    if fields {
         super::scalars::fields(f);
     }
     super::frame::run(f);
     clean(f);
+    // Now that the fields are values, the saves of whole registers nothing reads show.
+    if fields && super::frame::run(f) {
+        clean(f);
+    }
     broken("frame", f);
 }
 
@@ -325,6 +330,10 @@ fn flatten(f: &mut Function, cx: &Context<'_>, globals: &[Global]) {
             break;
         }
         known(f, cx, globals);
+    }
+    if cx.options.level == Level::Abi && cx.options.target().single_floats() {
+        super::scalars::floats(f);
+        clean(f);
     }
     broken("flatten", f);
 }

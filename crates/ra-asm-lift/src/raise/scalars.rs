@@ -183,6 +183,163 @@ pub fn values(f: &mut Function) {
     }
 }
 
+/// The singles of `f` as floats, where they were the words of their bits: what a float's bits are
+/// taken of, the FPU's arithmetic gives, or a load brings that only such arithmetic and calls use,
+/// and what the ways of a block bring together of those. The arithmetic goes on taking the bits.
+/// As words they went through the integer registers between one use and the next.
+pub fn floats(f: &mut Function) {
+    let mut defs: HashMap<ValueId, &Inst> = HashMap::new();
+    // Of each word: whether something uses it as a float, as anything else, and the phis it goes to.
+    let mut as_float: HashSet<ValueId> = HashSet::new();
+    let mut otherwise: HashSet<ValueId> = HashSet::new();
+    let mut joined: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for b in &f.blocks {
+        for i in &b.instrs {
+            if let Some(v) = i.result {
+                defs.insert(v, &i.inst);
+            }
+            match &i.inst {
+                Inst::Cast { cast: Cast::Bitcast, from: Type::Int(32), value: Operand::Local(v), to: Type::Float } => {
+                    as_float.insert(*v);
+                }
+                Inst::Call { callee: Callee::Direct(name), args, .. } if name.starts_with("ra_f32_ftz_") => {
+                    as_float.extend(args.iter().filter_map(|(_, o)| o.local()));
+                }
+                Inst::Store { ty: Type::Int(32), value: Operand::Local(v), ptr, .. } if ptr.local() != Some(*v) => {}
+                Inst::Phi { ty: Type::Int(32), incoming } => {
+                    let phi = i.result.expect("a phi has a value");
+                    for v in incoming.iter().filter_map(|(o, _)| o.local()) {
+                        joined.entry(v).or_default().push(phi);
+                    }
+                }
+                inst => otherwise.extend(inst.uses()),
+            }
+        }
+        otherwise.extend(b.terminator.uses());
+    }
+    let arithmetic = |inst: &Inst| {
+        matches!(inst, Inst::Call { callee: Callee::Direct(name), .. }
+            if matches!(name.strip_prefix("ra_f32_ftz_"), Some("add" | "sub" | "mul" | "div" | "rsqrt" | "sqrt" | "cvt_s_w")))
+    };
+    let taken = |inst: &Inst| matches!(inst, Inst::Cast { cast: Cast::Bitcast, from: Type::Float, to: Type::Int(32), .. });
+    let mut singles: HashSet<ValueId> = defs
+        .iter()
+        .filter(|(v, inst)| match inst {
+            Inst::Load { ty: Type::Int(32), volatile: false, .. } | Inst::Phi { ty: Type::Int(32), .. } => !otherwise.contains(v),
+            inst => arithmetic(inst) || taken(inst),
+        })
+        .map(|(v, _)| *v)
+        .collect();
+    // A number the float type writes and reads back as it is.
+    let number = |c: i128| {
+        let x = f32::from_bits(c as u32);
+        (x.is_normal() || x == 0.0).then_some(f64::from(x))
+    };
+    let stays = |o: &Operand, singles: &HashSet<ValueId>| match o {
+        Operand::Local(v) => singles.contains(v),
+        Operand::Int(c) => number(*c).is_some(),
+        Operand::Undef => true,
+        _ => false,
+    };
+    loop {
+        let out: Vec<ValueId> = singles
+            .iter()
+            .filter(|v| {
+                let phis = joined.get(v).is_none_or(|phis| phis.iter().all(|p| singles.contains(p)));
+                match defs[v] {
+                    Inst::Load { .. } => !phis,
+                    Inst::Phi { incoming, .. } => !phis || !incoming.iter().all(|(o, _)| stays(o, &singles)),
+                    _ => false,
+                }
+            })
+            .copied()
+            .collect();
+        if out.is_empty() {
+            break;
+        }
+        for v in out {
+            singles.remove(&v);
+        }
+    }
+    // A word that only goes from place to place is no float.
+    let mut known: HashSet<ValueId> =
+        singles.iter().filter(|v| as_float.contains(v) || arithmetic(defs[v]) || taken(defs[v])).copied().collect();
+    let mut work: Vec<ValueId> = known.iter().copied().collect();
+    while let Some(v) = work.pop() {
+        let sources =
+            if let Inst::Phi { incoming, .. } = defs[&v] { incoming.iter().filter_map(|(o, _)| o.local()).collect() } else { vec![] };
+        for other in joined.get(&v).into_iter().flatten().copied().chain(sources) {
+            if singles.contains(&other) && known.insert(other) {
+                work.push(other);
+            }
+        }
+    }
+    let mut order: Vec<ValueId> = known.into_iter().collect();
+    order.sort_unstable();
+    let sources: HashMap<ValueId, Operand> =
+        order.iter().filter_map(|v| if let Inst::Cast { value, .. } = defs[v] { Some((*v, value.clone())) } else { None }).collect();
+    if order.is_empty() {
+        return;
+    }
+    let mut float: HashMap<ValueId, Operand> = HashMap::new();
+    for v in order {
+        let source = sources.get(&v).cloned();
+        float.insert(v, source.unwrap_or_else(|| Operand::Local(f.new_value("single", Type::Float))));
+    }
+    let same = |from: Type, value: Operand, to: Type| Inst::Cast { cast: Cast::Bitcast, from, value, to };
+    let mut nothing = HashMap::new();
+    for b in &mut f.blocks {
+        let mut out = Vec::with_capacity(b.instrs.len());
+        let mut after_phis = Vec::new();
+        for mut i in std::mem::take(&mut b.instrs) {
+            if !matches!(i.inst, Inst::Phi { .. }) {
+                out.append(&mut after_phis);
+            }
+            let made = i.result.and_then(|v| Some((v, float.get(&v)?.clone())));
+            match (&mut i.inst, made) {
+                (Inst::Load { ty, .. }, Some((v, single))) => {
+                    *ty = Type::Float;
+                    i.result = single.local();
+                    let address = i.address;
+                    out.push(i);
+                    out.push(Instruction { result: Some(v), inst: same(Type::Float, single, Type::I32), address });
+                }
+                (Inst::Phi { ty, incoming }, Some((v, single))) => {
+                    *ty = Type::Float;
+                    for (o, _) in incoming {
+                        *o = match o {
+                            Operand::Local(v) => float[v].clone(),
+                            Operand::Int(c) => Operand::Float(number(*c).expect("a number")),
+                            _ => Operand::Undef,
+                        };
+                    }
+                    i.result = single.local();
+                    let address = i.address;
+                    out.push(i);
+                    after_phis.push(Instruction { result: Some(v), inst: same(Type::Float, single, Type::I32), address });
+                }
+                (Inst::Call { .. }, Some((v, single))) => {
+                    let address = i.address;
+                    out.push(i);
+                    out.push(Instruction { result: single.local(), inst: same(Type::I32, Operand::Local(v), Type::Float), address });
+                }
+                (Inst::Store { ty, value, .. }, _) if *ty == Type::I32 && value.local().is_some_and(|v| float.contains_key(&v)) => {
+                    *value = float[&value.local().expect("a value")].clone();
+                    *ty = Type::Float;
+                    out.push(i);
+                }
+                (Inst::Cast { cast: Cast::Bitcast, value: Operand::Local(v), to: Type::Float, .. }, _) if float.contains_key(v) => {
+                    nothing.insert(i.result.expect("a cast has a value"), float[v].clone());
+                }
+                _ => out.push(i),
+            }
+        }
+        out.append(&mut after_phis);
+        b.instrs = out;
+    }
+    f.replace_uses(&nothing);
+}
+
 /// Gives each field of the machine's state `f` still reads or writes a local. What a field holds
 /// at the entry and after a call is the state's own, read there: where nothing of the function
 /// needs it those reads go with the dead code, and where one stays the function takes a value no

@@ -211,6 +211,9 @@ uint32_t ra_f32_ftz_sub(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_mul(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_div(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_rsqrt(uint32_t a, uint32_t b);
+uint32_t ra_f32_ftz_eq(uint32_t a, uint32_t b); // The compares: one when it holds, else zero.
+uint32_t ra_f32_ftz_lt(uint32_t a, uint32_t b);
+uint32_t ra_f32_ftz_le(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_sqrt(uint32_t a);
 uint32_t ra_f32_ftz_cvt_s_w(uint32_t a);
 uint32_t ra_f32_ftz_cvt_w_s(uint32_t a);

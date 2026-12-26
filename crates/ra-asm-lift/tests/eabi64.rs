@@ -348,6 +348,61 @@ fn a_whole_register_saved_on_the_stack_leaves_no_frame() {
     assert!(body.contains("F_00106e38") && !body.contains("Alloca") && !body.contains("Store"), "{body}");
 }
 
+/// Nor does one in a frame whose address goes to a callee: what is saved is not the callee's to
+/// read, and only the local it was given stays.
+#[test]
+fn a_whole_register_saved_beside_a_local_a_callee_fills_is_not_stored() {
+    let raised = raised(&[
+        (
+            AT,
+            vec![
+                addiu(SP, SP, -48),
+                i(0x1f, SP, RA, 32),
+                i(0x1f, SP, S0, 16),
+                or(S0, A0, 0),
+                jal(SECOND),
+                or(A0, SP, 0),
+                i(0x23, SP, V0, 0), // lw $v0, 0($sp)
+                i(0x2b, S0, V0, 0), // sw $v0, 0($s0)
+                i(0x1e, SP, S0, 16),
+                i(0x1e, SP, RA, 32),
+                JR_RA,
+                addiu(SP, SP, 48),
+            ],
+        ),
+        (SECOND, vec![JR_RA, i(0x2b, A0, 0, 0)]),
+    ]);
+    let body = format!("{:?}", raised.function(AT).blocks);
+    assert!(body.contains("Store { ty: Int(32)") && !body.contains("Int(128)"), "{body}");
+}
+
+/// A float handed on over a branch stays one: what the ways bring together is a float, and none of
+/// it goes through the word of its bits.
+#[test]
+fn a_float_handed_on_past_a_branch_does_not_become_its_bits() {
+    let raised = raised(&[
+        (
+            AT,
+            vec![
+                addiu(SP, SP, -16),
+                sd(RA, 0),
+                i(4, A0, 0, 2), // beqz $a0, past the load
+                NOP,
+                i(0x31, A0, 12, 0), // lwc1 $f12, 0($a0)
+                jal(SECOND),
+                NOP,
+                ld(RA, 0),
+                JR_RA,
+                addiu(SP, SP, 16),
+            ],
+        ),
+        // add.s $f0, $f12, $f12
+        (SECOND, vec![JR_RA, 0x11 << 26 | 0x10 << 21 | 12 << 16 | 12 << 11]),
+    ]);
+    let body = format!("{:?}", raised.function(AT).blocks);
+    assert!(body.contains("Phi { ty: Float") && !body.contains("Bitcast"), "{body}");
+}
+
 /// The slot of a likely branch runs where the branch is taken and nowhere else: a float it loads
 /// after a call, read past the branch, is not the call's result, which `$v0` holds.
 #[test]

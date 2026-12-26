@@ -3673,7 +3673,11 @@ impl<'a> Emitter<'a> {
         }
         match self.field_access(ptr) {
             Some((field, field_ty)) if field_ty == ty => field,
-            Some((field, _)) => format!("*({} *)&{field}", access_type(ty, align)),
+            Some((field, _)) => match memory_macro(ty) {
+                // What need not be aligned is marked, so this is.
+                Some(at) if self.marks_unaligned => format!("{at}(&{field})"),
+                _ => format!("*({} *)&{field}", access_type(ty, align)),
+            },
             None => {
                 if let Some(access) = self.section_access(ty, ptr) {
                     access

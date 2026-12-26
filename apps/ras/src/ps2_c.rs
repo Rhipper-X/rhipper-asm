@@ -658,6 +658,45 @@ mod tests {
         with_builder("end", script);
     }
 
+    /// A string is where the program has its text: not in the middle of a function that spells it by
+    /// chance, whose place another gets, and rather where an instruction points than where a longer
+    /// one ends so.
+    #[test]
+    fn a_string_is_not_found_inside_a_function() {
+        let script = "import ee, struct\n\
+            code = struct.pack('<4I', 0x3c040000, 0x24841018, 0x00732500, 0)\n\
+            elf = type('Elf', (), {})()\n\
+            elf.data = bytearray(code + b'a:%s\\0\\0\\0\\0%s\\0\\0\\0\\0\\0\\0')\n\
+            elf.segments = [(1, 0, 0x1000, 0, len(elf.data), len(elf.data))]\n\
+            elf.read = lambda at, size: bytes(elf.data[at - 0x1000:at - 0x1000 + size])\n\
+            texts = ee.Texts(elf, {'f': {'addr': '0x1000', 'size': 16}})\n\
+            assert elf.data.find(b'%s\\0') == 9, elf.data\n\
+            assert texts.find(b'%s\\0') == 0x1018, hex(texts.find(b'%s\\0'))\n\
+            assert texts.find(b'none\\0') is None\n\
+            assert ee.strings('x(\"%s\", \"none\");', texts) == 'x(((uint8_t *)0x1018u), \"none\");'\n";
+        with_builder("strings", script);
+    }
+
+    /// Who may go by a function's address: the code that calls it or makes its address, and the
+    /// words of the data. One nobody else names needs no jump where it was.
+    #[test]
+    fn who_names_a_function_is_found() {
+        let script = "import ee, struct\n\
+            words = [0x0c000408, 0, 0x03e00008, 0, 0x3c040000, 0x24841020, 0x03e00008, 0, 0x03e00008, 0, 0x03e00008, 0]\n\
+            elf = type('Elf', (), {})()\n\
+            elf.data = bytearray(52) + struct.pack('<12I', *words) + struct.pack('<2I', 0x1028, 7)\n\
+            struct.pack_into('<I', elf.data, 24, 0x1000)\n\
+            elf.segments = [(1, 52, 0x1000, 0, 56, 56)]\n\
+            elf.read = lambda at, size: bytes(elf.data[at - 0x1000 + 52:at - 0x1000 + 52 + size])\n\
+            address = {'a': 0x1000, 'b': 0x1010, 'c': 0x1020, 'd': 0x1028}\n\
+            sizes = {'a': 16, 'b': 16, 'c': 8, 'd': 8}\n\
+            functions = {n: {'addr': hex(at), 'size': sizes[n]} for n, at in address.items()}\n\
+            by_code, by_all = ee.called(elf, functions, address)\n\
+            assert by_code == {'a': {'c'}, 'b': {'c'}, 'c': set(), 'd': set()}, by_code\n\
+            assert by_all == {'a', 'd'}, by_all\n";
+        with_builder("called", script);
+    }
+
     /// A kept register at the start of the frame is saved there, unless another place has it: then
     /// it is an argument, which a function that takes any number of them looks for there.
     #[test]

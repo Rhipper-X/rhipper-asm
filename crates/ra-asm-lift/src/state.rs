@@ -246,8 +246,20 @@ pub fn declare_n64(module: &mut ra_asm_ir::Module) {
 /// The arithmetic of the R5900's FPU, `ra_f32_ftz_<name>`, by its operand count: on the bits of
 /// its single registers, denormals as zeros, exponent 255 as a number, each result rounded toward
 /// zero, clamped to the largest magnitude and flushed below the smallest normal, as IEEE's is not.
-const EE_FPU: [(&str, usize); 8] =
-    [("add", 2), ("sub", 2), ("mul", 2), ("div", 2), ("rsqrt", 2), ("sqrt", 1), ("cvt_s_w", 1), ("cvt_w_s", 1)];
+/// The compares `eq`, `lt` and `le` give one or zero.
+const EE_FPU: [(&str, usize); 11] = [
+    ("add", 2),
+    ("sub", 2),
+    ("mul", 2),
+    ("div", 2),
+    ("rsqrt", 2),
+    ("eq", 2),
+    ("lt", 2),
+    ("le", 2),
+    ("sqrt", 1),
+    ("cvt_s_w", 1),
+    ("cvt_w_s", 1),
+];
 
 /// The type of an R5900 FPU function of `operands` singles: `i32 (i32, ...)`.
 pub fn ee_fpu_type(operands: usize) -> FnType {

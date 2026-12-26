@@ -30,6 +30,27 @@ pub fn run(f: &mut Function) -> bool {
     run_assuming(f).0
 }
 
+/// The quadwords made of the upper half a register came with (a `state.v` of the entry, 64 bits up)
+/// and a lower half that is one of `undefs`: a register a function saves whole for its caller, of
+/// which it only knows the half the C does not keep.
+fn saved_whole(f: &Function, undefs: &HashSet<ValueId>) -> HashSet<ValueId> {
+    let defs: HashMap<ValueId, &Inst> = f.blocks.iter().flat_map(|b| &b.instrs).filter_map(|i| i.result.map(|v| (v, &i.inst))).collect();
+    let def = |o: &Operand| o.local().and_then(|v| defs.get(&v).map(|i| (v, *i)));
+    let upper = |o: &Operand| {
+        let Some((_, Inst::Bin { op: BinOp::Shl, ty: Type::I128, lhs, rhs: Operand::Int(64) })) = def(o) else { return false };
+        let Some((_, Inst::Cast { cast: Cast::ZExt, value, .. })) = def(lhs) else { return false };
+        matches!(def(value), Some((v, Inst::Load { .. })) if f.value_name(v).starts_with("state.v"))
+    };
+    let unknown = |o: &Operand| matches!(o, Operand::Undef) || o.local().is_some_and(|v| undefs.contains(&v));
+    defs.iter()
+        .filter(|(_, i)| {
+            matches!(i, Inst::Bin { op: BinOp::Or, ty: Type::I128, lhs, rhs }
+                if upper(lhs) && unknown(rhs) || unknown(lhs) && upper(rhs))
+        })
+        .map(|(v, _)| *v)
+        .collect()
+}
+
 /// The bytes a slot's access covers: its widest type, 8 when it has none.
 fn size_of(u: &Use) -> i64 {
     u.types.iter().filter_map(|t| t.size(8)).max().unwrap_or(8) as i64
@@ -133,6 +154,8 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
         used.extend(b.terminator.uses());
     }
     let is_undef = |o: &Operand| matches!(o, Operand::Undef) || o.local().is_some_and(|l| undefs.contains(&l));
+    let saved = saved_whole(f, &undefs);
+    let is_saved = |o: &Operand| o.local().is_some_and(|l| saved.contains(&l));
     let mut dynamic = false;
     for b in &f.blocks {
         for i in &b.instrs {
@@ -170,7 +193,7 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
                     if let Some(k) = ptr.local().and_then(|p| pointer_offsets.get(&p).copied()) {
                         let slot = slots.entry(k).or_default();
                         slot.types.push(ty.clone());
-                        slot.held |= !is_undef(value);
+                        slot.held |= !is_undef(value) && !is_saved(value);
                     }
                     if let Some(k) = consumes_address(value) {
                         let slot = slots.entry(k).or_default();
@@ -212,6 +235,13 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
         sizes.push((*k, size));
     }
     let overlaps = |k: i64, size: i64| sizes.iter().any(|&(o, s)| o != k && k < o + s && o < k + size);
+    // The slots of saved registers nothing here reads, even in part: the save goes. Its address may
+    // have gone somewhere with the frame's, but what a function saved is nobody else's to read.
+    let unread: HashSet<i64> = slots
+        .iter()
+        .filter(|(k, u)| !u.read && !slots.iter().any(|(o, other)| other.read && *o < **k + size_of(u) && **k < o + size_of(other)))
+        .map(|(k, _)| *k)
+        .collect();
     let single_typed = |u: &Use| u.types.first().is_some_and(|t| u.types.iter().all(|x| x == t));
     let size_of = |u: &Use| u.types.iter().filter_map(|t| t.size(8)).max().unwrap_or(8) as i64;
 
@@ -365,6 +395,11 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
                     }
                 }
                 (Inst::Store { value, .. }, _) if is_undef(value) => changed = true,
+                (Inst::Store { value, ptr, .. }, _)
+                    if is_saved(value) && ptr.local().and_then(|p| pointer_offsets.get(&p)).is_some_and(|k| unread.contains(k)) =>
+                {
+                    changed = true;
+                }
                 _ => out.push(i),
             }
         }
