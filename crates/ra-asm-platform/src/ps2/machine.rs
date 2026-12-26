@@ -487,10 +487,7 @@ impl Hardware {
                     self.i_stat |= intc::VBLANK_END;
                     self.drivers.raise(line::VBLANK_END);
                 }
-                Event::Dma(n) => {
-                    self.dma[n].control &= !BUSY;
-                    self.d_stat |= 1 << n;
-                }
+                Event::Dma(n) => self.end(n),
                 Event::Macroblock => {
                     self.ipu.resume();
                     self.decode();
@@ -689,7 +686,7 @@ iop channel {n}: {:x?}",
     fn decode(&mut self) {
         loop {
             let mut moved = false;
-            while self.runs(TO_IPU) && !self.ending(TO_IPU) {
+            while self.runs(TO_IPU) {
                 let channel = self.dma[TO_IPU];
                 if channel.quadwords > 0 {
                     if !self.ipu.room() {
@@ -701,7 +698,7 @@ iop channel {n}: {:x?}",
                     self.dma[TO_IPU].quadwords -= 1;
                     moved = true;
                 } else if channel.last {
-                    self.clock.after(64, Event::Dma(TO_IPU));
+                    self.end(TO_IPU);
                 } else {
                     self.dma[TO_IPU].last = self.follow(TO_IPU);
                 }
@@ -709,10 +706,10 @@ iop channel {n}: {:x?}",
             if self.ipu.run() && !self.clock.any(|event| *event == Event::Macroblock) {
                 self.clock.after(MACROBLOCK, Event::Macroblock);
             }
-            while self.runs(FROM_IPU) && !self.ending(FROM_IPU) {
+            while self.runs(FROM_IPU) {
                 let channel = self.dma[FROM_IPU];
                 if channel.quadwords == 0 {
-                    self.clock.after(64, Event::Dma(FROM_IPU));
+                    self.end(FROM_IPU);
                 } else if let Some(words) = self.ipu.drain() {
                     self.set_words(channel.address, words);
                     self.dma[FROM_IPU].address = channel.address.wrapping_add(16);
@@ -723,7 +720,7 @@ iop channel {n}: {:x?}",
                 }
             }
             // A command that found too little asks for more than it did before.
-            let asks = self.runs(TO_IPU) && !self.ending(TO_IPU) && self.dma[TO_IPU].quadwords > 0 && self.ipu.room();
+            let asks = self.runs(TO_IPU) && self.dma[TO_IPU].quadwords > 0 && self.ipu.room();
             if !moved && !asks {
                 break;
             }
@@ -903,6 +900,13 @@ iop channel {n}: {:x?}",
             channel.address = address;
         }
         true
+    }
+
+    /// Channel `n` has moved all it had to. The image unit's two end with their last word: a program
+    /// that waits for the unit alone starts them again at once.
+    fn end(&mut self, n: usize) {
+        self.dma[n].control &= !BUSY;
+        self.d_stat |= 1 << n;
     }
 
     /// Whether channel `n` has its end scheduled.
@@ -1485,6 +1489,21 @@ mod tests {
         // Stopped, all of it is the program's.
         hardware.write32(0x1000_b400, 1);
         assert_eq!(hardware.read32(0x1000_b400), 1);
+    }
+
+    #[test]
+    fn the_image_units_channel_can_be_started_again_with_its_last_word_gone() {
+        let mut hardware = Machine::new(Vec::new()).hardware;
+        hardware.write32(0x1000_e000, 1);
+        hardware.write32(0x1000_b410, 0x2000);
+        hardware.write32(0x1000_b420, 4);
+        hardware.write32(0x1000_b400, 0x101);
+        assert_eq!(hardware.read32(0x1000_b400), 1);
+        assert_ne!(hardware.read32(0x1000_e010) & 1 << TO_IPU, 0);
+        // More than the unit holds, by a chain whose tag was read before.
+        hardware.write32(0x1000_b420, 0x80);
+        hardware.write32(0x1000_b400, 0x105);
+        assert_eq!(hardware.read32(0x1000_b400), 0x105);
     }
 
     #[test]
