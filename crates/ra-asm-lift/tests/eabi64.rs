@@ -311,10 +311,11 @@ fn parameters_on_the_stack_are_a_register_apart() {
 }
 
 /// Small data past the program's sections is still at its distance from `$gp`, which every function
-/// but the first finds set.
+/// but the first finds set. `$f28` has `$gp`'s number, and is another register.
 #[test]
 fn small_data_no_section_has_keeps_its_address() {
-    let bytes = with_functions(&[(AT, vec![JR_RA, i(0x2b, GP, A0, 0x7ff0)])]);
+    let float = i(0x31, A0, GP, 0);
+    let bytes = with_functions(&[(AT, vec![float, JR_RA, i(0x2b, GP, A0, 0x7ff0)])]);
     let image = ra_asm_pe::Image::parse(bytes).unwrap();
     let at = image.global_pointer.unwrap() + 0x7ff0;
     assert!(image.sections.iter().all(|s| at >= image.image_base() + u64::from(s.virtual_address + s.virtual_size)));

@@ -628,13 +628,55 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Runs `script`, which imports `ee.py`, where there is a python.
+    fn with_builder(name: &str, script: &str) {
+        let dir = std::env::temp_dir().join(format!("ras-ps2-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ee.py"), EE).unwrap();
+        let ran = Command::new("python").args(["-B", "-c", script]).current_dir(&dir).output();
+        std::fs::remove_dir_all(&dir).unwrap();
+        match ran {
+            Ok(ran) => assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr)),
+            Err(e) => eprintln!("skipped, there is no python: {e}"),
+        }
+    }
+
+    /// What makes the address of the program's end is found, and what rounds it up: a heap that
+    /// started at the old end would lie over the functions the program grew by.
+    #[test]
+    fn the_end_of_a_program_is_found_where_it_is_rounded_up() {
+        let script = "import ee, struct\n\
+            class Elf: pass\n\
+            code = struct.pack('<6I', 0x3c040012, 0x24843457, 0x3c050012, 0x24a53454, 0x3c060012, 0x24c63464)\n\
+            elf = Elf()\n\
+            elf.data = bytearray(24) + struct.pack('<I', 0) + bytes(4) + struct.pack('<I', 0x123454)\n\
+            elf.segments = [(1, 32, 0x200000, 0, 4, 4)]\n\
+            elf.read = lambda at, size: code[at - 0x1000:at - 0x1000 + size]\n\
+            pairs, data = ee.names_of(elf, {'f': {'addr': '0x1000', 'size': 24}}, 0x123454)\n\
+            assert pairs == [('f', 0x1000, 0x1004, 3), ('f', 0x1008, 0x100c, 0)], pairs\n\
+            assert data == [0x200000], data\n";
+        with_builder("end", script);
+    }
+
+    /// A kept register at the start of the frame is saved there, unless another place has it: then
+    /// it is an argument, which a function that takes any number of them looks for there.
+    #[test]
+    fn a_kept_register_saved_elsewhere_is_an_argument_on_the_stack() {
+        let script = "import ee\n\
+            assert not ee.passes({0: {16}, 16: {17}, 32: {31}}) and not ee.passes({16: {16}})\n\
+            assert ee.passes({0: {17}, 16: {16}, 32: {17}}) and ee.passes({0: {2}}) and ee.passes({0: {0}})\n\
+            class Elf: pass\n\
+            elf = Elf()\n\
+            code = b''.join(w.to_bytes(4, 'little') for w in (0x27bdffd0, 0x7fb10010, 0xffb10000))\n\
+            elf.read = lambda at, size: code\n\
+            assert ee.stored(elf, 0, 12) == (48, {16: {17}, 0: {17}}), ee.stored(elf, 0, 12)\n";
+        with_builder("arguments", script);
+    }
+
     /// The upper half of a register a function hands back is a variable of its C; that of an
     /// argument may hold something, and the function stays as it was.
     #[test]
     fn the_upper_half_of_a_kept_register_is_a_variable() {
-        let dir = std::env::temp_dir().join(format!("ras-ps2-halves-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ee.py"), EE).unwrap();
         let script = "import ee\n\
             kept = ['    uint8_t *p = state + 21;', '    RA_U64(p) = 1;', '    f(RA_U64(state + 21), RA_U64(state + 36));']\n\
             now = ee.upper_halves(kept, 'uint64_t arg0')\n\
@@ -643,12 +685,7 @@ mod tests {
             given = ['    f(RA_U64(state + 9), RA_U64(state + 21));']\n\
             assert ee.upper_halves(given, 'uint64_t arg0') == given\n\
             assert 'state' not in ee.upper_halves(given, 'void')[0]\n";
-        let ran = Command::new("python").args(["-B", "-c", script]).current_dir(&dir).output();
-        std::fs::remove_dir_all(&dir).unwrap();
-        match ran {
-            Ok(ran) => assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr)),
-            Err(e) => eprintln!("skipped, there is no python: {e}"),
-        }
+        with_builder("halves", script);
     }
 
     #[test]

@@ -249,9 +249,9 @@ class Elf:
 
 def names_of(elf, functions, value):
     """Where the program names the address `value`: the pairs of instructions that make it, each
-    with its function, and the words of data; None where a pair is not one that can be changed.
-    The start-up code's first, before its first system call, is left out: it clears the memory up to
-    there."""
+    with its function and how far past `value` it is (a start of the heap rounds up, `_end + 3 & ~3`),
+    and the words of data; None where a pair is not one that can be changed. The start-up code's
+    first, before its first system call, is left out: it clears the memory up to there."""
     entry, = struct.unpack_from('<I', elf.data, 24)
     pairs, inside = [], set()
     for name, f in functions.items():
@@ -268,10 +268,11 @@ def names_of(elf, functions, value):
             if rs in high and (op in (9, 13, 25) or op >= 32 or op in (26, 27, 30, 31)):
                 its = high[rs]
                 its[2] += 1
-                if (its[0] << 16) + (low if op == 13 else (low ^ 0x8000) - 0x8000) == value and not starting:
+                past = (its[0] << 16) + (low if op == 13 else (low ^ 0x8000) - 0x8000) - value
+                if 0 <= past < 16 and not starting:
                     if op not in (9, 25) or rs != rt or its[2] > 1:
                         return None
-                    pairs.append((name, its[1], start + n * 4))
+                    pairs.append((name, its[1], start + n * 4, past))
             high.pop((w >> 11 & 31) if op in (0, 28) else rt, None)
     data = []
     for _, offset, start, _, length, *_ in elf.segments:
@@ -525,7 +526,18 @@ def stored(elf, at, size):
             frame = -offset
         elif op in (43, 57, 63) and base == 29:  # sw, swc1, sd
             stores[offset].add(register if op != 57 else -1)
+        elif op == 31 and base == 29 and register in KEPT:  # sq
+            stores[offset].add(register)
     return frame, stores
+
+
+KEPT = {*range(16, 24), 30, 31}
+
+
+def passes(stores):
+    """Whether a function with these stores puts an argument on the stack: at its start, and not to
+    save a kept register there. One that is saved in another place is an argument here."""
+    return any(r not in KEPT or any(r in its for at, its in stores.items() if at) for r in stores.get(0, ()))
 
 
 def breaks(body):
@@ -572,7 +584,7 @@ def build(directory, path, out, only=None):
         at = int(f['addr'], 16)
         if at in lists:
             kept.setdefault(name, 'it takes any number of arguments')
-        elif stack[name][1][0] - {*range(16, 24), 30, 31} and lists & set(targets(elf, at, f['size'])):
+        elif passes(stack[name][1]) and lists & set(targets(elf, at, f['size'])):
             kept.setdefault(name, 'it passes arguments on the stack to one that takes any number')
     # A function that still names the machine's state takes or leaves something in the upper half of a
     # register, which C has no way to say: it stays, and so does who calls it and whom it calls.
@@ -882,9 +894,9 @@ def build(directory, path, out, only=None):
         new = bytearray(last - more)
         for at, data in grown:
             new[at - more:at - more + len(data)] = data
-        for _, high, low in named[0]:
-            elf.write(high, struct.pack('<H', last + 0x8000 >> 16))
-            elf.write(low, struct.pack('<H', last & 0xffff))
+        for _, high, low, past in named[0]:
+            elf.write(high, struct.pack('<H', last + past + 0x8000 >> 16))
+            elf.write(low, struct.pack('<H', last + past & 0xffff))
         for at in named[1]:
             elf.write(at, struct.pack('<I', last))
         elf.add(more, new)
