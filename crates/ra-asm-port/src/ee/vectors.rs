@@ -49,6 +49,7 @@ impl Programs {
         for _ in 0..WORKERS {
             let (queue, tell, dir) = (queue.clone(), tell.clone(), dir.to_owned());
             std::thread::Builder::new().name("ps2 vector compiler".to_owned()).spawn(move || {
+                ra_asm_platform::thread::behind();
                 while let Some(program) = queue.next() {
                     let made = match Work::of(program) {
                         // What another request has begun or done is told of once.

@@ -386,6 +386,7 @@ pub mod psx;
 pub mod raster;
 pub mod scanout;
 pub mod sector;
+pub mod thread;
 #[cfg(windows)]
 pub mod window;
 

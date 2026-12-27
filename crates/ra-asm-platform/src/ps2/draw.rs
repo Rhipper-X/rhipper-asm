@@ -711,6 +711,7 @@ static HELPERS: LazyLock<&'static Helpers> = LazyLock::new(|| {
 
 impl Helpers {
     fn help(&self) {
+        crate::thread::ahead();
         let mut seen = 0;
         loop {
             // The next job is mostly close behind.

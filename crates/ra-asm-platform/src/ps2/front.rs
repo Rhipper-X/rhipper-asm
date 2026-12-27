@@ -537,6 +537,7 @@ fn start(chip: Arc<Mutex<Chip>>) -> Threads {
     let (back, done) = channel();
     let (send_home, home) = channel();
     let programs = move || {
+        crate::thread::ahead();
         let (mut away, mut out) = (Away::default(), Batch::default());
         // The console's end of the channel closes with it.
         while let Ok(mut batch) = given.recv() {
@@ -551,6 +552,7 @@ fn start(chip: Arc<Mutex<Chip>>) -> Threads {
     };
     std::thread::Builder::new().name("vector unit".into()).spawn(programs).expect("a thread for the vector unit");
     let work = move || {
+        crate::thread::ahead();
         while let Ok(mut batch) = batches.recv() {
             let begun = meter::on().then(Instant::now);
             batch.play(&mut chip.lock().unwrap_or_else(PoisonError::into_inner));

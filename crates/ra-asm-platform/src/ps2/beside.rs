@@ -100,6 +100,7 @@ fn start(memory: Arc<Memory>) -> Thread {
     let (give, queues) = channel::<Queue>();
     let (back, done) = channel();
     let work = move || {
+        crate::thread::ahead();
         // The console's end of the channel closes with it.
         while let Ok(mut queue) = queues.recv() {
             let begun = Instant::now();

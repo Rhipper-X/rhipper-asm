@@ -298,6 +298,27 @@ pub struct Block {
     pub end: End,
 }
 
+/// `break` with no number.
+pub const PADDING: u32 = 0xd;
+
+/// What is known around a whole function.
+pub struct Around<'a> {
+    /// Functions a jump goes to, which are not this one's code.
+    pub others: &'a HashSet<u32>,
+    /// Addresses something names: a block starts there, to be entered at.
+    pub cuts: &'a HashSet<u32>,
+    /// Whether there is code from an address on already: the function goes on in that.
+    pub stops: &'a dyn Fn(u32) -> bool,
+    pub largest: usize,
+}
+
+impl Around<'_> {
+    pub fn none() -> Self {
+        static NONE: std::sync::LazyLock<HashSet<u32>> = std::sync::LazyLock::new(HashSet::new);
+        Self { others: &NONE, cuts: &NONE, stops: &|_| false, largest: LARGEST_FUNCTION }
+    }
+}
+
 /// The code reached from `entry` inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Region {
@@ -337,7 +358,12 @@ impl Region {
     /// Reads the whole function at `entry`: past its calls and past what the interpreter runs in it,
     /// and not into the functions at `others` it ends in a jump to.
     pub fn function(of: Processor, entry: u32, others: &HashSet<u32>, word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
-        Self::follow(of, entry, Some(others), word)
+        Self::follow(of, entry, Some(&Around { others, ..Around::none() }), word)
+    }
+
+    /// The same, of up to `largest` instructions, and with more known of what is around it.
+    pub fn within(of: Processor, entry: u32, around: &Around, word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
+        Self::follow(of, entry, Some(around), word)
     }
 
     /// Where the calls that name their function go, and the jumps out of the region.
@@ -365,9 +391,10 @@ impl Region {
         calls
     }
 
-    fn follow(of: Processor, entry: u32, whole: Option<&HashSet<u32>>, mut word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
-        let largest = if whole.is_some() { LARGEST_FUNCTION } else { LARGEST };
+    fn follow(of: Processor, entry: u32, whole: Option<&Around>, mut word: impl FnMut(u32) -> Option<u32>) -> Option<Self> {
+        let largest = whole.map_or(LARGEST, |around| around.largest);
         let main = of == Processor::Main;
+        let elsewhere = |at: u32| at != entry && whole.is_some_and(|around| (around.stops)(at));
         let class = |word, at| if main { Class::of(word, at) } else { io::class(word, at) };
         let mut starts = vec![entry];
         let mut leaders = HashSet::from([entry]);
@@ -377,7 +404,13 @@ impl Region {
         while let Some(start) = starts.pop() {
             let (mut at, mut words) = (start, Vec::new());
             let end = loop {
-                let Some(now) = word(at).filter(|_| count < largest) else { break End::Leaves(at) };
+                if at != start && whole.is_some_and(|around| around.cuts.contains(&at)) {
+                    if leaders.insert(at) {
+                        starts.push(at);
+                    }
+                    break End::Falls(at);
+                }
+                let Some(now) = word(at).filter(|_| count < largest && !elsewhere(at)) else { break End::Leaves(at) };
                 match class(now, at) {
                     Class::Plain if !main && io::overtakes(now, [word(at.wrapping_add(4))]) => break End::Leaves(at),
                     Class::Plain => {
@@ -397,7 +430,7 @@ impl Region {
                         slots.insert(at.wrapping_add(4));
                         for next in match end {
                             // A whole function may end in a jump to another, which is not its code.
-                            End::Jump(to) if whole.is_some_and(|others| now >> 26 == 2 && (to < entry || others.contains(&to))) => {
+                            End::Jump(to) if whole.is_some_and(|around| now >> 26 == 2 && (to < entry || around.others.contains(&to))) => {
                                 Vec::new()
                             }
                             End::Jump(to) => vec![to],
@@ -405,7 +438,7 @@ impl Region {
                             End::Call if whole.is_some() => vec![at.wrapping_add(8)],
                             _ => Vec::new(),
                         } {
-                            if next.abs_diff(entry) < NEAR && leaders.insert(next) {
+                            if next.abs_diff(entry) < NEAR && !elsewhere(next) && leaders.insert(next) {
                                 starts.push(next);
                             }
                         }
@@ -415,6 +448,7 @@ impl Region {
             };
             if let (Some(_), End::Leaves(at)) = (whole, end)
                 && count < largest
+                && !elsewhere(at)
                 && let Some(now) = word(at)
             {
                 let mut nexts = beyond(now, at);
@@ -433,7 +467,7 @@ impl Region {
                     nexts.extend(past);
                 }
                 for next in nexts {
-                    if next.abs_diff(entry) < NEAR && leaders.insert(next) {
+                    if next.abs_diff(entry) < NEAR && !elsewhere(next) && leaders.insert(next) {
                         starts.push(next);
                     }
                 }
@@ -476,6 +510,8 @@ pub fn beyond(word: u32, at: u32) -> Vec<u32> {
     let next = at.wrapping_add(4);
     let taken = next.wrapping_add((i32::from(word as u16 as i16) << 2).cast_unsigned());
     match word >> 26 {
+        // What fills the room between functions; a division's own `break` has a number.
+        0 if word == PADDING => Vec::new(),
         0 => match word & 63 {
             8 | 1 | 5 | 14 | 21 | 28..=31 | 53 | 55 | 57 | 61 => Vec::new(),
             9 => vec![at.wrapping_add(8)],
@@ -650,6 +686,9 @@ impl Watch {
     }
 }
 
+/// Addresses with the words from there on.
+type Ranges = Vec<(u32, Vec<u32>)>;
+
 struct Installed {
     compiled: Rc<Compiled>,
     /// The pages its words are at, and those of the memory they are in.
@@ -669,6 +708,8 @@ pub struct Native {
     /// How often the interpreter came to an address with no code.
     heat: HashMap<u32, u32>,
     asked: HashSet<(u32, u64)>,
+    /// By entry, the words of the code asked for last.
+    promised: HashMap<u32, Rc<Ranges>>,
     met: Option<Vec<u32>>,
     /// The regions asked for and those there are.
     pub wanted: usize,
@@ -762,17 +803,27 @@ impl Native {
         if let Some(met) = &mut self.met {
             met.push(at);
         }
-        let mut same = |c: &Compiled| {
-            c.ranges.iter().all(|(start, words)| words.iter().zip((*start..).step_by(4)).all(|(&w, at)| core.code(hardware, at) == Some(w)))
+        let memory = std::cell::RefCell::new(&mut *hardware);
+        let word = |at: u32| core.code(&mut memory.borrow_mut(), at);
+        let there = |ranges: &[(u32, Vec<u32>)]| {
+            ranges.iter().all(|(start, words)| words.iter().zip((*start..).step_by(4)).all(|(&w, at)| word(at) == Some(w)))
         };
-        let found = self.known.get(&at).into_iter().flatten().find(|c| same(c)).cloned();
-        if let Some(compiled) = found {
+        let known = |at: u32| self.known.get(&at).into_iter().flatten().find(|c| there(&c.ranges));
+        let promised = |at: u32| self.promised.get(&at).is_some_and(|ranges| there(ranges));
+        if let Some(compiled) = known(at).cloned() {
             self.install(core, hardware, &compiled, at);
             return true;
         }
-        if heat % HOT == 0
-            && let Some(compiler) = &mut self.compiler
-            && let Some(region) = Region::read(C::KIND, at, |at| core.code(hardware, at))
+        if heat % HOT != 0 || promised(at) {
+            return false;
+        }
+        // All of the function from here on, to be entered at any block, but for what there is
+        // already: entered elsewhere next time it needs no other compile. What the memory had
+        // there before is none of it.
+        let around = Around { stops: &|at| known(at).is_some() || promised(at), largest: LARGEST, ..Around::none() };
+        let region = Region::within(C::KIND, at, &around, word).filter(|region| region.entries.contains(&at));
+        if let Some(compiler) = &mut self.compiler
+            && let Some(region) = region
         {
             let mut hash = 0xcbf2_9ce4_8422_2325u64;
             for (start, words) in region.ranges() {
@@ -782,6 +833,8 @@ impl Native {
             }
             if self.asked.insert((at, hash)) {
                 self.wanted += 1;
+                let ranges = Rc::new(region.ranges());
+                self.promised.extend(region.entries.iter().map(|&entry| (entry, ranges.clone())));
                 compiler.ask(region);
             }
         }
@@ -897,6 +950,22 @@ mod tests {
         assert_eq!(self::region(&[SYSCALL]), None);
         // The float 2500, which reads as a branch on a condition the float unit has not.
         assert_eq!(self::region(&[0x451c_4000, ADDIU]), None);
+    }
+
+    #[test]
+    fn a_function_goes_on_in_the_code_there_is() {
+        let words = [ADDIU, ADDIU, ADDIU, JR_RA, 0];
+        let read = |around: &Around| {
+            let word = |at: u32| words.get((at.wrapping_sub(0x8000_1000) / 4) as usize).copied();
+            Region::within(Processor::Main, 0x8000_1000, around, word).expect("there is code")
+        };
+        let there = read(&Around { stops: &|at| at == 0x8000_1008, ..Around::none() });
+        assert_eq!(there.blocks, [Block { start: 0x8000_1000, words: vec![ADDIU; 2], end: End::Leaves(0x8000_1008) }]);
+        let named = read(&Around { cuts: &HashSet::from([0x8000_1008]), ..Around::none() });
+        assert_eq!(named.entries, [0x8000_1000, 0x8000_1008]);
+        assert_eq!(named.blocks[0].end, End::Falls(0x8000_1008));
+        // Code there is at the entry itself is what it is read in place of.
+        assert_eq!(read(&Around { stops: &|at| at == 0x8000_1000, ..Around::none() }).blocks.len(), 1);
     }
 
     #[test]

@@ -23,9 +23,9 @@ pub mod whole;
 
 /// The most regions of a DLL, and the compilers beside the run.
 const TOGETHER: usize = 48;
-const WORKERS: usize = 4;
+const WORKERS: usize = 2;
 /// Raised when the code made of a region changes.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// The record a DLL exports, or a part of an executable has, as its C has it.
 #[repr(C)]
@@ -96,6 +96,7 @@ impl Beside {
             let (asked, tell, dir, news) = (asked.clone(), tell.clone(), dir.clone(), news.clone());
             let mut lifts = Lifts::new(offsets)?;
             std::thread::Builder::new().name("ps2 compiler".to_owned()).spawn(move || {
+                ra_asm_platform::thread::behind();
                 loop {
                     let regions = {
                         let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);

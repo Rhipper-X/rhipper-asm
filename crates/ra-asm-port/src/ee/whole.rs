@@ -20,7 +20,7 @@ use ra_asm_platform::ps2::card::Card;
 use ra_asm_platform::ps2::ee::Ee;
 use ra_asm_platform::ps2::iop::Iop;
 use ra_asm_platform::ps2::machine::Machine;
-use ra_asm_platform::ps2::native::{Compiled, Compiler, End, Processor, Region, beyond};
+use ra_asm_platform::ps2::native::{Around, Compiled, Compiler, End, PADDING, Processor, Region, beyond};
 use ra_asm_platform::ps2::vu::native::{Code, Made};
 
 use super::vectors::{self, Programs};
@@ -40,6 +40,8 @@ struct Functions {
     over: HashMap<u32, Vec<usize>>,
     /// The addresses calls name.
     called: HashSet<u32>,
+    /// The addresses its tables may name.
+    pointed: HashSet<u32>,
     /// Of the memory as it is now: whether it holds a function, and the addresses gone over.
     held: HashMap<usize, bool>,
     seen: HashSet<u32>,
@@ -60,6 +62,21 @@ impl Functions {
             .held
             .entry(n)
             .or_insert_with(|| region.blocks.iter().all(|b| b.words.iter().zip((b.start..).step_by(4)).all(|(&w, at)| word(at) == Some(w))))
+    }
+
+    /// Whether a function that may be entered at `entry` is there whenever `words` are: they are all
+    /// it has, or the memory has the rest of it `now`, as it has them.
+    fn has(&mut self, entry: u32, words: &HashMap<u32, u32>, mut now: Option<&mut dyn FnMut(u32) -> Option<u32>>) -> bool {
+        for n in self.at.get(&entry).cloned().unwrap_or_default() {
+            let region = &self.all[n];
+            let mut of = region.blocks.iter().flat_map(|b| b.words.iter().zip((b.start..).step_by(4)));
+            let whole = now.is_some();
+            let same = of.all(|(word, at)| words.get(&at).map_or(whole, |w| w == word));
+            if region.entries.contains(&entry) && same && now.as_mut().is_none_or(|word| self.holds(n, word)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether the memory has a function with `at` as one of its words.
@@ -86,6 +103,8 @@ impl Functions {
                 self.over.entry(at).or_default().push(n);
             }
         }
+        // It was read from the memory as it is.
+        self.held.insert(n, true);
         self.all.push(region);
     }
 
@@ -95,9 +114,11 @@ impl Functions {
         // From the first address up: the run comes to the middle of a function too.
         seeds.sort_unstable();
         for seed in seeds {
-            if !self.covers(seed, word)
-                && let Some(region) = Region::function(of, seed, &self.called, &mut *word)
-            {
+            if self.covers(seed, word) {
+                continue;
+            }
+            let around = Around { others: &self.called, cuts: &self.pointed, ..Around::none() };
+            if let Some(region) = Region::within(of, seed, &around, &mut *word) {
                 let calls = region.calls();
                 self.add(region);
                 self.call(of, calls, word);
@@ -115,7 +136,8 @@ impl Functions {
             if there.into_iter().any(|n| self.holds(n, word)) {
                 continue;
             }
-            let Some(region) = Region::function(of, at, &self.called, &mut *word).filter(|r| sound(r, word)) else { continue };
+            let around = Around { others: &self.called, cuts: &self.pointed, ..Around::none() };
+            let Some(region) = Region::within(of, at, &around, &mut *word).filter(|r| sound(r, &|_| false, word)) else { continue };
             let calls = region.calls();
             self.called.extend(&calls);
             left.extend(calls);
@@ -132,6 +154,9 @@ impl Functions {
         program: impl Fn(u32) -> Option<std::ops::Range<u32>>,
         word: &mut impl FnMut(u32) -> Option<u32>,
     ) {
+        for n in 0..self.all.len() {
+            self.holds(n, word);
+        }
         for &from in near {
             let bounds = program(from);
             let inside = |at: u32| bounds.as_ref().is_none_or(|bounds| bounds.contains(&at));
@@ -149,7 +174,7 @@ impl Functions {
     }
 
     fn forward(&mut self, of: Processor, mut at: u32, inside: impl Fn(u32) -> bool, word: &mut impl FnMut(u32) -> Option<u32>) {
-        let mut empty = 0;
+        let (mut empty, mut doubtful) = (0, Vec::new());
         while empty < APART && inside(at) && self.seen.insert(at) {
             let Some(now) = word(at) else { break };
             let here = at;
@@ -159,35 +184,97 @@ impl Functions {
                 continue;
             }
             empty += 4;
-            // A function starts after the end of another: a jump and its slot, or padding.
-            let after_end = [8, 12, 16].iter().any(|n| {
-                let end = word(here.wrapping_sub(*n));
-                end == Some(0x03e0_0008) || end.is_some_and(|w| w >> 26 == 2)
-            });
-            if now == 0 || !after_end {
+            if now == 0 || now == PADDING || !(self.pointed.contains(&here) || after_end(here, word)) {
                 continue;
             }
-            let Some(region) = Region::function(of, here, &self.called, &mut *word).filter(|r| sound(r, word)) else { continue };
-            let calls = region.calls();
-            self.add(region);
-            self.call(of, calls, word);
-            empty = 0;
+            if self.rest(of, here, word) {
+                empty = 0;
+            } else {
+                doubtful.push(here);
+            }
+        }
+        // One may go on in another that was found after it.
+        loop {
+            let before = doubtful.len();
+            doubtful.retain(|&at| !self.covers(at, word) && !self.rest(of, at, word));
+            if doubtful.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Adds what goes on at `at` that no function has: one of its own, or a case of another, which
+    /// a table has the address of. It ends where there is code already.
+    fn rest(&mut self, of: Processor, at: u32, word: &mut impl FnMut(u32) -> Option<u32>) -> bool {
+        // Another program's, which the memory has no more, is none.
+        let there = |at: u32| self.at.get(&at).is_some_and(|all| all.iter().any(|n| self.held.get(n) == Some(&true)));
+        let around = Around { others: &self.called, cuts: &self.pointed, stops: &there, ..Around::none() };
+        let Some(region) = Region::within(of, at, &around, &mut *word).filter(|r| sound(r, &there, word)) else { return false };
+        let calls = region.calls();
+        self.add(region);
+        self.call(of, calls, word);
+        true
+    }
+
+    /// Notes what of `memory` may be the address of code: words next to others that may, as those
+    /// of a table are.
+    fn point(&mut self, memory: &[u8]) {
+        let words = memory.as_chunks::<4>().0;
+        let code = |n: usize| {
+            let at = words.get(n).map_or(0, |word| u32::from_le_bytes(*word));
+            (at & 3 == 0 && (0x1_0000..memory.len() as u32).contains(&(at & 0x1fff_ffff)) && matches!(at >> 28, 0 | 1 | 8 | 9))
+                .then_some(at)
+        };
+        self.pointed.clear();
+        for n in 0..words.len() {
+            if let Some(at) = code(n)
+                && [n.wrapping_sub(2), n.wrapping_sub(1), n + 1, n + 2].into_iter().any(|near| code(near).is_some())
+            {
+                self.pointed.insert(at);
+            }
         }
     }
 }
 
+/// Whether the code before `at` ends there: a jump or a branch always taken with its slot, and
+/// what fills the room after it.
+fn after_end(at: u32, word: &mut impl FnMut(u32) -> Option<u32>) -> bool {
+    let ends = |word: Option<u32>| {
+        word.is_some_and(|w| match w >> 26 {
+            0 => w & 0x3f == 8,
+            2 => true,
+            4 => w >> 21 & 31 == w >> 16 & 31,
+            16 => w == 0x4200_0018,
+            _ => false,
+        })
+    };
+    let mut before = at.wrapping_sub(4);
+    for _ in 0..16 {
+        match word(before) {
+            Some(PADDING) => return true,
+            Some(0) if !ends(word(before.wrapping_sub(4))) => before = before.wrapping_sub(4),
+            _ => break,
+        }
+    }
+    ends(word(before)) || ends(word(before.wrapping_sub(4)))
+}
+
 /// Whether a region read where nothing named it is a function: it returns, and none of its ways
-/// ends at a word that is no instruction.
-fn sound(region: &Region, word: &mut impl FnMut(u32) -> Option<u32>) -> bool {
+/// ends at a word that is no instruction. It may go on in code that is `there`.
+fn sound(region: &Region, there: &dyn Fn(u32) -> bool, word: &mut impl FnMut(u32) -> Option<u32>) -> bool {
     let known = |end: End, word: &mut dyn FnMut(u32) -> Option<u32>| match end {
-        End::Leaves(at) => word(at).is_some_and(|w| matches!(w, 0x4200_0018 | 0x03e0_0008) || !beyond(w, at).is_empty()),
+        // Behind a call that does not return is what fills the room.
+        End::Leaves(at) => {
+            there(at) || word(at).is_some_and(|w| matches!(w, 0x4200_0018 | 0x03e0_0008 | PADDING) || !beyond(w, at).is_empty())
+        }
         _ => true,
     };
-    region
-        .blocks
-        .iter()
-        .any(|b| matches!(b.end, End::Register | End::Jump(_)) || matches!(b.end, End::Leaves(at) if word(at) == Some(0x03e0_0008)))
-        && region.blocks.iter().all(|b| known(b.end, word))
+    region.blocks.iter().any(|b| match b.end {
+        End::Register | End::Jump(_) => true,
+        End::Leaves(at) => there(at) || matches!(word(at), Some(0x03e0_0008 | 0x4200_0018)),
+        End::Branch { taken, after } => there(taken) || there(after),
+        _ => false,
+    }) && region.blocks.iter().all(|b| known(b.end, word))
 }
 
 /// The addresses a run came to often, and the code it had from there.
@@ -198,6 +285,8 @@ type Hot = std::rc::Rc<std::cell::RefCell<Vec<(u32, Vec<(u32, Vec<u32>)>)>>>;
 struct Noting {
     hot: Hot,
     beside: Beside,
+    /// What an earlier run asked for has been noted.
+    noted: bool,
 }
 
 impl Compiler for Noting {
@@ -208,7 +297,10 @@ impl Compiler for Noting {
 
     fn done(&mut self) -> Vec<Compiled> {
         let done = self.beside.done();
-        self.hot.borrow_mut().extend(done.iter().map(|c| (c.entries[0], c.ranges.clone())));
+        if !std::mem::replace(&mut self.noted, true) {
+            let all = done.iter().flat_map(|c| c.entries.iter().map(|&entry| (entry, c.ranges.clone())));
+            self.hot.borrow_mut().extend(all);
+        }
         done
     }
 }
@@ -240,8 +332,8 @@ fn gather(source: &Source, cache: &Path) -> anyhow::Result<[Functions; 2]> {
     let mut machine = Machine::new(rom);
     let [main, drivers] = Beside::new(cache)?;
     let hot = [Hot::default(), Hot::default()];
-    machine.compile_with(Box::new(Noting { hot: hot[0].clone(), beside: main }));
-    machine.compile_drivers_with(Box::new(Noting { hot: hot[1].clone(), beside: drivers }));
+    machine.compile_with(Box::new(Noting { hot: hot[0].clone(), beside: main, noted: false }));
+    machine.compile_drivers_with(Box::new(Noting { hot: hot[1].clone(), beside: drivers, noted: false }));
     machine.compile_programs_with(Programs::both(cache)?);
     machine.note();
     plug(&mut machine);
@@ -250,17 +342,27 @@ fn gather(source: &Source, cache: &Path) -> anyhow::Result<[Functions; 2]> {
         machine.hardware.drivers.sio2.cards[0] = Some(Card::open(&cache.join("card0.ps2"))?);
     }
     let mut found = [Functions::default(), Functions::default()];
+    let mut left = [Vec::new(), Vec::new()];
     for frame in 1..=frames {
         hold(&mut machine, press, frame);
         machine.frame();
-        for (of, found) in [Processor::Main, Processor::Io].into_iter().zip(&mut found) {
+        for (((of, found), hot), left) in [Processor::Main, Processor::Io].into_iter().zip(&mut found).zip(&hot).zip(&mut left) {
             let met = machine.met(of);
-            let mut word = |at: u32| machine.code(of, at);
             found.changed();
             // What is inside a function that is there needs none of its own.
-            let new: Vec<u32> = met.into_iter().filter(|&at| !found.covers(at, &mut word)).collect();
+            let new: Vec<u32> = met.into_iter().filter(|&at| !found.covers(at, &mut |at| machine.code(of, at))).collect();
+            if !new.is_empty() {
+                found.point(if of == Processor::Main { machine.hardware.memory_of_ee() } else { &machine.hardware.drivers.ram });
+            }
+            let mut word = |at: u32| machine.code(of, at);
             if found.grow(of, new.clone(), &mut word) > 0 {
                 found.fill(of, &new, program, &mut word);
+            }
+            // Most of what was asked for is in a function that is there now.
+            for (entry, ranges) in hot.take() {
+                if !found.has(entry, &by_address(&ranges), Some(&mut word)) {
+                    left.push((entry, ranges));
+                }
             }
         }
         if frame % 25 == 0 {
@@ -270,19 +372,24 @@ fn gather(source: &Source, cache: &Path) -> anyhow::Result<[Functions; 2]> {
     // The memory at the end of a frame is not all a frame had: a loader links a module's calls
     // after its first functions ran, and an interrupt goes back into the middle of a block. What
     // the run had compiled is there as it was then.
-    for ((of, found), hot) in [Processor::Main, Processor::Io].into_iter().zip(&mut found).zip(&hot) {
-        let mut taken = HashSet::new();
-        for (entry, ranges) in hot.take() {
-            if !taken.insert((entry, ranges.clone())) {
-                continue;
+    for ((of, found), left) in [Processor::Main, Processor::Io].into_iter().zip(&mut found).zip(left) {
+        let mut pieces = 0;
+        for (entry, ranges) in left {
+            let words = by_address(&ranges);
+            if !found.has(entry, &words, None)
+                && let Some(region) = Region::within(of, entry, &Around::none(), |at| words.get(&at).copied())
+            {
+                pieces += 1;
+                found.add(region);
             }
-            let words: HashMap<u32, u32> =
-                ranges.iter().flat_map(|(start, words)| (*start..).step_by(4).zip(words.iter().copied())).collect();
-            found.all.extend(Region::read(of, entry, |at| words.get(&at).copied()));
         }
-        println!("{} pieces of code as they ran", taken.len());
+        println!("{pieces} pieces of code as they ran");
     }
     Ok(found)
+}
+
+fn by_address(ranges: &[(u32, Vec<u32>)]) -> HashMap<u32, u32> {
+    ranges.iter().flat_map(|(start, words)| (*start..).step_by(4).zip(words.iter().copied())).collect()
 }
 
 /// Builds `source` into `out`, as `<name>.exe`.
@@ -493,6 +600,7 @@ fn moved(built: &str, beside: &Path) -> String {
 fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
     let Held { rom, code: kept, programs, disc } = held;
     let headless = args.first().is_some_and(|a| a == "--headless");
+    ra_asm_platform::thread::ahead();
     let cache = std::env::current_exe()?.with_file_name("cache");
     let beside = if headless { Beside::new(&cache)? } else { Beside::shown(&cache)? };
     let mut machine = Machine::new(rom);
@@ -568,6 +676,7 @@ pub struct Run<'a> {
 
 /// Runs a ROM in a window, or its first frames without one.
 pub fn run_rom(run: Run) -> anyhow::Result<()> {
+    ra_asm_platform::thread::ahead();
     let mut machine = Machine::new(run.rom);
     let [main, drivers] = if run.frames.is_some() { Beside::new(run.kept)? } else { Beside::shown(run.kept)? };
     machine.compile_with(Box::new(main));
@@ -721,6 +830,60 @@ mod tests {
         let mut entries: Vec<u32> = found.all.iter().map(|r| r.entry).collect();
         entries.sort_unstable();
         assert_eq!(entries, [0x8000_1000, 0x8000_1014, 0x8000_1028]);
+    }
+
+    #[test]
+    fn what_a_table_names_is_a_block_of_its_own() {
+        const JR_RA: u32 = 0x03e0_0008;
+        // A function a table names the middle of, and one behind a branch always taken and what
+        // fills the room.
+        let code = [0x2402_0001, 0x2402_0002, 0x2402_0003, 0x1000_fffe, 0, PADDING, 0, 0x2402_0004, JR_RA, 0];
+        let mut memory = vec![0u8; 0x2_0000];
+        for (at, words) in [(0x100, &[0x1_0008u32, 0x1_001c][..]), (0x1_0000, &code[..])] {
+            for (to, word) in memory[at..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *to = word.to_le_bytes();
+            }
+        }
+        let mut word = |at: u32| memory.as_chunks::<4>().0.get(at as usize / 4).map(|w| u32::from_le_bytes(*w));
+        let mut found = Functions::default();
+        found.point(&memory);
+        assert_eq!(found.pointed, HashSet::from([0x1_0008, 0x1_001c]));
+        found.grow(Processor::Main, vec![0x1_0000], &mut word);
+        assert_eq!(found.all[0].entries, [0x1_0000, 0x1_0008]);
+        assert!(after_end(0x1_001c, &mut word));
+        assert!(!after_end(0x1_0008, &mut word));
+        found.fill(Processor::Main, &[0x1_0000], |_| None, &mut word);
+        assert!(found.at.contains_key(&0x1_001c));
+    }
+
+    #[test]
+    fn a_program_gone_from_memory_hides_nothing_of_the_next() {
+        const JR_RA: u32 = 0x03e0_0008;
+        let mut found = Functions::default();
+        let at = |words: &[u32], at: u32| words.get((at.checked_sub(0x1_0000)? / 4) as usize).copied();
+        found.grow(Processor::Main, vec![0x1_000c], &mut |to| at(&[0, 0, 0, 0x2402_0001, 0x2402_0002, JR_RA, 0], to));
+        found.changed();
+        // The next has a function behind its first that goes on over where the other's was.
+        let words = [JR_RA, 0, 0x2402_0003, 0x2402_0004, JR_RA, 0];
+        found.grow(Processor::Main, vec![0x1_0000], &mut |to| at(&words, to));
+        found.fill(Processor::Main, &[0x1_0000], |_| None, &mut |to| at(&words, to));
+        let last = found.all.last().unwrap();
+        assert_eq!((last.entry, last.blocks[0].words.len(), last.blocks[0].end), (0x1_0008, 4, End::Register));
+    }
+
+    #[test]
+    fn a_function_stands_for_code_that_ran_only_where_all_of_it_was_there() {
+        // A function whose second block is another program's by now, and one that ran beside it.
+        let word = |at: u32| [0x1040_0002, 0, 0x03e0_0008, 0, 0x03e0_0008, 0].get((at.checked_sub(0x1_0000)? / 4) as usize).copied();
+        let mut found = Functions::default();
+        found.grow(Processor::Main, vec![0x1_0000], &mut { word });
+        let ran = HashMap::from([(0x1_0000, 0x1040_0002), (0x1_0004, 0)]);
+        assert!(found.has(0x1_0000, &ran, Some(&mut { word })));
+        assert!(!found.has(0x1_0000, &ran, None));
+        found.changed();
+        assert!(!found.has(0x1_0000, &ran, Some(&mut |at| word(at).filter(|_| at < 0x1_0008))));
+        let all: HashMap<u32, u32> = (0x1_0000..0x1_0018).step_by(4).map(|at| (at, word(at).unwrap())).collect();
+        assert!(found.has(0x1_0000, &all, None));
     }
 
     #[test]
