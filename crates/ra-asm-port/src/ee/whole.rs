@@ -599,10 +599,12 @@ fn moved(built: &str, beside: &Path) -> String {
 
 /// Has the host's graphics processor draw where `PS2_RENDERER` is `vulkan`, and in a window unless
 /// it is `software`; the software renderer does otherwise, and where there is none that can.
+/// `PS2_SCALE` says how many pixels its picture has for each of the console's across and down.
 fn accelerate(machine: &mut Machine, shown: bool) {
     let asked = std::env::var("PS2_RENDERER").unwrap_or_default();
     if asked == "vulkan" || shown && asked != "software" {
-        match machine.hardware.gs.accelerate() {
+        let scale = std::env::var(ra_asm_platform::ps2::SCALE).ok().and_then(|scale| scale.trim().parse().ok());
+        match machine.hardware.gs.accelerate(scale.unwrap_or(if shown { 2 } else { 1 })) {
             Ok(name) => println!("drawn by {name}"),
             Err(why) => eprintln!("drawn in software: {why}"),
         }

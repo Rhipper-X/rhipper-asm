@@ -3,11 +3,14 @@
 use std::path::Path;
 
 /// The shaders, each with what goes before it.
-const SHADERS: [(&str, Option<&str>); 4] = [
-    ("ps2/gpu/draw", None),
-    ("ps2/gpu/patch", None),
-    ("psx/gpu/pixels", Some("psx/gpu/shapes")),
-    ("psx/gpu/detail", Some("psx/gpu/shapes")),
+const SHADERS: [(&str, &[&str]); 7] = [
+    ("ps2/gpu/draw", &["ps2/gpu/places", "ps2/gpu/shapes"]),
+    ("ps2/gpu/fine", &["ps2/gpu/places", "ps2/gpu/shapes"]),
+    ("ps2/gpu/patch", &[]),
+    ("ps2/gpu/spread", &[]),
+    ("ps2/gpu/show", &["ps2/gpu/places"]),
+    ("psx/gpu/pixels", &["psx/gpu/shapes"]),
+    ("psx/gpu/detail", &["psx/gpu/shapes"]),
 ];
 
 fn main() {
@@ -18,7 +21,7 @@ fn main() {
             println!("cargo::rerun-if-changed={path}");
             std::fs::read_to_string(&path).expect("the shader is there")
         };
-        let source = before.map(read).unwrap_or_default() + &read(shader);
+        let source: String = before.iter().copied().chain([shader]).map(read).collect();
         let words = compile(&source).unwrap_or_else(|why| panic!("{shader}: {why}"));
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let name = Path::new(shader).file_name().expect("a name").to_string_lossy().into_owned();

@@ -80,8 +80,9 @@ in the user's directory.
 
 A disc's page has its cover, fetched by the disc's serial from a public collection the first time
 (with the system's `curl`; the serial is all that is sent) and kept in `covers` beside the window's
-settings, where a `<serial>.jpg` put by hand is shown as well. A PS1 title's resolution is chosen
-there and kept for that title; the window gives it to the runs it starts as `PSX_SCALE`.
+settings, where a `<serial>.jpg` put by hand is shown as well. A PS1 or PS2 title's resolution is
+chosen there and kept for that title; the window gives it to the runs it starts as `PSX_SCALE` or
+`PS2_SCALE`.
 
 ## What the analysis and the raise know
 

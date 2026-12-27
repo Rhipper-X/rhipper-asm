@@ -42,6 +42,10 @@ use crate::clock::Scheduler;
 use crate::host::Host;
 use crate::{Answer, Block, Delivery, Memory, MemoryExt, Platform, Stop};
 
+/// The environment's variable that says how many pixels a picture drawn by the host's graphics
+/// processor has for each of the console's across and down: 1, 2, 4 or 8.
+pub const SCALE: &str = "PS2_SCALE";
+
 /// Main RAM: 32 MiB from address zero, mirrored uncached at `0x20000000` and `0x30000000`.
 pub const RAM_SIZE: u64 = 32 << 20;
 /// The scratchpad, 16 KiB.

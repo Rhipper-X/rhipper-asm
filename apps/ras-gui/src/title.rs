@@ -60,6 +60,11 @@ impl Kind {
         matches!(self, Self::Ps2Disc | Self::Ps2Bios)
     }
 
+    /// Whether its picture can be drawn finer than the console's.
+    pub(crate) fn has_scale(self) -> bool {
+        self.is_ps1() || self.is_ps2()
+    }
+
     /// Whether a BIOS ROM can boot the title. A PS2 disc has no other way to start.
     pub(crate) fn takes_bios(self) -> bool {
         matches!(self, Self::Ps1Disc | Self::Ps1Program | Self::Ps2Disc)

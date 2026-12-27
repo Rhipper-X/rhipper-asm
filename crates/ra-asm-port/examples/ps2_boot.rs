@@ -18,9 +18,10 @@ fn main() {
     let start = std::time::Instant::now();
     meter::watch();
     let mut machine = Machine::new(rom);
-    // PS2_RENDERER: `vulkan` has the host's graphics processor draw.
+    // PS2_RENDERER: `vulkan` has the host's graphics processor draw, PS2_SCALE times as fine.
     if std::env::var_os("PS2_RENDERER").is_some_and(|name| name == "vulkan") {
-        println!("drawn by {}", machine.hardware.gs.accelerate().expect("a graphics processor"));
+        let scale = std::env::var(ra_asm_platform::ps2::SCALE).ok().and_then(|scale| scale.parse().ok()).unwrap_or(1);
+        println!("drawn by {}", machine.hardware.gs.accelerate(scale).expect("a graphics processor"));
     }
     // PS2_DISC: the image of the disc in the tray.
     if let Some(disc) = std::env::var_os("PS2_DISC") {

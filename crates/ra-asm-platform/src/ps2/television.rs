@@ -112,19 +112,45 @@ impl Registers {
         pages
     }
 
-    /// The picture of one field: what the two read circuits show of the memory whose words are
-    /// `word`'s by the byte, the first mixed over the second; a black one before a program set
-    /// them up.
-    pub(super) fn frame(&self, word: impl Fn(usize) -> u32 + Sync) -> Frame {
+    /// The circuits, with the picture's place on the screen and its size; nothing where they make
+    /// none.
+    fn laid(&self) -> Option<([Option<Circuit>; 2], [usize; 4])> {
         let circuits = [self.circuit(false), self.circuit(true)];
         let edges = |pick: fn(&Circuit) -> (usize, usize)| circuits.iter().flatten().map(pick);
         let left = edges(|c| c.at).map(|(x, _)| x).min().unwrap_or(0);
         let top = edges(|c| c.at).map(|(_, y)| y).min().unwrap_or(0);
         let width = edges(|c| (c.at.0 + c.size.0, 0)).map(|(x, _)| x).max().unwrap_or(0) - left;
         let height = edges(|c| (0, c.at.1 + c.size.1)).map(|(_, y)| y).max().unwrap_or(0) - top;
-        if width == 0 || height == 0 || width > 1024 || height > 1100 {
-            return Frame::new(640, 448);
+        (width != 0 && height != 0 && width <= 1024 && height <= 1100).then_some((circuits, [left, top, width, height]))
+    }
+
+    /// The picture's pixels across and down, with what `gpu/show.wgsl` makes it by where each is
+    /// `scale` parts across and down; nothing where there is none.
+    ///
+    /// A field of an interlaced picture is a whole one here: its lines are drawn finer than those
+    /// the other field has between them. Every other one is half a line lower.
+    pub(super) fn screen(&self, scale: u32) -> Option<([u32; 2], [u32; 32])> {
+        let (circuits, [left, top, width, height]) = self.laid()?;
+        let mut out = [0; 32];
+        for (circuit, out) in circuits.iter().zip(out.chunks_mut(12)) {
+            if let Some(c) = circuit {
+                let words = [c.base, c.stride, c.format as usize, 1, c.from.0, c.from.1, c.at.0, c.at.1, c.size.0, c.size.1];
+                out.iter_mut().zip(words).for_each(|(out, word)| *out = word as u32);
+            }
         }
+        let odd = self.read(SMODE2) & 3 == 3 && self.csr & CSR_FIELD == 0;
+        let lower = if odd { scale / 2 } else { 0 };
+        let words = [left as u32, top as u32, width as u32, height as u32, self.read(PMODE) as u32, self.read(BGCOLOR) as u32 & 0xff_ffff];
+        out[24..30].copy_from_slice(&words);
+        out[30] = lower;
+        Some(([width as u32, height as u32], out))
+    }
+
+    /// The picture of one field: what the two read circuits show of the memory whose words are
+    /// `word`'s by the byte, the first mixed over the second; a black one before a program set
+    /// them up.
+    pub(super) fn frame(&self, word: impl Fn(usize) -> u32 + Sync) -> Frame {
+        let Some((circuits, [left, top, width, height])) = self.laid() else { return Frame::new(640, 448) };
         let pmode = self.read(PMODE);
         let background = self.read(BGCOLOR) as u32 & 0xff_ffff;
         let mut frame = Frame::new(width as u32, height as u32);
@@ -182,6 +208,11 @@ pub(super) struct Television {
 }
 
 impl Television {
+    /// Forgets the last fields, for a picture that is made without them.
+    pub(super) fn forget(&mut self) {
+        self.fields = [None, None];
+    }
+
     /// The picture as a person sees it. An interlaced screen whose fields a program draws one by
     /// one shows every other line at a time, half a line apart: its picture is the lines of the
     /// last two fields, but where something moved between them: there a line of the older is held

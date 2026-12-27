@@ -125,6 +125,14 @@ a buffer read as another format's texture are as they are in software, and not w
 blending units make of them. Colours and textures in perspective are of 32-bit floats there, so a
 pixel may be a level off.
 
+`PS2_SCALE` (2, 4 or 8; 2 in a window, and 1 for the console's own) has it draw everything once more
+into a copy of the local memory that many times as large, which is what is shown
+(`ps2/gpu/fine.wgsl`): edges, depths, colours and texels are worked out for each of the finer
+pixels, and a texture that was itself drawn is read as fine as it is there. What the console writes
+or copies within the memory has its own pixels, larger, and a film is shown as it is; the two fields
+of an interlaced picture are each shown whole. The console only ever reads its own local memory,
+which the scale does not change.
+
 Its code is compiled. `ras port ROM --with DISC` runs both once, takes every function that ran on
 either processor and every vector program, and links them into one program; what a later run finds
 new is compiled as it runs, and only the instructions a compiled function cannot do are

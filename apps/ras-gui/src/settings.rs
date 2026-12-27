@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ra_asm_platform::psx;
+use ra_asm_platform::{ps2, psx};
 use serde::{Deserialize, Serialize};
 
 /// The titles the library lists at most.
@@ -27,26 +27,31 @@ pub(crate) struct Settings {
 }
 
 /// What a person chooses for one title.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Options {
-    /// How many pixels are drawn for each of the console's, across and down.
-    pub scale: u8,
+    /// How many pixels are drawn for each of the console's, across and down, where one was chosen.
+    pub scale: Option<u8>,
 }
 
-/// The scales the renderer has.
+/// The scales the PS1's renderer has, and the PS2's.
 pub(crate) const SCALES: [u8; 5] = [1, 2, 4, 6, 8];
-
-impl Default for Options {
-    fn default() -> Self {
-        Self { scale: 4 }
-    }
-}
+pub(crate) const PS2_SCALES: [u8; 4] = [1, 2, 4, 8];
 
 impl Options {
-    /// The environment that has a PS1 title run so.
-    pub(crate) fn environment(self) -> Vec<(&'static str, String)> {
-        let mut all = vec![(psx::SCALE, self.scale.to_string())];
+    /// The scale chosen, or the console's usual one: the PS2 draws many times as much.
+    pub(crate) fn scale(self, ps2: bool) -> u8 {
+        self.scale.unwrap_or(if ps2 { 2 } else { 4 })
+    }
+
+    /// The environment that has a PS1 title run so, or a PS2 one.
+    pub(crate) fn environment(self, ps2: bool) -> Vec<(&'static str, String)> {
+        let scale = self.scale(ps2).to_string();
+        if ps2 {
+            // A window has the renderer with a scale unless another is named.
+            return vec![(ps2::SCALE, scale)];
+        }
+        let mut all = vec![(psx::SCALE, scale)];
         // Only this renderer has a scale; one named for the window stays.
         if std::env::var_os(psx::RENDERER).is_none() {
             all.push((psx::RENDERER, "vulkan".to_owned()));
@@ -119,10 +124,12 @@ mod tests {
     #[test]
     fn a_choice_is_one_titles_and_the_usual_is_not_kept() {
         let mut settings: Settings = serde_json::from_str(r#"{ "theme": "", "titles": ["a"] }"#).unwrap();
-        settings.choose(Path::new("a"), Options { scale: 2 });
+        settings.choose(Path::new("a"), Options { scale: Some(8) });
         let kept: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-        assert_eq!((kept.options(Path::new("a")).scale, kept.options(Path::new("b")).scale), (2, 4));
-        assert!(kept.options(Path::new("a")).environment().contains(&("PSX_SCALE", "2".to_owned())));
+        let (chosen, usual) = (kept.options(Path::new("a")), kept.options(Path::new("b")));
+        assert_eq!([chosen.scale(false), usual.scale(false), usual.scale(true)], [8, 4, 2]);
+        assert!(chosen.environment(false).contains(&("PSX_SCALE", "8".to_owned())));
+        assert_eq!(chosen.environment(true), [("PS2_SCALE", "8".to_owned())]);
         settings.choose(Path::new("a"), Options::default());
         assert!(settings.options.is_empty());
     }

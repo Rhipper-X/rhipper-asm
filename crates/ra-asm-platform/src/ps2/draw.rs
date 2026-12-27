@@ -263,6 +263,21 @@ impl Shade {
     }
 }
 
+/// What is between the vertices of a primitive, in sixteenths of a pixel.
+fn extent(kind: u64, v: &[Vertex; 3]) -> Rect {
+    let used = match kind {
+        0 => 1,
+        1 | 2 | 6 => 2,
+        _ => 3,
+    };
+    let all = |pick: fn(&Vertex) -> i32| {
+        let all = v[..used].iter().map(pick);
+        (all.clone().min().unwrap_or(0), all.max().unwrap_or(0))
+    };
+    let ((left, right), (top, bottom)) = (all(|v| v.x), all(|v| v.y));
+    Rect::new(left, top, right, bottom)
+}
+
 /// A primitive to be drawn, of `PRIM`'s kinds.
 #[derive(Clone)]
 pub(super) struct Draw {
@@ -271,32 +286,41 @@ pub(super) struct Draw {
     pub(super) shade: Shade,
     pub(super) texels: Option<Texels>,
     pub(super) bounds: Rect,
+    /// The pixels it has a part of: the bounds, but for one that is drawn finer.
+    pub(super) reach: Rect,
     /// Its pixels are drawn one at a time.
     pub(super) alone: bool,
 }
 
 impl Draw {
     pub(super) fn new(kind: u64, v: [Vertex; 3], shade: Shade) -> Self {
-        let used = match kind {
-            0 => 1,
-            1 | 2 | 6 => 2,
-            _ => 3,
-        };
-        let edge = |pick: fn(&Vertex) -> i32| {
-            let all = v[..used].iter().map(pick);
-            let (low, high) = (all.clone().min().unwrap_or(0), all.max().unwrap_or(0));
-            // An area has the pixels whose corners are in it, those on its right and its bottom
-            // edge left out: one as large as its buffer has nothing of what is after it.
-            if kind > 2 { ((low + 15) >> 4, (high + 15) >> 4) } else { (low >> 4, (high >> 4) + 1) }
-        };
-        let ((left, right), (top, bottom)) = (edge(|v| v.x), edge(|v| v.y));
-        let bounds = Rect::new(left, top, right, bottom).intersect(shade.scissor);
+        let all = extent(kind, &v);
+        // An area has the pixels whose corners are in it, those on its right and its bottom edge
+        // left out: one as large as its buffer has nothing of what is after it.
+        let edge = |at: i32| if kind > 2 { (at + 15) >> 4 } else { at >> 4 };
+        let more = i32::from(kind <= 2);
+        let bounds = Rect::new(edge(all.left), edge(all.top), edge(all.right) + more, edge(all.bottom) + more).intersect(shade.scissor);
         let alone = !lanes::takes(&shade);
-        Self { kind, v, shade, texels: None, bounds, alone }
+        Self { kind, v, shade, texels: None, bounds, reach: bounds, alone }
+    }
+
+    /// Has the primitive reach the pixels it is over a part of, for one that is drawn finer.
+    pub(super) fn widen(&mut self) {
+        if self.kind > 2 {
+            let all = extent(self.kind, &self.v);
+            let up = |at: i32| (at + 15) >> 4;
+            self.reach = Rect::new(all.left >> 4, all.top >> 4, up(all.right), up(all.bottom)).intersect(self.shade.scissor);
+        }
+    }
+
+    /// Where the primitive's pixels are, in sixteenths of one.
+    pub(super) fn extent(&self) -> Rect {
+        let sixteenths = |of: Rect| Rect::new(of.left * 16, of.top * 16, of.right * 16, of.bottom * 16);
+        if self.kind > 2 { extent(self.kind, &self.v).intersect(sixteenths(self.shade.scissor)) } else { sixteenths(self.bounds) }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.bounds.is_empty()
+        self.reach.is_empty()
     }
 
     /// The pages the primitive may write to: the frame buffer's and the depth buffer's.
@@ -305,12 +329,12 @@ impl Draw {
         [self.pages(self.shade.frame), if depth { self.pages(self.shade.depth) } else { Pages::default() }]
     }
 
-    /// The pages of a buffer that the primitive's bounds are on.
+    /// The pages of a buffer that the primitive reaches.
     pub(super) fn pages(&self, buffer: (usize, usize, u32)) -> Pages {
         let mut pages = Pages::default();
         let down = if is_16(buffer.2) { 64 } else { 32 };
-        for y in self.bounds.top / down..=(self.bounds.bottom - 1) / down {
-            for x in self.bounds.left / 64..=(self.bounds.right - 1) / 64 {
+        for y in self.reach.top / down..=(self.reach.bottom - 1) / down {
+            for x in self.reach.left / 64..=(self.reach.right - 1) / 64 {
                 pages.add(buffer.0 / PAGE + y as usize * (buffer.1 / 64).max(1) + x as usize);
             }
         }

@@ -11,18 +11,24 @@
 //! host's copy, and to the other before a batch has to do with the page; where the page's rest is
 //! newer there, only the bits written go. The console waits for the processor only to read a page
 //! that was drawn to.
+//!
+//! The picture may be finer than the console's. Every batch is then drawn a second time into a copy
+//! of the memory with a word for each part of a pixel, which the television's picture is made of and
+//! the console never sees. Only pages that were drawn to are in it: a texture the console wrote has
+//! the texels it has.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use super::draw::{Draw, MEMORY, Memory, PAGE, Pages};
+use super::draw::{self, Draw, MEMORY, Memory, PAGE, Pages};
 use super::gs::field;
 use super::layout;
 use super::television::{Picture, Registers, Television};
 use crate::host::Frame;
 use crate::profile;
+use crate::raster::Rect;
 use crate::vulkan::{Buffer, Commands, Device, Kernel, Use};
 
 /// A tile's pixels across and down, as a power of two.
@@ -65,7 +71,8 @@ struct Shape {
     edge_x: [i32; 3],
     kind: u32,
     edge_y: [i32; 3],
-    pad: u32,
+    /// What is below each edge's value, for the parts of a pixel.
+    rest: u32,
     /// The depth and its steps, of 64 bits in two halves.
     z: [[u32; 2]; 3],
     origin: [i32; 2],
@@ -74,6 +81,7 @@ struct Shape {
     rgba_x: [f32; 4],
     rgba_y: [f32; 4],
     bounds: [i32; 4],
+    extent: [i32; 4],
     line: [i32; 4],
     fog: [f32; 4],
 }
@@ -105,6 +113,8 @@ struct State {
 
 /// The state's flag that has its texture read as it was before the batch.
 const FROM_BEFORE: u32 = 1024;
+/// The one that has finer texels read, of a texture that was drawn.
+const FINE: u32 = 2048;
 
 /// The bytes of values without padding.
 fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
@@ -128,6 +138,8 @@ enum Step {
     Pages(usize, usize),
     /// Pages the host has bits of.
     Patches(usize, usize),
+    /// Pages the finer copy is to have as they are.
+    Spread(usize, usize),
     /// Pages to keep as they are now.
     Before(Pages),
     Tiles(usize, usize),
@@ -147,6 +159,8 @@ struct Work {
     numbers: Vec<usize>,
     /// A page's number, its words and their masks, one after the other.
     patches: Vec<u32>,
+    /// The pages for the finer copy.
+    spread: Vec<u32>,
 }
 
 impl Work {
@@ -167,6 +181,7 @@ impl Work {
         self.pages.clear();
         self.numbers.clear();
         self.patches.clear();
+        self.spread.clear();
     }
 }
 
@@ -182,6 +197,8 @@ struct Batch {
     frames: Pages,
     depths: Pages,
     before: Pages,
+    /// The pages whose finer texels are read.
+    fine: Pages,
     /// The tile and the primitive of each part.
     parts: Vec<(u32, u32)>,
 }
@@ -203,6 +220,48 @@ struct Slot {
     upload: Buffer,
 }
 
+/// What draws a picture finer than the console's.
+struct Finer {
+    /// The parts of a pixel across and down.
+    scale: usize,
+    draw: Kernel,
+    spread: Kernel,
+    show: Kernel,
+    /// The memory with a word for each part, and pages of it as they were before a batch.
+    memory: Buffer,
+    before: Buffer,
+    /// The pages that are as the memory has them or finer, and those that were drawn to since the
+    /// console wrote them.
+    holds: Pages,
+    drawn: Pages,
+}
+
+impl Finer {
+    fn new(device: &Arc<Device>, scale: usize) -> Result<Self, String> {
+        let size = MEMORY * scale * scale;
+        Ok(Self {
+            scale,
+            draw: Kernel::new(device, include_bytes!(concat!(env!("OUT_DIR"), "/fine.spv")), 9)?,
+            spread: Kernel::new(device, include_bytes!(concat!(env!("OUT_DIR"), "/spread.spv")), 3)?,
+            show: Kernel::new(device, include_bytes!(concat!(env!("OUT_DIR"), "/show.spv")), 4)?,
+            memory: Buffer::new(device, size, Use::Shaders)?,
+            before: Buffer::new(device, size, Use::Shaders)?,
+            holds: Pages::default(),
+            drawn: Pages::default(),
+        })
+    }
+
+    /// Has those of `pages` that are not in the copy go there.
+    fn take(&mut self, pages: &Pages, work: &mut Work) {
+        let first = work.spread.len();
+        work.spread.extend(pages.iter().filter(|page| !self.holds.holds(*page)).map(|page| page as u32));
+        if work.spread.len() > first {
+            work.steps.push(Step::Spread(first, work.spread.len() - first));
+            self.holds.join(pages);
+        }
+    }
+}
+
 pub(super) struct Renderer {
     // What the commands use goes after them.
     shots: Shots,
@@ -213,6 +272,7 @@ pub(super) struct Renderer {
     /// The local memory, and pages of it as they were before a batch.
     memory: Buffer,
     before: Buffer,
+    finer: Option<Finer>,
     places: Buffer,
     data: Buffer,
     download: Buffer,
@@ -241,8 +301,11 @@ fn sound<T>(result: Result<T, String>) -> T {
 }
 
 impl Renderer {
-    pub(super) fn new() -> Result<Self, String> {
+    /// One whose picture has `scale` pixels for each of the console's across and down, or fewer
+    /// where there is no room for as many.
+    pub(super) fn new(scale: u32) -> Result<Self, String> {
         let device = Device::open()?;
+        let finer = (1..=scale.clamp(1, 8).ilog2()).rev().find_map(|by| Finer::new(&device, 1 << by).ok());
         let draw = Kernel::new(&device, include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv")), 8)?;
         let patch = Kernel::new(&device, include_bytes!(concat!(env!("OUT_DIR"), "/patch.spv")), 2)?;
         let table = layout::table();
@@ -267,6 +330,7 @@ impl Renderer {
             patch,
             memory: Buffer::new(&device, MEMORY, Use::Shaders)?,
             before: Buffer::new(&device, MEMORY, Use::Shaders)?,
+            finer,
             places,
             data: Buffer::new(&device, ROOM, Use::Shaders)?,
             download: Buffer::new(&device, MEMORY, Use::Download)?,
@@ -288,6 +352,15 @@ impl Renderer {
         &self.device.name
     }
 
+    /// The pixels of the picture for each of the console's across and down.
+    pub(super) fn scale(&self) -> usize {
+        self.finer.as_ref().map_or(1, |finer| finer.scale)
+    }
+
+    pub(super) fn is_finer(&self) -> bool {
+        self.finer.is_some()
+    }
+
     // region The memory's two copies
 
     /// Before the host writes to `page`: whether it is to say in `masks` which bits.
@@ -296,7 +369,29 @@ impl Renderer {
             self.close(memory);
         }
         self.dirty.add(page);
-        self.newer.holds(page)
+        let shared = self.newer.holds(page);
+        if !shared && let Some(finer) = &mut self.finer {
+            finer.drawn.remove(page);
+        }
+        shared
+    }
+
+    /// Whether the host wrote every bit of `page` since it was last given.
+    fn is_whole(&self, page: usize) -> bool {
+        self.dirty.holds(page) && (0..WORDS).all(|n| self.masks.word(page * PAGE + 4 * n) == u32::MAX)
+    }
+
+    /// Has the pages the host wrote anew since they were drawn to be the host's alone.
+    fn disown(&mut self, pages: &Pages) {
+        for page in pages.iter().filter(|page| self.newer.holds(*page)).collect::<Vec<_>>() {
+            if self.is_whole(page) {
+                (0..WORDS).for_each(|n| self.masks.set_word(page * PAGE + 4 * n, 0, u32::MAX));
+                self.newer.remove(page);
+                if let Some(finer) = &mut self.finer {
+                    finer.drawn.remove(page);
+                }
+            }
+        }
     }
 
     /// Has the host's copy of `pages` as it is once everything so far is drawn.
@@ -359,9 +454,12 @@ impl Renderer {
             // It has nothing to do: it need not wait for the blank.
             self.submit(&[]);
         }
-        let mut before = false;
+        let (mut before, mut fine) = (false, false);
         if shade.textured {
             let texture = self.texture(draw, tex0);
+            if self.finer.as_ref().is_some_and(|finer| finer.drawn.meets(&texture)) {
+                self.disown(&texture);
+            }
             let mut own = written[0];
             own.join(&written[1]);
             let writes = self.batch.writes();
@@ -384,10 +482,20 @@ impl Renderer {
             } else {
                 self.batch.reads.join(&texture);
             }
+            if let Some(finer) = &self.finer
+                && (before || finer.drawn.meets(&texture))
+            {
+                let part = part(draw, tex0);
+                fine = before || part.meets(&finer.drawn);
+                if fine {
+                    self.batch.fine.join(&part);
+                }
+            }
         }
-        let held = self.work.states.last().filter(|_| !self.changed).is_some_and(|state| (state.flags & FROM_BEFORE != 0) == before);
+        let ways = u32::from(before) * FROM_BEFORE | u32::from(fine) * FINE;
+        let held = self.work.states.last().filter(|_| !self.changed).is_some_and(|state| state.flags & (FROM_BEFORE | FINE) == ways);
         if !held {
-            self.state(draw, before, paint());
+            self.state(draw, ways, paint());
             self.changed = false;
         }
         shape.state = self.work.states.len() as u32 - 1;
@@ -397,9 +505,9 @@ impl Renderer {
         if shade.reaches_depth() && shade.keep_depth {
             self.batch.reads.join(&depths);
         }
-        let area = i64::from(shape.bounds[2] - shape.bounds[0]) * i64::from(shape.bounds[3] - shape.bounds[1]);
+        let area = i64::from(shape.bounds[2] - shape.bounds[0]).max(0) * i64::from(shape.bounds[3] - shape.bounds[1]).max(0);
         self.drawn += area as u64 / if shape.kind & TRIANGLE != 0 { 2 } else { 1 };
-        self.bin(&shape, self.work.shapes.len() as u32);
+        self.bin(&shape, draw.reach, self.work.shapes.len() as u32);
         self.work.shapes.push(shape);
         true
     }
@@ -411,7 +519,8 @@ impl Renderer {
         *self.reaches.entry(key).or_insert_with(|| within(tex0, 0..width, 0..height))
     }
 
-    fn state(&mut self, draw: &Draw, before: bool, paint: Paint) {
+    /// Adds the state `draw` is drawn by; `ways` are the flags of how its texture is read.
+    fn state(&mut self, draw: &Draw, ways: u32, paint: Paint) {
         let shade = &draw.shade;
         let palette = if paint.palette.is_empty() {
             u32::MAX
@@ -437,12 +546,11 @@ impl Renderer {
             shade.pabe,
             shade.keep_depth,
             paint.clear,
-            before,
         ];
         self.work.states.push(State {
             wrap: shade.wrap.map(|wrap| [wrap.and, wrap.or, wrap.low, wrap.high]),
             fog: [shade.fog_colour[0], shade.fog_colour[1], shade.fog_colour[2], 0],
-            flags: flags.iter().enumerate().fold(0, |all, (n, flag)| all | u32::from(*flag) << n),
+            flags: flags.iter().enumerate().fold(ways, |all, (n, flag)| all | u32::from(*flag) << n),
             test: shade.test as u32,
             alpha: shade.alpha as u32,
             fixed_alpha: field(shade.alpha, 32, 8) as i32,
@@ -457,10 +565,13 @@ impl Renderer {
         });
     }
 
-    /// Adds the primitive to the tiles it may have a pixel in.
-    fn bin(&mut self, shape: &Shape, number: u32) {
-        let [left, top, right, bottom] = shape.bounds;
+    /// Adds the primitive to the tiles of its `reach` that it may have a pixel in.
+    fn bin(&mut self, shape: &Shape, reach: Rect, number: u32) {
+        let Rect { left, top, right, bottom } = reach;
         let size = 1 << TILE;
+        // The last part of a tile is nearly a pixel after its last pixel, and an edge's value may
+        // be made less by one.
+        let (last, less) = if self.finer.is_some() { (size, 1) } else { (size - 1, 0) };
         let (columns, rows) = (left >> TILE..=(right - 1) >> TILE, top >> TILE..=(bottom - 1) >> TILE);
         // One of a few tiles is in most of them.
         let edges = shape.kind & TRIANGLE != 0 && (right - left > 2 * size || bottom - top > 2 * size);
@@ -468,8 +579,9 @@ impl Renderer {
             for x in columns.clone() {
                 let outside = |n: usize| {
                     let (across, down) = (i64::from(shape.edge_x[n]), i64::from(shape.edge_y[n]));
-                    let at = i64::from(shape.edge[n]) + i64::from((x << TILE) - left) * across + i64::from((y << TILE) - top) * down;
-                    at + i64::from(size - 1) * (across.max(0) + down.max(0)) < 0
+                    let gone = [(x << TILE) - shape.bounds[0], (y << TILE) - shape.bounds[1]].map(i64::from);
+                    let at = i64::from(shape.edge[n]) + gone[0] * across + gone[1] * down;
+                    at + less + i64::from(last) * (across.max(0) + down.max(0)) < 0
                 };
                 if !(edges && (outside(0) || outside(1) || outside(2))) {
                     self.batch.parts.push(((y << 8 | x) as u32, number));
@@ -488,6 +600,12 @@ impl Renderer {
         let Some((frame, depth)) = batch.target else { return };
         self.give_pages(|page| batch.uses(page) || batch.before.holds(page), memory);
         let work = &mut self.work;
+        if let Some(finer) = &mut self.finer {
+            let mut pages = batch.writes();
+            finer.drawn.join(&pages);
+            pages.join(&batch.fine);
+            finer.take(&pages, work);
+        }
         if batch.before != Pages::default() {
             work.steps.push(Step::Before(batch.before));
         }
@@ -509,6 +627,10 @@ impl Renderer {
             } else {
                 work.numbers.push(page);
                 work.pages.extend(words);
+                if let Some(finer) = &mut self.finer {
+                    finer.holds.remove(page);
+                    finer.drawn.remove(page);
+                }
             }
             self.dirty.remove(page);
         }
@@ -575,21 +697,34 @@ impl Renderer {
     pub(super) fn show(&mut self, pages: &Pages, registers: Registers, television: Arc<Mutex<Television>>, memory: &Memory) -> Picture {
         self.close(memory);
         // What the host has newer goes there, so that all of the picture comes from one place.
+        if self.finer.is_some() {
+            self.disown(pages);
+        }
         self.give_pages(|page| pages.holds(page), memory);
+        // One that nothing was drawn for, such as a film's, has nothing finer.
+        let screen = self.finer.as_mut().filter(|finer| finer.drawn.meets(pages)).and_then(|finer| {
+            let screen = registers.screen(finer.scale as u32)?;
+            finer.take(pages, &mut self.work);
+            Some(screen)
+        });
         if !self.work.steps.is_empty() {
             self.submit(&[]);
         }
         let mut shot = self.shots.next();
-        let copies: Vec<_> = pages.iter().map(|page| (page * PAGE, page * PAGE, PAGE)).collect();
-        let give = |shot: &mut Shot| {
-            shot.commands.begin()?;
-            shot.commands.barrier();
-            shot.commands.copy(&self.memory, &shot.memory, &copies);
-            shot.commands.give()
+        let size = match (&self.finer, screen) {
+            (Some(finer), Some((size, words))) => {
+                let size = size.map(|pixels| pixels * finer.scale as u32);
+                sound(shot.fine(&self.device, finer, &self.places, size, &words));
+                Some(size)
+            }
+            _ => {
+                let copies: Vec<_> = pages.iter().map(|page| (page * PAGE, page * PAGE, PAGE)).collect();
+                sound(shot.whole(&self.memory, &copies));
+                None
+            }
         };
-        sound(give(&mut shot));
         let (to, from) = channel();
-        self.shots.develop(Wanted { shot, registers, television, to });
+        self.shots.develop(Wanted { shot, size, registers, television, to });
         Picture::Coming(Mutex::new(from))
     }
 
@@ -620,6 +755,7 @@ impl Renderer {
             put(bytes_of(&work.states)),
             put(bytes_of(&work.palettes)),
             put(bytes_of(&work.patches)),
+            put(bytes_of(&work.spread)),
         ];
         // The pages are copied from where the host wrote them.
         let (pages, _) = put(bytes_of(&work.pages));
@@ -627,14 +763,22 @@ impl Renderer {
         commands.barrier();
         commands.copy(upload, &self.data, &[(0, 0, pages)]);
         let part = |n: usize| (&self.data, parts[n].0, parts[n].1);
-        fn whole(buffer: &Buffer) -> (&Buffer, usize, usize) {
-            (buffer, 0, buffer.size)
-        }
-        let draw = commands.bind(
-            &self.draw,
-            &[whole(&self.memory), whole(&self.places), part(0), part(1), part(2), part(3), part(4), whole(&self.before)],
-        )?;
+        let own = [whole(&self.places), part(0), part(1), part(2), part(3), part(4)];
+        let all = |memory, before| [&[whole(memory)][..], &own, &[whole(before)]].concat();
+        let draw = commands.bind(&self.draw, &all(&self.memory, &self.before))?;
         let patch = commands.bind(&self.patch, &[whole(&self.memory), part(5)])?;
+        // The same for the finer copy.
+        let finer = match &self.finer {
+            Some(finer) => {
+                let mut parts = all(&finer.memory, &finer.before);
+                parts.push(whole(&self.memory));
+                let draw = commands.bind(&finer.draw, &parts)?;
+                let patch = commands.bind(&self.patch, &[whole(&finer.memory), part(5)])?;
+                let spread = commands.bind(&finer.spread, &[whole(&finer.memory), whole(&self.memory), part(6)])?;
+                Some((finer, draw, patch, spread, finer.scale * finer.scale))
+            }
+            None => None,
+        };
         for step in &work.steps {
             commands.barrier();
             match step {
@@ -642,12 +786,33 @@ impl Renderer {
                     let copies: Vec<_> = (*first..first + count).map(|n| (pages + n * PAGE, work.numbers[n] * PAGE, PAGE)).collect();
                     commands.copy(upload, &self.memory, &copies);
                 }
-                Step::Patches(first, count) => commands.run(&self.patch, patch, 8 * *first as u32, 8 * *count as u32),
-                Step::Before(kept) => {
-                    let copies: Vec<_> = kept.iter().map(|page| (page * PAGE, page * PAGE, PAGE)).collect();
-                    commands.copy(&self.memory, &self.before, &copies);
+                Step::Patches(first, count) => {
+                    commands.run(&self.patch, patch, 8 * *first as u32, 8 * *count as u32);
+                    if let Some((_, _, patch, ..)) = finer {
+                        commands.run(&self.patch, patch, 8 * *first as u32, 8 * *count as u32);
+                    }
                 }
-                Step::Tiles(first, count) => commands.run(&self.draw, draw, *first as u32, *count as u32),
+                Step::Spread(first, count) => {
+                    if let Some((finer, _, _, spread, _)) = finer {
+                        commands.run(&finer.spread, spread, 8 * *first as u32, 8 * *count as u32);
+                    }
+                }
+                Step::Before(kept) => {
+                    let copies = |parts: usize| -> Vec<_> {
+                        kept.iter().map(|page| (page * PAGE * parts, page * PAGE * parts, PAGE * parts)).collect()
+                    };
+                    commands.copy(&self.memory, &self.before, &copies(1));
+                    if let Some((finer, .., parts)) = finer {
+                        commands.copy(&finer.memory, &finer.before, &copies(parts));
+                    }
+                }
+                Step::Tiles(first, count) => {
+                    commands.run(&self.draw, draw, *first as u32, *count as u32);
+                    // It reads nothing of the memory that the other writes.
+                    if let Some((finer, draw, .., parts)) = finer {
+                        commands.run_times(&finer.draw, draw, *first as u32, *count as u32, parts as u32);
+                    }
+                }
             }
         }
         commands.barrier();
@@ -664,15 +829,65 @@ impl Renderer {
 /// The pictures that may be on their way at once.
 const PICTURES: usize = 3;
 
-/// The memory as it was at a blank, once the graphics processor is done with the commands.
+/// The memory as it was at a blank, once the graphics processor is done with the commands, or the
+/// picture it made of the finer copy.
 struct Shot {
     commands: Commands,
     memory: Buffer,
+    fine: Option<Print>,
+}
+
+/// Where a finer picture is made.
+struct Print {
+    /// What it is made by.
+    screen: Buffer,
+    /// Where the graphics processor has it, and where the host does.
+    there: Buffer,
+    here: Buffer,
+}
+
+fn whole(buffer: &Buffer) -> (&Buffer, usize, usize) {
+    (buffer, 0, buffer.size)
+}
+
+impl Shot {
+    /// Takes parts of the memory.
+    fn whole(&mut self, memory: &Buffer, parts: &[(usize, usize, usize)]) -> Result<(), String> {
+        self.commands.begin()?;
+        self.commands.barrier();
+        self.commands.copy(memory, &self.memory, parts);
+        self.commands.give()
+    }
+
+    /// Has the picture made of the finer copy, `size` pixels of it, by the words for the shader.
+    fn fine(&mut self, device: &Arc<Device>, finer: &Finer, places: &Buffer, size: [u32; 2], screen: &[u32; 32]) -> Result<(), String> {
+        let bytes = 4 * size[0] as usize * size[1] as usize;
+        // Nothing uses the last one any more: the shot came back.
+        if self.fine.as_ref().is_none_or(|print| print.here.size < bytes) {
+            self.fine = None;
+            self.fine = Some(Print {
+                screen: Buffer::new(device, size_of_val(screen), Use::Upload)?,
+                there: Buffer::new(device, bytes, Use::Shaders)?,
+                here: Buffer::new(device, bytes, Use::Download)?,
+            });
+        }
+        let Some(print) = &mut self.fine else { return Ok(()) };
+        print.screen.write(0, bytes_of(screen));
+        self.commands.begin()?;
+        self.commands.barrier();
+        let set = self.commands.bind(&finer.show, &[whole(&finer.memory), whole(places), whole(&print.screen), whole(&print.there)])?;
+        self.commands.run_times(&finer.show, set, 0, size[0].div_ceil(8), size[1].div_ceil(8));
+        self.commands.barrier();
+        self.commands.copy(&print.there, &print.here, &[(0, 0, bytes)]);
+        self.commands.give()
+    }
 }
 
 /// A picture to be made: of what, and who waits for it.
 struct Wanted {
     shot: Shot,
+    /// The pixels of one that is made already.
+    size: Option<[u32; 2]>,
     registers: Registers,
     television: Arc<Mutex<Television>>,
     to: Sender<Frame>,
@@ -691,17 +906,26 @@ impl Shots {
         let (give, wanted) = channel::<Wanted>();
         let (done, back) = channel();
         for _ in 0..PICTURES {
-            let shot = Shot { commands: Commands::new(device)?, memory: Buffer::new(device, MEMORY, Use::Download)? };
+            let shot = Shot { commands: Commands::new(device)?, memory: Buffer::new(device, MEMORY, Use::Download)?, fine: None };
             done.send(shot).map_err(|_| "no room for a picture".to_string())?;
         }
         let work = move || {
             crate::thread::ahead();
-            while let Ok(Wanted { mut shot, registers, television, to }) = wanted.recv() {
+            while let Ok(Wanted { mut shot, size, registers, television, to }) = wanted.recv() {
                 sound(shot.commands.wait());
                 let started = profile::start();
-                let words = shot.memory.words(0, MEMORY / 4);
                 let mut television = television.lock().unwrap_or_else(PoisonError::into_inner);
-                let picture = television.picture(&registers, |at| words[at / 4 % (MEMORY / 4)]);
+                let picture = if let (Some([width, height]), Some(print)) = (size, &shot.fine) {
+                    television.forget();
+                    let across = width as usize;
+                    let words = print.here.words(0, across * height as usize);
+                    let mut frame = Frame::new(width, height);
+                    draw::share_rows(&mut frame.pixels, across, &|y, row| row.copy_from_slice(&words[y * across..(y + 1) * across]));
+                    frame
+                } else {
+                    let words = shot.memory.words(0, MEMORY / 4);
+                    television.picture(&registers, |at| words[at / 4 % (MEMORY / 4)])
+                };
                 profile::end(profile::Part::Show, started);
                 // Nobody may wait for it any more, nor need the shot again.
                 let _ = to.send(picture);
@@ -771,7 +995,8 @@ fn part(draw: &Draw, tex0: u64) -> Pages {
 fn shape(draw: &Draw) -> Option<Shape> {
     let ([a, b, c], shade) = (&draw.v, &draw.shade);
     let bounds = draw.bounds;
-    let mut out = Shape { bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom], origin: [a.x, a.y], ..Shape::default() };
+    let sides = |of: Rect| [of.left, of.top, of.right, of.bottom];
+    let mut out = Shape { bounds: sides(bounds), extent: sides(draw.extent()), origin: [a.x, a.y], ..Shape::default() };
     let colour = |v: &super::draw::Vertex| v.rgba.map(|c| c as f32);
     // Its bits past the 64 say nothing of a depth the primitive has.
     let fixed = |z: f64| {
@@ -832,9 +1057,11 @@ fn shape(draw: &Draw) -> Option<Shape> {
                 let owns = dy < 0 || (dy == 0 && dx > 0);
                 let at = (i64::from(bounds.left) << 4, i64::from(bounds.top) << 4);
                 // A pixel adds sixteen times a whole number, so the rest below sixteen decides
-                // nothing; nor does more than all the pixels add, which stays below 2^30.
-                let here = (dx * (at.1 - a.1) - dy * (at.0 - a.0) - i64::from(!owns)) >> 4;
-                out.edge[n] = here.clamp(-(1 << 30), 1 << 30) as i32;
+                // nothing but for its parts; nor does more than all the pixels add, which stays
+                // below 2^30.
+                let here = dx * (at.1 - a.1) - dy * (at.0 - a.0);
+                out.edge[n] = ((here - i64::from(!owns)) >> 4).clamp(-(1 << 30), 1 << 30) as i32;
+                out.rest |= ((here & 15) as u32 | u32::from(!owns) << 4) << (5 * n);
                 (out.edge_x[n], out.edge_y[n]) = (-dy as i32, dx as i32);
             }
             // The weights of the second and the third vertex a pixel across and down.
@@ -891,7 +1118,7 @@ mod tests {
 
     #[test]
     fn the_shader_has_the_hosts_layouts() {
-        assert_eq!((size_of::<Tile>(), size_of::<Shape>(), size_of::<State>()), (48, 224, 96));
+        assert_eq!((size_of::<Tile>(), size_of::<Shape>(), size_of::<State>()), (48, 240, 96));
         assert_eq!((std::mem::offset_of!(Shape, z), std::mem::offset_of!(Shape, texture)), (48, 80));
     }
 }

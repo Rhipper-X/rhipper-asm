@@ -283,14 +283,16 @@ impl Chip {
         }
     }
 
-    /// Has the host's graphics processor draw from here on, and says which that is.
+    /// Has the host's graphics processor draw from here on, and says which that is. The picture has
+    /// `scale` pixels for each of the console's across and down (1, 2, 4 or 8, or the next less);
+    /// what the console reads back stays as it is.
     ///
     /// # Errors
     ///
     /// Why there is none that can: the software renderer goes on.
-    pub fn accelerate(&mut self) -> Result<String, String> {
+    pub fn accelerate(&mut self, scale: u32) -> Result<String, String> {
         self.flush();
-        let gpu = Renderer::new()?;
+        let gpu = Renderer::new(scale)?;
         let name = gpu.name().to_string();
         self.gpu = Some(Box::new(gpu));
         Ok(name)
@@ -348,7 +350,7 @@ impl Chip {
     fn hand_over(&mut self) {
         if let Some(gpu) = &mut self.gpu {
             gpu.hand_over(&self.memory);
-            meter::add(meters::THERE, 1);
+            meter::add(meters::THERE, gpu.scale() as u64);
             let drawn = std::mem::take(&mut gpu.drawn);
             self.count(drawn);
             return;
@@ -917,6 +919,9 @@ impl Chip {
             gpu.changed = true;
         }
         let mut draw = Draw::new(kind, vertices, shade);
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.is_finer()) {
+            draw.widen();
+        }
         if draw.is_empty() {
             return;
         }
@@ -949,7 +954,8 @@ impl Chip {
             alpha: [field(self.texa, 0, 8) as u32, field(self.texa, 32, 8) as u32].map(|alpha| alpha << 24),
             clear: field(self.texa, 15, 1) != 0,
         };
-        let taken = gpu.draw(&draw, &written, tex0, paint, &self.memory);
+        // One with parts of pixels alone is nothing to the software renderer.
+        let taken = gpu.draw(&draw, &written, tex0, paint, &self.memory) || draw.bounds.is_empty();
         if !taken {
             let mut pages = written[0];
             pages.join(&written[1]);
@@ -1345,9 +1351,84 @@ mod tests {
         assert!(picture(false) == picture(true));
     }
 
+    /// Has the television show the buffer at the page `page`, 256 pixels wide and `height` high.
+    fn show(gs: &mut Chip, page: u64, format: u32, height: u64) {
+        gs.write(PMODE, 0xff21);
+        gs.write(DISPFB1, page | 4 << 9 | u64::from(format) << 15);
+        gs.write(DISPLAY1, 255 << 32 | (height - 1) << 44);
+    }
+
+    /// A chip that draws finer, or nothing without a graphics processor.
+    fn finer(scale: u32) -> Option<Chip> {
+        let mut gs = gs();
+        gs.accelerate(scale).inspect_err(|why| eprintln!("not compared: {why}")).ok()?;
+        Some(gs)
+    }
+
+    #[test]
+    fn a_finer_picture_has_finer_edges_and_those_of_what_was_drawn_before() {
+        let Some(mut gs) = finer(4) else { return };
+        gs.register(reg::SCISSOR, (255 << 16) | (63 << 48));
+        gs.register(reg::FRAME, 4 << 16);
+        gs.register(reg::TEST, 1 << 16 | 1 << 17);
+        gs.register(reg::ZBUF, 0x80 | 1 << 32);
+        // A triangle whose long side goes down a pixel every four, in white.
+        gs.register(reg::PRIM, 3);
+        gs.register(reg::RGBAQ, 0x80ff_ffff);
+        for (x, y) in [(0, 0), (256, 0), (0, 64)] {
+            gs.register(reg::XYZ2, xyz(x, y));
+        }
+        show(&mut gs, 0, 0, 64);
+        let first = gs.screen();
+        assert_eq!((first.width, first.height), (1024, 256));
+        for y in 0..256 {
+            // The side is at 4 * (256 - y) of the picture's own pixels, which are not on it.
+            let lit = first.pixels[y * 1024..(y + 1) * 1024].iter().filter(|pixel| **pixel != 0).count();
+            assert_eq!(lit, 4 * (256 - y), "row {y}");
+        }
+        // The same picture drawn to another buffer, from the middles of its texels.
+        for smooth in [0, 1] {
+            gs.register(reg::FRAME, 0x40 | 4 << 16);
+            gs.register(reg::TEX0, 4 << 14 | 8 << 26 | 6 << 30 | 1 << 35);
+            gs.register(reg::TEX1, smooth << 5);
+            gs.register(reg::CLAMP, 5);
+            gs.register(reg::PRIM, 6 | 1 << 4 | 1 << 8);
+            gs.register(reg::UV, 8 | 8 << 16);
+            gs.register(reg::XYZ2, xyz(0, 0));
+            gs.register(reg::UV, (256 * 16 + 8) | (64 * 16 + 8) << 16);
+            gs.register(reg::XYZ2, xyz(256, 64));
+            show(&mut gs, 0x40, 0, 64);
+            assert!(gs.screen() == first, "smooth: {smooth}");
+        }
+    }
+
+    #[test]
+    fn what_the_console_writes_over_a_finer_picture_is_as_it_wrote_it() {
+        let Some(mut gs) = finer(2) else { return };
+        gs.register(reg::SCISSOR, (255 << 16) | (63 << 48));
+        gs.register(reg::FRAME, 4 << 16);
+        gs.register(reg::PRIM, 6);
+        gs.register(reg::RGBAQ, 0x8000_00ff);
+        gs.register(reg::XYZ2, xyz(0, 0));
+        gs.register(reg::XYZ2, xyz(256, 64));
+        gs.vblank();
+        // A pixel in the drawn picture, then all of it.
+        gs.set_raw(0, 0, 256, 3, 1, 0x8000_ff00, 0);
+        show(&mut gs, 0, 0, 64);
+        let some = gs.screen();
+        assert_eq!((some.width, some.pixels[2 * 512 + 5]), (512, 0xff_0000));
+        assert_eq!([(6, 2), (7, 2), (6, 3), (7, 3)].map(|(x, y)| some.pixels[y * 512 + x]), [0xff00; 4]);
+        for n in 0..256 * 64 {
+            gs.set_raw(0, 0, 256, n % 256, n / 256, 0x80ff_0000, 0);
+        }
+        let all = gs.screen();
+        assert_eq!((all.width, all.pixels.iter().all(|pixel| *pixel == 0xff)), (256, true));
+    }
+
     /// The same primitives by both renderers, in every format and with every blend: how many of
-    /// the frame's pixels are not the same, and of how many.
-    fn apart(frame: u32, texture: u32, seed: u32) -> Option<(usize, usize)> {
+    /// the frame's pixels are not the same, and of how many. A finer picture has each of the
+    /// console's pixels where it starts.
+    fn apart(frame: u32, texture: u32, seed: u32, scale: u32) -> Option<(usize, usize)> {
         // Three vertices anywhere, `off` to the right.
         let three = |gs: &mut Chip, any: &mut dyn FnMut(u64) -> u64, off: u64| {
             for _ in 0..3 {
@@ -1360,7 +1441,7 @@ mod tests {
         };
         let picture = |there: bool| {
             let mut gs = gs();
-            if there && let Err(why) = gs.accelerate() {
+            if there && let Err(why) = gs.accelerate(scale) {
                 eprintln!("not compared: {why}");
                 return None;
             }
@@ -1408,7 +1489,16 @@ mod tests {
                 gs.register(reg::PRIM, [0, 1, 3, 3, 3, 6, 6][any(7) as usize] | any(64) << 3 & !(1 << 7) | any(2) << 8);
                 three(&mut gs, &mut any, off);
             }
+            show(&mut gs, 0, frame, 256);
+            let fine = gs.screen();
             gs.flush();
+            if there && scale > 1 {
+                let scale = scale as usize;
+                assert_eq!(fine.width as usize, 256 * scale);
+                let own = gs.frame().pixels;
+                let other = (0..256 * 256).filter(|n| fine.pixels[(n / 256 * 256 * scale + n % 256) * scale] != own[*n]).count();
+                assert_eq!(other, 0, "pixels of the finer picture, frame {frame:#x}, texture {texture:#x}");
+            }
             let of = |base: usize, format: u32| -> Vec<u32> {
                 (0..256 * 256).map(|n| draw::widened(gs.raw(format, base, 256, n % 256, n / 256), format)).collect()
             };
@@ -1422,12 +1512,13 @@ mod tests {
     fn the_graphics_processor_draws_what_the_host_does() {
         let mut worst = Vec::new();
         let frames = [0, PSMCT24, PSMCT16, PSMCT16S].into_iter().cycle();
-        for (frame, texture) in frames.zip([0, PSMCT24, PSMCT16, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH]) {
-            let Some((apart, of)) = apart(frame, texture, texture * 77 + 1) else { return };
-            worst.push((apart * 1000 / of, frame, texture));
+        let scales = [1, 4, 1, 2, 4, 1, 8, 2];
+        for ((frame, texture), scale) in frames.zip([0, PSMCT24, PSMCT16, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH]).zip(scales) {
+            let Some((apart, of)) = apart(frame, texture, texture * 77 + 1, scale) else { return };
+            worst.push((apart * 1000 / of, frame, texture, scale));
         }
         worst.sort_unstable();
-        assert!(worst.last().is_some_and(|(apart, ..)| *apart < 10), "pixels in a thousand, frame, texture: {worst:?}");
+        assert!(worst.last().is_some_and(|(apart, ..)| *apart < 10), "pixels in a thousand, frame, texture, scale: {worst:?}");
     }
 
     #[test]

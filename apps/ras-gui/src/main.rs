@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui};
 
 use crate::engine::{From, Job, State};
-use crate::settings::{SCALES, Settings};
+use crate::settings::{PS2_SCALES, SCALES, Settings};
 use crate::title::{Function, Kind, Port, Title};
 
 /// The frames a preview runs: enough for a program to draw its first picture.
@@ -332,7 +332,8 @@ impl App {
                     self.save();
                     let port = title.port(&self.ports);
                     self.built = port.is_built(&title);
-                    self.fixed_scale = self.built && title.kind.is_ps1() && !port.knows(ra_asm_platform::psx::SCALE);
+                    let name = if title.kind.is_ps2() { ra_asm_platform::ps2::SCALE } else { ra_asm_platform::psx::SCALE };
+                    self.fixed_scale = self.built && title.kind.has_scale() && !port.knows(name);
                     self.runs = port.runs();
                     if let Some(serial) = title.serial.clone() {
                         let second = title.kind.is_ps2();
@@ -406,8 +407,8 @@ impl App {
             Work::RunPort => ("Run recompiled", vec![title.run_port(ras, &port)]),
             Work::Export => ("Export", vec![title.export(ras, bios.as_deref(), &port, &port.exported(&self.ports))]),
         };
-        let runs = matches!(work, Work::Run | Work::RunPort) && title.kind.is_ps1();
-        let environment = if runs { self.settings.options(&title.path).environment() } else { Vec::new() };
+        let runs = matches!(work, Work::Run | Work::RunPort) && title.kind.has_scale();
+        let environment = if runs { self.settings.options(&title.path).environment(title.kind.is_ps2()) } else { Vec::new() };
         self.fault = None;
         self.ended = false;
         self.job = Some((work, port, Job::start_in(name, steps, environment)));
@@ -659,23 +660,28 @@ impl App {
     /// The bubble of what can be chosen for the title: a row a setting.
     fn options(&mut self, ui: &mut Ui) {
         let Late::Here(title) = &self.title else { return };
-        if !title.kind.is_ps1() {
+        if !title.kind.has_scale() {
             return;
         }
         let path = title.path.clone();
+        let ps2 = title.kind.is_ps2();
+        let scales: &[u8] = if ps2 { &PS2_SCALES } else { &SCALES };
         let mut options = self.settings.options(&path);
-        let on = SCALES.iter().position(|&scale| scale == options.scale).unwrap_or(0);
+        let chosen = options.scale(ps2);
+        let on = scales.iter().position(|&scale| scale == chosen).unwrap_or(0);
         let note = if self.fixed_scale {
             "Recompile again first: this copy was made before it could change"
         } else {
-            match options.scale {
+            match chosen {
                 1 => "As the console draws it. Used from the next start",
+                4.. if ps2 => "Needs a fast graphics card. Used from the next start",
                 6.. => "Needs a fast graphics card. Used from the next start",
                 _ => "Sharper 3D. Used from the next start",
             }
         };
-        if let Some(n) = widgets::setting(ui, "Resolution", &SCALES.map(|scale| format!("{scale}×")), on, note) {
-            options.scale = SCALES[n];
+        let names: Vec<String> = scales.iter().map(|scale| format!("{scale}×")).collect();
+        if let Some(n) = widgets::setting(ui, "Resolution", &names, on, note) {
+            options.scale = Some(scales[n]);
             self.settings.choose(&path, options);
             self.save();
         }

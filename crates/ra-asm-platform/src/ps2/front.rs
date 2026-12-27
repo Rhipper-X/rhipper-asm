@@ -433,13 +433,14 @@ impl Gs {
         chip.frame()
     }
 
-    /// Has the host's graphics processor draw from here on, and says which that is.
+    /// Has the host's graphics processor draw from here on, a picture of `scale` pixels for each of
+    /// the console's across and down (1, 2, 4 or 8), and says which that is.
     ///
     /// # Errors
     ///
     /// Why there is none that can: the software renderer goes on.
-    pub fn accelerate(&mut self) -> Result<String, String> {
-        self.chip().accelerate()
+    pub fn accelerate(&mut self, scale: u32) -> Result<String, String> {
+        self.chip().accelerate(scale)
     }
 
     /// The primitives and the pixels drawn so far.
