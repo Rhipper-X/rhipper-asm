@@ -180,10 +180,12 @@ pub struct Gs {
     bitbltbuf: u64,
     trxpos: u64,
     trxreg: u64,
-    /// The vertices the primitive being assembled has so far, and how many a strip or a fan has
-    /// seen in all.
-    queue: Vec<Vertex>,
-    seen: usize,
+    /// The vertices of the primitive being assembled, and how many of them it has so far.
+    queue: [Vertex; 3],
+    queued: usize,
+    /// What the last primitive was drawn by, and the attributes it had; nothing once a register it
+    /// was made of is written.
+    shaded: Option<(u64, Shade)>,
     /// The primitives and the pixels drawn.
     pub drawn: [u64; 2],
     transfer: Option<Transfer>,
@@ -262,8 +264,9 @@ impl Gs {
             bitbltbuf: 0,
             trxpos: 0,
             trxreg: 0,
-            queue: Vec::new(),
-            seen: 0,
+            queue: [Vertex::default(); 3],
+            queued: 0,
+            shaded: None,
             drawn: [0; 2],
             transfer: None,
             split: Vec::new(),
@@ -532,6 +535,39 @@ impl Gs {
         let Some(mut transfer) = self.transfer else { return };
         let bits = bits_of(transfer.format);
         let total = transfer.columns * transfer.rows;
+        if bits != 24 {
+            // Whole pixels, along the rows of the rectangle.
+            let mask = u32::MAX >> (32 - bits);
+            let (count, mut n, mut last) = (bytes.len() * 8 / bits, 0, usize::MAX);
+            while n < count && transfer.at < total {
+                let (column, line) = (transfer.at % transfer.columns, transfer.at / transfer.columns);
+                let row = layout::row(transfer.format, transfer.base, transfer.width, (transfer.y + line) & 0x7ff);
+                let run = (count - n).min(transfer.columns - column);
+                for k in 0..run {
+                    let (at, high) = row.at((transfer.x + column + k) & 0x7ff);
+                    let page = at % MEMORY / PAGE;
+                    if page != last {
+                        if self.waiting.pending.holds(page) {
+                            self.flush();
+                        }
+                        self.written[page] = self.now;
+                        last = page;
+                    }
+                    let from = (n + k) * bits;
+                    let value = match bits {
+                        4 | 8 => u32::from(bytes[from / 8]) >> (from & 4),
+                        16 => u32::from(u16::from_le_bytes([bytes[from / 8], bytes[from / 8 + 1]])),
+                        _ => u32::from_le_bytes([bytes[from / 8], bytes[from / 8 + 1], bytes[from / 8 + 2], bytes[from / 8 + 3]]),
+                    };
+                    let shift = 8 * (at & 3) + if high { 4 } else { 0 };
+                    self.memory.set_word(at, (value & mask) << shift, mask << shift);
+                }
+                n += run;
+                transfer.at += run;
+            }
+            self.transfer = (transfer.at < total).then_some(transfer);
+            return;
+        }
         let mut bit = 0;
         self.split.extend_from_slice(bytes);
         let bytes = std::mem::take(&mut self.split);
@@ -600,7 +636,7 @@ impl Gs {
                 }
             }
             _ => {
-                self.image(&[low.to_le_bytes(), high.to_le_bytes()].concat());
+                self.image(&(u128::from(low) | u128::from(high) << 64).to_le_bytes());
                 tag.loops -= 1;
             }
         }
@@ -660,11 +696,17 @@ impl Gs {
     pub fn register(&mut self, register: u8, value: u64) {
         // The registers of the two contexts sit side by side.
         let context = |r: u8, first: u8| usize::from(r - first);
+        // All but a vertex's own, and the attributes, which are looked at by themselves.
+        if !matches!(
+            register,
+            reg::PRIM | reg::RGBAQ | reg::ST | reg::UV | reg::XYZF2 | reg::XYZ2 | reg::XYZF3 | reg::XYZ3 | reg::FOG | reg::HWREG
+        ) {
+            self.shaded = None;
+        }
         match register {
             reg::PRIM => {
                 self.prim = value;
-                self.queue.clear();
-                self.seen = 0;
+                self.queued = 0;
             }
             reg::RGBAQ => self.rgbaq = value,
             reg::ST => self.st = value,
@@ -821,33 +863,45 @@ impl Gs {
             stq: [f32::from_bits(self.st as u32), f32::from_bits((self.st >> 32) as u32), if q == 0.0 { 1.0 } else { q }],
             fog: self.fog as i32,
         };
-        self.queue.push(vertex);
-        self.seen += 1;
+        self.queue[self.queued] = vertex;
+        self.queued += 1;
         let kind = attributes & 7;
         let needed = match kind {
             0 => 1,
             1 | 2 | 6 => 2,
             _ => 3,
         };
-        if self.queue.len() < needed {
+        if self.queued < needed {
             return;
         }
-        let vertices = self.queue.clone();
+        let vertices = self.queue;
         // What the next primitive keeps of this one: nothing, the last vertex of a line strip,
         // the last two of a triangle strip, the first and the last of a fan.
-        match kind {
-            2 => self.queue = vec![vertices[1]],
-            4 => self.queue = vec![vertices[1], vertices[2]],
-            5 => self.queue = vec![vertices[0], vertices[2]],
-            _ => self.queue.clear(),
+        let kept: &[usize] = match kind {
+            2 => &[1],
+            4 => &[1, 2],
+            5 => &[0, 2],
+            _ => &[],
+        };
+        self.queued = kept.len();
+        for (to, from) in kept.iter().enumerate() {
+            self.queue[to] = vertices[*from];
         }
         if !kick {
             return;
         }
         self.drawn[0] += 1;
         meter::add(meters::PRIMITIVES, 1);
-        let mut draw =
-            Draw::new(kind, std::array::from_fn(|n| vertices.get(n).copied().unwrap_or_default()), self.shade(attributes, &context));
+        // What the last one was drawn by, unless a register of it was written since.
+        let shade = match &self.shaded {
+            Some((of, shade)) if *of == attributes => shade.clone(),
+            _ => {
+                let shade = self.shade(attributes, &context);
+                self.shaded = Some((attributes, shade.clone()));
+                shade
+            }
+        };
+        let mut draw = Draw::new(kind, vertices, shade);
         if draw.is_empty() {
             return;
         }
@@ -1014,20 +1068,28 @@ impl Gs {
         let (clear, low, high) =
             (field(self.texa, 15, 1) != 0, (field(self.texa, 0, 8) as u32) << 24, (field(self.texa, 32, 8) as u32) << 24);
         let (none, bit) = (matches!(held, PSMCT24 | PSMZ24), matches!(held, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S));
-        for (x, texel) in across.zip(into) {
-            let (at, half) = row.at(x);
-            let value = self.memory.word(at) >> (8 * (at & 3) + if half { 4 } else { 0 }) & mask;
-            let colour =
-                if indexed { u32::from_le_bytes(self.clut[(first + value as usize) % entries]) } else { draw::widened(value, format) };
+        let whole = |colour: u32| {
             let rgb = colour & 0xff_ffff;
-            let colour = if bit && colour >> 24 != 0 {
+            if bit && colour >> 24 != 0 {
                 rgb | high
             } else if none || bit {
                 if clear && rgb == 0 { 0 } else { rgb | low }
             } else {
                 colour
-            };
-            texel.store(colour, Relaxed);
+            }
+        };
+        let raw = |x: usize| {
+            let (at, half) = row.at(x);
+            self.memory.word(at) >> (8 * (at & 3) + if half { 4 } else { 0 }) & mask
+        };
+        if indexed {
+            for (x, texel) in across.zip(into) {
+                texel.store(whole(u32::from_le_bytes(self.clut[(first + raw(x) as usize) & (entries - 1)])), Relaxed);
+            }
+        } else {
+            for (x, texel) in across.zip(into) {
+                texel.store(whole(draw::widened(raw(x), format)), Relaxed);
+            }
         }
     }
     // endregion

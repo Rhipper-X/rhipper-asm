@@ -636,9 +636,16 @@ iop channel {n}: {:x?}",
 
     /// Words for the interface of a vector unit.
     fn feed(&mut self, second: bool, words: &[u32]) {
-        for word in words {
+        let mut at = 0;
+        while at < words.len() {
             let (vif, vu) = if second { (&mut self.vif[1], &mut self.vu1) } else { (&mut self.vif[0], &mut self.vu0) };
-            vif.feed(*word, vu, &mut self.gs);
+            let data = vif.feed_data(&words[at..], &mut self.gs);
+            if data > 0 {
+                at += data;
+                continue;
+            }
+            vif.feed(words[at], vu, &mut self.gs);
+            at += 1;
             if vif.asks.is_some() {
                 self.answer(usize::from(second));
             }

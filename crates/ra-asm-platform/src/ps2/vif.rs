@@ -108,6 +108,29 @@ impl Vif {
         }
     }
 
+    /// Takes as many of `words` as are nothing but data of the command under way, and leaves its
+    /// last to [`Self::feed`]: how many that was.
+    pub fn feed_data(&mut self, words: &[u32], gs: &mut Gs) -> usize {
+        if self.wanted < 2 || self.waits() || !self.queue.is_empty() {
+            return 0;
+        }
+        let mut count = (self.wanted - 1).min(words.len());
+        if self.command >> 24 & 0x7e == 0x50 {
+            if !self.data.is_empty() {
+                return 0;
+            }
+            count &= !3;
+            for quadword in words[..count].chunks_exact(4) {
+                let [a, b, c, d] = [0, 1, 2, 3].map(|n| u64::from(quadword[n]));
+                gs.gif(a | b << 32, c | d << 32);
+            }
+        } else {
+            self.data.extend_from_slice(&words[..count]);
+        }
+        self.wanted -= count;
+        count
+    }
+
     /// The register at `at` of the unit's block.
     pub fn read(&self, at: u32) -> u32 {
         match at & 0x1f0 {

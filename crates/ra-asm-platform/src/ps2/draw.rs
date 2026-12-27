@@ -43,7 +43,14 @@ impl Pages {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..512).filter(|page| self.holds(*page))
+        self.0.iter().enumerate().flat_map(|(n, &word)| {
+            let mut left = word;
+            std::iter::from_fn(move || {
+                let page = (left != 0).then(|| n * 64 + left.trailing_zeros() as usize);
+                left &= left.wrapping_sub(1);
+                page
+            })
+        })
     }
 }
 
@@ -242,6 +249,12 @@ pub(super) struct Shade {
 impl Shade {
     pub(super) fn tests_depth(&self) -> bool {
         self.test & (1 << 16) != 0
+    }
+
+    /// Whether the depth buffer is read or written: a test that passes everything and keeps
+    /// nothing leaves it alone.
+    pub(super) fn reaches_depth(&self) -> bool {
+        self.tests_depth() && !(self.keep_depth && field(self.test, 17, 2) < 2)
     }
 }
 
@@ -757,7 +770,7 @@ impl Queue {
     }
 
     pub(super) fn push(&mut self, draw: Draw, written: &[Pages; 2]) {
-        let depth_read = draw.shade.tests_depth() && draw.shade.depth.0 == draw.shade.frame.0;
+        let depth_read = draw.shade.reaches_depth() && draw.shade.depth.0 == draw.shade.frame.0;
         // What is past a buffer's width is in the place of rows further down.
         self.alone |= written[0].meets(&written[1]) || depth_read || draw.bounds.right as usize > draw.shade.frame.1;
         written.iter().for_each(|pages| self.pending.join(pages));
@@ -774,7 +787,15 @@ impl Queue {
         if self.draws.is_empty() {
             return 0;
         }
-        let Self { draws, alone, area, .. } = std::mem::take(self);
+        let Self { mut draws, alone, area, .. } = std::mem::take(self);
+        let drawn = Self::draw(&draws, alone, area, memory);
+        // Their room is the next ones'.
+        draws.clear();
+        self.draws = draws;
+        drawn
+    }
+
+    fn draw(draws: &[Draw], alone: bool, area: i64, memory: &Arc<Memory>) -> u64 {
         if alone || area < SMALL || HELPERS.count == 0 {
             let all = Rect::new(0, 0, i32::MAX, i32::MAX);
             return draws.iter().map(|draw| draw.band(memory, all)).sum();

@@ -1,9 +1,9 @@
 //! A row of a primitive's pixels, eight at a time, for what most primitives are: a frame buffer of
-//! a word to a pixel and no test of what is there but the depth's. It does what `draw` does one by
+//! a word or half of one to a pixel, and not its own depth buffer. It does what `draw` does one by
 //! one, a step for all eight before the next, on processors that have AVX2; the others draw every
 //! pixel by itself.
 
-use super::draw::Shade;
+use super::draw::{Shade, is_16};
 use super::layout::{PSMCT24, PSMZ24};
 
 /// Whether `shade`'s pixels may be drawn here.
@@ -12,10 +12,8 @@ pub(super) fn takes(shade: &Shade) -> bool {
     let able = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
     let able = false;
-    able && matches!(shade.frame.2, 0 | PSMCT24 | 0x30 | PSMZ24)
-        && shade.test & 1 << 14 == 0
-        && !shade.pabe
-        && shade.frame.0 != shade.depth.0
+    able && (matches!(shade.frame.2, 0 | PSMCT24 | 0x30 | PSMZ24) || is_16(shade.frame.2))
+        && (shade.frame.0 != shade.depth.0 || !shade.reaches_depth())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -183,6 +181,61 @@ mod wide {
         }
     }
 
+    /// The eight pixels from `x` on of a row, `narrow` ones of 16 bits: those are in the words
+    /// pixels of 32 have, eight in the lower halves and the next eight in the upper ones.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn read(memory: &Memory, row: &Row, narrow: bool, x: usize) -> __m256i {
+        let at = row.place(x);
+        let words = held(memory, at);
+        let words = if narrow { _mm256_srl_epi32(words, _mm_cvtsi32_si128(8 * (at & 2) as i32)) } else { words };
+        _mm256_and_si256(words, ints(row.mask.cast_signed()))
+    }
+
+    /// Stores the bits of `mask` in the pixels [`read`] reads.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn write(memory: &Memory, row: &Row, narrow: bool, x: usize, value: __m256i, mask: __m256i) {
+        let at = row.place(x);
+        let mask = _mm256_and_si256(mask, ints(row.mask.cast_signed()));
+        if narrow {
+            let up = _mm_cvtsi32_si128(8 * (at & 2) as i32);
+            hold(memory, at, _mm256_sll_epi32(value, up), _mm256_sll_epi32(mask, up));
+        } else {
+            hold(memory, at, value, mask);
+        }
+    }
+
+    /// As `widened` has the pixels of 16 bits.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn wide(raw: __m256i) -> __m256i {
+        let low = _mm256_or_si256(
+            _mm256_slli_epi32::<3>(_mm256_and_si256(raw, ints(0x1f))),
+            _mm256_slli_epi32::<6>(_mm256_and_si256(raw, ints(0x3e0))),
+        );
+        let high = _mm256_or_si256(
+            _mm256_slli_epi32::<9>(_mm256_and_si256(raw, ints(0x7c00))),
+            _mm256_slli_epi32::<16>(_mm256_and_si256(raw, ints(0x8000))),
+        );
+        _mm256_or_si256(low, high)
+    }
+
+    /// As `narrowed` has them.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn narrowed(value: __m256i) -> __m256i {
+        let low = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi32::<3>(value), ints(0x1f)),
+            _mm256_and_si256(_mm256_srli_epi32::<6>(value), ints(0x3e0)),
+        );
+        let high = _mm256_or_si256(
+            _mm256_and_si256(_mm256_srli_epi32::<9>(value), ints(0x7c00)),
+            _mm256_and_si256(_mm256_srli_epi32::<16>(value), ints(0x8000)),
+        );
+        _mm256_or_si256(low, high)
+    }
+
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_lines)]
     fn lanes<const TEXTURE: u8>(draw: &Draw, memory: &Memory, y: i32, across: Range<i32>, span: &Span) {
@@ -209,7 +262,9 @@ mod wide {
         let set_alpha = ints(if shade.set_alpha { i32::MIN } else { 0 });
         let (all, none, most) = (ints(-1), _mm256_setzero_si256(), ints(255));
         let steps = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        let narrow_depth = is_16(shade.depth.2);
+        let (narrow, narrow_depth) = (is_16(shade.frame.2), is_16(shade.depth.2));
+        // The test of the alpha that is there, and what passes it.
+        let (date, wanted) = (test & 1 << 14 != 0, ints(if test & 1 << 15 != 0 { -1 } else { 0 }));
 
         // Eights as the memory has them: the first and the last may be partly outside.
         for x in (across.start as usize & !(N - 1)..across.end as usize).step_by(N) {
@@ -226,13 +281,7 @@ mod wide {
                 z = _mm256_and_si256(z, ints(depth.mask.cast_signed()));
             }
             if depth_how > 1 {
-                let there = if narrow_depth {
-                    let there: [u32; N] = std::array::from_fn(|k| depth.get(memory, x + k));
-                    // SAFETY: the eight words are there.
-                    unsafe { _mm256_loadu_si256(there.as_ptr().cast()) }
-                } else {
-                    _mm256_and_si256(held(memory, depth.place(x)), ints(depth.mask.cast_signed()))
-                };
+                let there = read(memory, &depth, narrow_depth, x);
                 let larger = _mm256_max_epu32(z, there);
                 live = if depth_how == 2 {
                     _mm256_and_si256(live, _mm256_cmpeq_epi32(larger, z))
@@ -308,13 +357,23 @@ mod wide {
                 }
             }
 
-            let at = frame.place(x);
-            if shade.blend {
-                let mut raw = held(memory, at);
-                if frame.mask != u32::MAX {
-                    raw = _mm256_or_si256(_mm256_and_si256(raw, ints(0xff_ffff)), ints(i32::MIN));
+            let mut there = none;
+            if shade.blend || date {
+                there = read(memory, &frame, narrow, x);
+                if narrow {
+                    there = wide(there);
+                } else if frame.mask != u32::MAX {
+                    there = _mm256_or_si256(there, ints(i32::MIN));
                 }
-                let behind = parts(raw);
+            }
+            if date {
+                live = _mm256_and_si256(live, _mm256_cmpeq_epi32(_mm256_srai_epi32::<31>(there), wanted));
+                if _mm256_testz_si256(live, live) != 0 {
+                    continue;
+                }
+            }
+            if shade.blend {
+                let behind = parts(there);
                 let sources = [colour, behind, [none; 4]];
                 let (a, b, d) = (sources[picks[0]], sources[picks[1]], sources[picks[3]]);
                 let factor = [colour[3], behind[3], fixed][picks[2]];
@@ -324,7 +383,15 @@ mod wide {
                     // Without the clamp the lowest byte is what is left.
                     if shade.clamp { mixed } else { _mm256_and_si256(mixed, most) }
                 };
-                colour = [mixed(0), mixed(1), mixed(2), colour[3]];
+                let mut out = [mixed(0), mixed(1), mixed(2), colour[3]];
+                if shade.pabe {
+                    // Only where the source's alpha has its top bit.
+                    let top = _mm256_srai_epi32::<31>(_mm256_slli_epi32::<24>(colour[3]));
+                    for c in 0..3 {
+                        out[c] = _mm256_blendv_epi8(colour[c], out[c], top);
+                    }
+                }
+                colour = out;
             }
             let byte = |c: usize| _mm256_min_epi32(_mm256_max_epi32(colour[c], none), most);
             let low = _mm256_or_si256(byte(0), _mm256_slli_epi32::<8>(byte(1)));
@@ -332,25 +399,14 @@ mod wide {
             let out = _mm256_or_si256(_mm256_or_si256(low, high), set_alpha);
 
             // What each pixel changes of its word: nothing where it is not drawn.
-            let changed = _mm256_andnot_si256(keep, ints(frame.mask.cast_signed()));
+            let changed = _mm256_andnot_si256(keep, all);
+            let (out, changed) = if narrow { (narrowed(out), narrowed(changed)) } else { (out, changed) };
             let changed = _mm256_and_si256(changed, _mm256_and_si256(live, lit));
             let deep = _mm256_and_si256(live, deep);
             if _mm256_testz_si256(deep, deep) == 0 {
-                if narrow_depth {
-                    let (mut words, mut set) = ([0u32; N], [0u32; N]);
-                    // SAFETY: there is room for eight in each.
-                    unsafe {
-                        _mm256_storeu_si256(words.as_mut_ptr().cast(), z);
-                        _mm256_storeu_si256(set.as_mut_ptr().cast(), deep);
-                    }
-                    for k in (0..N).filter(|k| set[*k] != 0) {
-                        depth.set(memory, x + k, words[k], 0);
-                    }
-                } else {
-                    hold(memory, depth.place(x), z, _mm256_and_si256(deep, ints(depth.mask.cast_signed())));
-                }
+                write(memory, &depth, narrow_depth, x, z, deep);
             }
-            hold(memory, at, out, changed);
+            write(memory, &frame, narrow, x, out, changed);
         }
     }
 }
@@ -387,7 +443,7 @@ mod tests {
                 blend,
                 fixed_uv,
                 scissor: Rect::new(0, 0, 100, 20),
-                frame: (0, 128, next(2) as u32),
+                frame: (0, 128, [0, 1, 2, 0x0a][next(4) as usize]),
                 mask: [0, 0xff00_0000, 0x0f0f_0f0f][next(3) as usize],
                 depth: (0x8000, 128, [0x30, 0x31, 0x32, 0x3a][next(4) as usize]),
                 keep_depth,
@@ -395,11 +451,11 @@ mod tests {
                 fog_colour: [10, 200, 90],
                 smooth,
                 wrap,
-                pabe: false,
+                pabe: next(2) == 1,
                 texture: (64, 64),
                 function: next(4),
                 texture_alpha,
-                test: next(1 << 19) & !(1 << 14),
+                test: next(1 << 19),
                 alpha: next(256) | next(256) << 32,
                 clamp,
                 set_alpha,
