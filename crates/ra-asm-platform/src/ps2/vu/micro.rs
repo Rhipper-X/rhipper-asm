@@ -5,8 +5,8 @@
 //! not wait: the flags, which an instruction sees as they were four cycles ago, and `Q` and `P`,
 //! which keep their old value until their division is through.
 
-use crate::meter;
 use crate::ps2::meters;
+use crate::{meter, profile};
 use std::collections::VecDeque;
 
 use super::{Vu, float};
@@ -71,7 +71,8 @@ impl Vu {
     pub fn run(&mut self, start: Option<u16>, kick: &mut dyn FnMut(&[u8], usize)) {
         let size = self.program.len();
         let began = meter::on().then(std::time::Instant::now);
-        let pairs = self.ran[1];
+        // What the synthesizer made of its packets is counted there.
+        let (pairs, before) = (self.ran[1], profile::nanos());
         if let Some(start) = start {
             self.pc = usize::from(start) * 8 % size;
         }
@@ -81,7 +82,8 @@ impl Vu {
             self.interpret(kick);
         }
         if let Some(began) = began {
-            meter::add(meters::VU_NANOS, began.elapsed().as_nanos() as u64);
+            let spent: u64 = profile::nanos().iter().zip(before).map(|(now, before)| now - before).sum();
+            meter::add(meters::VU_NANOS, (began.elapsed().as_nanos() as u64).saturating_sub(spent));
             meter::add(meters::PROGRAMS, 1);
             meter::add(meters::PAIRS, self.ran[1] - pairs);
         }

@@ -25,8 +25,14 @@ pub const MOVED: usize = 10;
 /// The instructions of the main processor run one at a time, not by compiled code.
 pub const INTERPRETED: usize = 11;
 
-/// The nanoseconds of this machine the DMA took, without what the synthesizer made of it.
+/// The nanoseconds of this machine the DMA took, without what the synthesizer made of it. A vector
+/// unit's programs, which its packets start, are in them.
 pub const DMA_NANOS: usize = 12;
+/// Those the synthesizer's drawing took while the console ran on.
+pub const BESIDE_NANOS: usize = 13;
+/// Those of the synthesizer's own thread, and those the console waited for it.
+pub const GS_NANOS: usize = 14;
+pub const WAIT_NANOS: usize = 15;
 
 /// One turn of the machine in so many is timed.
 pub const SAMPLED: u32 = 16;
@@ -62,10 +68,11 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
     let cycles = mean(CYCLES).max(1.0);
     let (ee, iop) = (mean(EE_RAN), mean(IOP_RAN));
     // What is left of the work once the others' is taken out is the main processor's.
+    let transfers = (millis(DMA_NANOS) - millis(VU_NANOS)).max(0.0);
     let others = millis(IOP_NANOS)
         + millis(DEVICE_NANOS)
         + millis(VU_NANOS)
-        + millis(DMA_NANOS)
+        + transfers
         + [Part::Draw, Part::Decode, Part::Show].map(part).iter().sum::<f64>();
     let filled = |pixels: f64| pixels / PIPES / GS_CLOCK;
     vec![
@@ -84,6 +91,7 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
             value: format!("{:.0}%", 100.0 * filled(mean(PIXELS)) / cycles),
             details: vec![
                 format!("draw {:.1}, textures {:.1}, picture {:.1} ms", part(Part::Draw), part(Part::Decode), part(Part::Show)),
+                format!("{:.1} ms beside", millis(BESIDE_NANOS)),
                 format!("{} shapes, {} px", short(mean(PRIMITIVES)), short(mean(PIXELS))),
             ],
             history: graph(&|r| of(r, filled(r.counts[PIXELS] as f64))),
@@ -106,7 +114,7 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
         Row {
             name: "DMA",
             value: format!("{}B", short(16.0 * mean(MOVED))),
-            details: vec![format!("{:.1} ms here", millis(DMA_NANOS)), format!("devices {:.1} ms", millis(DEVICE_NANOS))],
+            details: vec![format!("{transfers:.1} ms here"), format!("devices {:.1} ms", millis(DEVICE_NANOS))],
             history: relative(MOVED, 1000),
         },
     ]

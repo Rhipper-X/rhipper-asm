@@ -634,10 +634,14 @@ iop channel {n}: {:x?}",
         last || head >> 31 != 0 && channel.control & 1 << 7 != 0
     }
 
-    /// Words for the interface of a vector unit.
-    fn feed(&mut self, second: bool, words: &[u32]) {
+    /// Words for the interface of a vector unit: the whole quadwords it took. All, unless it may
+    /// `stop` before one its stream does not get to.
+    fn feed(&mut self, second: bool, words: &[u32], stop: bool) -> usize {
         let mut at = 0;
         while at < words.len() {
+            if stop && at % 4 == 0 && self.vif[usize::from(second)].waits() {
+                break;
+            }
             let (vif, vu) = if second { (&mut self.vif[1], &mut self.vu1) } else { (&mut self.vif[0], &mut self.vu0) };
             let data = vif.feed_data(&words[at..], &mut self.gs);
             if data > 0 {
@@ -651,6 +655,7 @@ iop channel {n}: {:x?}",
             }
         }
         self.vif_interrupt(second);
+        at / 4
     }
 
     /// Does what the stream of a vector unit asks of the third path, and has the stream go on.
@@ -789,23 +794,61 @@ iop channel {n}: {:x?}",
         }
     }
 
+    /// Moves many of the quadwords channel `n` has to move at once, where they are for a vector unit
+    /// or the open third path and lie together in RAM: whether it did.
+    fn transfer_many(&mut self, n: usize) -> bool {
+        const MANY: usize = 64;
+        let channel = &self.dma[n];
+        if !(n < 2 || n == GIF && self.third.is_open()) || channel.address >> 31 != 0 {
+            return false;
+        }
+        let at = channel.address as usize & (RAM_SIZE as usize - 16);
+        let count = MANY.min(channel.quadwords as usize).min((RAM_SIZE as usize - at) / 16);
+        if count < 2 {
+            return false;
+        }
+        let mut words = [0u32; 4 * MANY];
+        for (word, bytes) in words.iter_mut().zip(self.ram[at..at + 16 * count].as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        let words = &words[..4 * count];
+        // As far as the channel sees they are all gone, until the unit's stream says it stands.
+        let channel = &mut self.dma[n];
+        channel.quadwords -= count as u32;
+        channel.address = channel.address.wrapping_add(16 * count as u32);
+        let taken = if n == GIF {
+            self.gs.third_all(words);
+            count
+        } else {
+            self.feed(n == 1, words, true)
+        };
+        let channel = &mut self.dma[n];
+        channel.quadwords += (count - taken) as u32;
+        channel.address = channel.address.wrapping_sub(16 * (count - taken) as u32);
+        true
+    }
+
     /// Runs channel `n` as far as it can: the quadwords it moved, and whether that was all.
     fn transfer(&mut self, n: usize) -> (u32, bool) {
         let mut moved = 0;
         // A chain that loops would never end: none is longer than the memory.
         while moved < 0x20_0000 {
             let count = self.dma[n].quadwords;
-            for left in (0..count).rev() {
+            while self.dma[n].quadwords > 0 {
                 if n < 2 && self.vif[n].waits() || n == GIF && self.third.full(&self.gs) {
-                    return (moved + count - left, false);
+                    return (moved + count - self.dma[n].quadwords, false);
                 }
+                if self.transfer_many(n) {
+                    continue;
+                }
+                let left = self.dma[n].quadwords - 1;
                 self.dma[n].quadwords = left;
                 let address = self.dma[n].address;
                 self.dma[n].address = address.wrapping_add(16);
                 match n {
                     0 | 1 => {
                         let words = self.words(address);
-                        self.feed(n == 1, &words);
+                        self.feed(n == 1, &words, false);
                     }
                     GIF => {
                         let [a, b, c, d] = self.words(address);
@@ -842,7 +885,7 @@ iop channel {n}: {:x?}",
                     let to = self.inside(n);
                     self.set_words(to, words);
                 } else {
-                    self.feed(n == 1, &words[2..]);
+                    self.feed(n == 1, &words[2..], false);
                 }
             }
         }
@@ -1396,7 +1439,7 @@ impl ee::Bus for Hardware {
             }
             0x1000_4000..=0x1000_5fff => {
                 let words = [0, 32, 64, 96].map(|shift| (value >> shift) as u32);
-                self.feed(at & 0x1000 != 0, &words);
+                self.feed(at & 0x1000 != 0, &words, false);
             }
             0x1000_7000..=0x1000_7fff => {
                 if at & 0x10 != 0 {

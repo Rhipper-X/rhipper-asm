@@ -27,6 +27,11 @@ impl Third {
         (self.masked || self.mode & 1 != 0 || self.paused) && gs.third_idle()
     }
 
+    /// Whether what comes goes straight on, whatever it is.
+    pub fn is_open(&self) -> bool {
+        !self.masked && self.mode & 1 == 0 && !self.paused && !self.once && self.queue.is_empty()
+    }
+
     /// Whether it takes no more for now.
     pub fn full(&self, gs: &Gs) -> bool {
         self.queue.len() >= ROOM && self.stands(gs)

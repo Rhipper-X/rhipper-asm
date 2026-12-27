@@ -120,10 +120,7 @@ impl Vif {
                 return 0;
             }
             count &= !3;
-            for quadword in words[..count].chunks_exact(4) {
-                let [a, b, c, d] = [0, 1, 2, 3].map(|n| u64::from(quadword[n]));
-                gs.gif(a | b << 32, c | d << 32);
-            }
+            gs.gif_all(&words[..count]);
         } else {
             self.data.extend_from_slice(&words[..count]);
         }
@@ -293,18 +290,18 @@ impl Vif {
         };
         let unsigned = self.command & 1 << 14 != 0;
         let mut at = (self.command & 0x3ff) as usize + if self.command & 1 << 15 != 0 { self.tops as usize } else { 0 };
-        let bytes: Vec<u8> = data.iter().flat_map(|word| word.to_le_bytes()).collect();
         let (parts, width) = ((code >> 2 & 3) as usize + 1, [4, 2, 1, 2][(code & 3) as usize]);
         let five = code & 0xf == 0xf;
+        // Elements are at multiples of their width, so each is in one word.
+        let bits_at = |from: usize| data.get(from / 4).copied().unwrap_or(0) >> (8 * (from % 4));
         let element = |n: usize| {
-            let byte = |at: usize| u32::from(bytes.get(at).copied().unwrap_or(0));
-            let from = n * width;
+            let part = bits_at(n * width);
             match (width, unsigned) {
-                (4, _) => (0..4).fold(0, |out, k| out | byte(from + k) << (8 * k)),
-                (2, true) => byte(from) | byte(from + 1) << 8,
-                (2, false) => i32::from((byte(from) | byte(from + 1) << 8) as i16).cast_unsigned(),
-                (_, true) => byte(from),
-                (_, false) => i32::from(byte(from) as i8).cast_unsigned(),
+                (4, _) => part,
+                (2, true) => part & 0xffff,
+                (2, false) => i32::from(part as i16).cast_unsigned(),
+                (_, true) => part & 0xff,
+                (_, false) => i32::from(part as i8).cast_unsigned(),
             }
         };
         let (mut taken, mut step) = (0, 0);
@@ -312,8 +309,7 @@ impl Vif {
         for _ in 0..count {
             if wl <= cl || step < cl {
                 vector = if five {
-                    let from = 2 * taken;
-                    let word = u32::from(bytes.get(from).copied().unwrap_or(0)) | u32::from(bytes.get(from + 1).copied().unwrap_or(0)) << 8;
+                    let word = bits_at(2 * taken) & 0xffff;
                     [word << 3 & 0xf8, word >> 2 & 0xf8, word >> 7 & 0xf8, word >> 8 & 0x80]
                 } else {
                     let part = |n: usize| element(taken * parts + n);
@@ -338,6 +334,12 @@ impl Vif {
     /// Writes one vector, each lane its data, the row's, the column's or nothing.
     fn place(&mut self, at: usize, vector: [u32; 4], step: usize, masked: bool, plain: bool, vu: &mut Vu) {
         let at = at * 16 % vu.memory.len();
+        if !masked && (plain || self.mode == 0) {
+            for (into, value) in vu.memory[at..at + 16].as_chunks_mut::<4>().0.iter_mut().zip(vector) {
+                *into = value.to_le_bytes();
+            }
+            return;
+        }
         for (lane, value) in vector.into_iter().enumerate() {
             let choice = if masked { self.mask >> (8 * step + 2 * lane) & 3 } else { 0 };
             let value = match choice {

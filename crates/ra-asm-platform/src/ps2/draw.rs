@@ -3,8 +3,9 @@
 //! Primitives wait in a queue for as long as they draw to the same buffers. A flush hands the
 //! queue to the threads, each of which draws every primitive's part of the bands of rows it takes:
 //! a pixel's writes stay in the primitives' order, since one thread has all of its row. A
-//! texture is decoded before a primitive that reads it is queued, so nothing but the frame buffer
-//! and the depth buffer is written while the threads run.
+//! texture is decoded before a primitive that reads it is queued, so a queue has to do with
+//! nothing in the memory but its frame buffer and its depth buffer, and the console may run on
+//! while it is drawn (`beside`).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
@@ -293,18 +294,19 @@ impl Draw {
 
     /// The pages the primitive may write to: the frame buffer's and the depth buffer's.
     pub(super) fn written(&self) -> [Pages; 2] {
-        let pages = |buffer: (usize, usize, u32)| {
-            let mut pages = Pages::default();
-            let down = if is_16(buffer.2) { 64 } else { 32 };
-            for y in self.bounds.top / down..=(self.bounds.bottom - 1) / down {
-                for x in self.bounds.left / 64..=(self.bounds.right - 1) / 64 {
-                    pages.add(buffer.0 / PAGE + y as usize * (buffer.1 / 64).max(1) + x as usize);
-                }
-            }
-            pages
-        };
         let depth = self.shade.tests_depth() && !self.shade.keep_depth;
-        [pages(self.shade.frame), if depth { pages(self.shade.depth) } else { Pages::default() }]
+        [self.pages(self.shade.frame), if depth { self.pages(self.shade.depth) } else { Pages::default() }]
+    }
+
+    fn pages(&self, buffer: (usize, usize, u32)) -> Pages {
+        let mut pages = Pages::default();
+        let down = if is_16(buffer.2) { 64 } else { 32 };
+        for y in self.bounds.top / down..=(self.bounds.bottom - 1) / down {
+            for x in self.bounds.left / 64..=(self.bounds.right - 1) / 64 {
+                pages.add(buffer.0 / PAGE + y as usize * (buffer.1 / 64).max(1) + x as usize);
+            }
+        }
+        pages
     }
 
     /// Where on the texture the vertices are, in texels; nothing where one is behind the eye.
@@ -755,7 +757,7 @@ impl Helpers {
 #[derive(Default)]
 pub(super) struct Queue {
     draws: Vec<Draw>,
-    /// The pages they write to.
+    /// The pages they write to, and those of the depths they read.
     pub(super) pending: Pages,
     /// Some pixel of one row may be in the place of another row's: one thread draws them all.
     alone: bool,
@@ -774,12 +776,25 @@ impl Queue {
         // What is past a buffer's width is in the place of rows further down.
         self.alone |= written[0].meets(&written[1]) || depth_read || draw.bounds.right as usize > draw.shade.frame.1;
         written.iter().for_each(|pages| self.pending.join(pages));
+        if draw.shade.reaches_depth() && draw.shade.keep_depth {
+            self.pending.join(&draw.pages(draw.shade.depth));
+        }
         self.area += i64::from(draw.bounds.right - draw.bounds.left) * i64::from(draw.bounds.bottom - draw.bounds.top);
         self.draws.push(draw);
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.draws.is_empty()
+    }
+
+    /// Whether what waits is drawn sooner than another thread has it.
+    pub(super) fn is_small(&self) -> bool {
+        self.area < SMALL
+    }
+
+    /// Whether what waits is work enough to be begun, whatever else may come.
+    pub(super) fn is_large(&self) -> bool {
+        self.draws.len() >= 1024 || self.area >= 1 << 18
     }
 
     /// Draws all of them, and says how many pixels that was.

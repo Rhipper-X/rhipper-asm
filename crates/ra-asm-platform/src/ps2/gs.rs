@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use super::beside::Beside;
 use super::draw::{self, Draw, MEMORY, PAGE, Pages, Queue, Shade, Texels, Vertex, Wrap};
 use super::layout::{self, PSMCT16, PSMCT16S, PSMCT24, PSMT4, PSMT4HH, PSMT4HL, PSMT8, PSMT8H, PSMZ16, PSMZ16S, PSMZ24, bits_of};
 use super::meters;
@@ -138,14 +139,36 @@ struct Texture {
 /// What a decoded texture is told by: `TEX0`, `TEXA`, the lookup table's contents and its extent.
 type Key = [u64; 4];
 
+/// A quick mix of a [`Key`], which is looked up for every primitive.
+#[derive(Default)]
+struct Mix(u64);
+
+impl std::hash::Hasher for Mix {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|byte| self.write_u64(u64::from(*byte)));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(23) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+type Textures = std::collections::HashMap<Key, Box<Texture>, std::hash::BuildHasherDefault<Mix>>;
+
 pub struct Gs {
     memory: Arc<draw::Memory>,
     /// The primitives that wait to be drawn.
     waiting: Queue,
+    /// Those that are being drawn.
+    beside: Beside,
     /// The draws so far, and the one that last wrote to each page.
     now: u64,
     written: Vec<u64>,
-    textures: std::collections::HashMap<Key, Texture>,
+    textures: Textures,
     /// Texels a waiting draw read last.
     spares: Vec<Arc<Vec<AtomicU32>>>,
     /// The texels of all the textures, and what tells one lookup table from another.
@@ -235,9 +258,10 @@ impl Gs {
         Self {
             memory: Arc::new(draw::Memory::new()),
             waiting: Queue::default(),
+            beside: Beside::default(),
             now: 1,
             written: vec![0; MEMORY / 8192],
-            textures: std::collections::HashMap::new(),
+            textures: Textures::default(),
             spares: Vec::new(),
             decoded: 0,
             fields: [None, None],
@@ -305,7 +329,7 @@ impl Gs {
 
     /// The vertical blank: the status register's event, and the field that alternates.
     pub fn vblank(&mut self) {
-        self.flush();
+        self.hand_over();
         self.csr |= CSR_VSINT;
         self.csr ^= CSR_FIELD;
     }
@@ -338,16 +362,65 @@ impl Gs {
         })
     }
 
-    /// Draws what waits.
+    /// Has the memory as it is once everything so far is drawn.
     pub(super) fn flush(&mut self) {
-        if self.waiting.is_empty() {
+        if self.waiting.is_empty() && self.beside.is_done() {
             return;
         }
         let started = profile::start();
-        let drawn = self.waiting.flush(&self.memory);
+        self.beside.settle();
+        let drawn = self.waiting.flush(&self.memory) + self.beside.drawn();
         profile::end(profile::Part::Draw, started);
+        self.count(drawn);
+    }
+
+    /// Has what waits drawn while the console runs on.
+    fn hand_over(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        if self.beside.is_done() && self.waiting.is_small() {
+            self.flush();
+            return;
+        }
+        let started = profile::start();
+        self.beside.give(&mut self.waiting, &self.memory);
+        let drawn = self.beside.drawn();
+        profile::end(profile::Part::Draw, started);
+        self.count(drawn);
+    }
+
+    fn count(&mut self, drawn: u64) {
         self.drawn[1] += drawn;
         meter::add(meters::PIXELS, drawn);
+    }
+
+    /// Has `pages` as they are once everything so far is drawn.
+    fn settle(&mut self, pages: &Pages) {
+        if self.waiting.pending.meets(pages) || self.beside.meets(pages) {
+            self.flush();
+        }
+    }
+
+    /// As [`Self::settle`], for one page.
+    fn settle_page(&mut self, page: usize) {
+        if self.waiting.pending.holds(page) || self.beside.holds(page) {
+            self.flush();
+        }
+    }
+
+    /// The pages the television's picture is read from.
+    fn shown(&self) -> Pages {
+        let mut pages = Pages::default();
+        for circuit in [self.circuit(false), self.circuit(true)].into_iter().flatten() {
+            let lines = circuit.from.1..circuit.from.1 + circuit.size.1;
+            for y in lines.clone().step_by(8).chain(lines.last()) {
+                for x in (circuit.from.0..circuit.from.0 + circuit.size.0 + 63).step_by(64) {
+                    pages.add(layout::place(circuit.format, circuit.base, circuit.stride, x, y).0 % MEMORY / PAGE);
+                }
+            }
+        }
+        pages
     }
 
     /// The picture as a person sees it on the television. An interlaced screen whose fields a
@@ -355,7 +428,7 @@ impl Gs {
     /// the lines of the last two fields, but where something moved between them: there a line of
     /// the older is held to what is between its neighbours of the newer. Called at the blank.
     pub fn screen(&mut self) -> Frame {
-        self.flush();
+        self.settle(&self.shown());
         let started = profile::start();
         let screen = self.picture();
         profile::end(profile::Part::Show, started);
@@ -421,8 +494,7 @@ impl Gs {
             return Frame::new(640, 448);
         }
         let pmode = self.read(PMODE);
-        let background = self.read(BGCOLOR).to_le_bytes();
-        let background = [background[0], background[1], background[2], 0];
+        let background = self.read(BGCOLOR) as u32 & 0xff_ffff;
         let mut frame = Frame::new(width as u32, height as u32);
         draw::share_rows(&mut frame.pixels, width, &|y, line| {
             let rows = circuits.each_ref().map(|circuit| {
@@ -430,25 +502,41 @@ impl Gs {
                 let y = (y + top).checked_sub(c.at.1).filter(|y| *y < c.size.1)?;
                 Some(layout::row(c.format, c.base, c.stride, c.from.1 + y))
             });
-            for (x, pixel) in line.iter_mut().enumerate() {
-                let shown = |n: usize| {
-                    let (c, row) = (circuits[n].as_ref()?, rows[n].as_ref()?);
-                    let x = (x + left).checked_sub(c.at.0).filter(|x| *x < c.size.0)?;
+            // Puts a circuit's part of the row into `line`, each pixel made of its colour and what is
+            // there.
+            let show = |n: usize, line: &mut [u32], mix: &dyn Fn(&mut [u32], &[u32])| {
+                let (Some(c), Some(row)) = (&circuits[n], &rows[n]) else { return };
+                let mask = u32::MAX >> (32 - bits_of(c.format));
+                let mut colours = [0; 1024];
+                let colours = &mut colours[..c.size.0];
+                for (x, colour) in colours.iter_mut().enumerate() {
                     let (at, half) = row.at(c.from.0 + x);
                     let value = self.memory.word(at) >> (8 * (at & 3) + if half { 4 } else { 0 });
-                    Some(draw::widened(value & (u32::MAX >> (32 - bits_of(c.format))), c.format).to_le_bytes())
-                };
-                let under = if pmode & 0x80 != 0 { None } else { shown(1) }.unwrap_or(background);
-                let [r, g, b] = match shown(0) {
-                    None => [under[0], under[1], under[2]],
-                    // Nothing under it: the first circuit as it is.
-                    Some(over) if circuits[1].is_none() && pmode & 0x80 == 0 => [over[0], over[1], over[2]],
-                    Some(over) => {
-                        let alpha = if pmode & 0x20 != 0 { field(pmode, 8, 8) as u32 } else { (u32::from(over[3]) * 2).min(255) };
-                        [0, 1, 2].map(|n| ((u32::from(over[n]) * alpha + u32::from(under[n]) * (255 - alpha)) / 255) as u8)
+                    *colour = draw::widened(value & mask, c.format);
+                }
+                let first = c.at.0 - left;
+                mix(&mut line[first..first + c.size.0], colours);
+            };
+            let whole = |line: &mut [u32], colours: &[u32]| line.copy_from_slice(colours);
+            line.fill(background);
+            if pmode & 0x80 == 0 {
+                show(1, line, &whole);
+            }
+            let fixed = (pmode & 0x20 != 0).then(|| field(pmode, 8, 8) as u32);
+            // Nothing under it, or nothing of that seen: the first circuit as it is.
+            if circuits[1].is_none() && pmode & 0x80 == 0 || fixed == Some(255) {
+                show(0, line, &whole);
+            } else {
+                show(0, line, &|line, colours| {
+                    for (under, over) in line.iter_mut().zip(colours) {
+                        let alpha = fixed.unwrap_or((over >> 24) * 2).min(255);
+                        let part = |shift: u32| ((over >> shift & 0xff) * alpha + (*under >> shift & 0xff) * (255 - alpha)) / 255;
+                        *under = part(0) | part(8) << 8 | part(16) << 16;
                     }
-                };
-                *pixel = u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+                });
+            }
+            for pixel in line {
+                *pixel = (*pixel & 0xff) << 16 | *pixel & 0xff00 | *pixel >> 16 & 0xff;
             }
         });
         frame
@@ -504,9 +592,10 @@ impl Gs {
         }
         let (base, format) = (from as usize * 256, field(tex0, 51, 4) as u32);
         // A table some primitive that waits draws, or a line that may be anywhere.
-        if self.waiting.pending.holds(from as usize / 32) || field(tex0, 55, 1) != 0 {
+        if field(tex0, 55, 1) != 0 {
             self.flush();
         }
+        self.settle_page(from as usize / 32);
         let start = field(tex0, 56, 5) as usize * 16;
         for index in 0..count {
             let entry = if field(tex0, 55, 1) != 0 {
@@ -530,40 +619,48 @@ impl Gs {
             .fold(0xcbf2_9ce4_8422_2325, |mark, entry| (mark ^ u64::from(u32::from_le_bytes(*entry))).wrapping_mul(0x100_0000_01b3));
     }
 
-    /// A word of image data to the transfer in flight: as many pixels as the format puts in it.
+    /// Whole pixels of `BITS` for a transfer, along the rows of its rectangle.
+    fn image_rows<const BITS: usize>(&mut self, transfer: &mut Transfer, bytes: &[u8]) {
+        let total = transfer.columns * transfer.rows;
+        let mask = u32::MAX >> (32 - BITS);
+        let (count, mut n, mut last) = (bytes.len() * 8 / BITS, 0, usize::MAX);
+        while n < count && transfer.at < total {
+            let (column, line) = (transfer.at % transfer.columns, transfer.at / transfer.columns);
+            let row = layout::row(transfer.format, transfer.base, transfer.width, (transfer.y + line) & 0x7ff);
+            let run = (count - n).min(transfer.columns - column);
+            for k in 0..run {
+                let (at, high) = row.at((transfer.x + column + k) & 0x7ff);
+                let page = at % MEMORY / PAGE;
+                if page != last {
+                    self.settle_page(page);
+                    self.written[page] = self.now;
+                    last = page;
+                }
+                let from = (n + k) * BITS;
+                let value = match BITS {
+                    4 | 8 => u32::from(bytes[from / 8]) >> (from & 4),
+                    16 => u32::from(u16::from_le_bytes([bytes[from / 8], bytes[from / 8 + 1]])),
+                    _ => u32::from_le_bytes([bytes[from / 8], bytes[from / 8 + 1], bytes[from / 8 + 2], bytes[from / 8 + 3]]),
+                };
+                let shift = 8 * (at & 3) + if high { 4 } else { 0 };
+                self.memory.set_word(at, (value & mask) << shift, mask << shift);
+            }
+            n += run;
+            transfer.at += run;
+        }
+    }
+
+    /// Image data to the transfer in flight: as many pixels as the format puts in it.
     fn image(&mut self, bytes: &[u8]) {
         let Some(mut transfer) = self.transfer else { return };
         let bits = bits_of(transfer.format);
         let total = transfer.columns * transfer.rows;
         if bits != 24 {
-            // Whole pixels, along the rows of the rectangle.
-            let mask = u32::MAX >> (32 - bits);
-            let (count, mut n, mut last) = (bytes.len() * 8 / bits, 0, usize::MAX);
-            while n < count && transfer.at < total {
-                let (column, line) = (transfer.at % transfer.columns, transfer.at / transfer.columns);
-                let row = layout::row(transfer.format, transfer.base, transfer.width, (transfer.y + line) & 0x7ff);
-                let run = (count - n).min(transfer.columns - column);
-                for k in 0..run {
-                    let (at, high) = row.at((transfer.x + column + k) & 0x7ff);
-                    let page = at % MEMORY / PAGE;
-                    if page != last {
-                        if self.waiting.pending.holds(page) {
-                            self.flush();
-                        }
-                        self.written[page] = self.now;
-                        last = page;
-                    }
-                    let from = (n + k) * bits;
-                    let value = match bits {
-                        4 | 8 => u32::from(bytes[from / 8]) >> (from & 4),
-                        16 => u32::from(u16::from_le_bytes([bytes[from / 8], bytes[from / 8 + 1]])),
-                        _ => u32::from_le_bytes([bytes[from / 8], bytes[from / 8 + 1], bytes[from / 8 + 2], bytes[from / 8 + 3]]),
-                    };
-                    let shift = 8 * (at & 3) + if high { 4 } else { 0 };
-                    self.memory.set_word(at, (value & mask) << shift, mask << shift);
-                }
-                n += run;
-                transfer.at += run;
+            match bits {
+                4 => self.image_rows::<4>(&mut transfer, bytes),
+                8 => self.image_rows::<8>(&mut transfer, bytes),
+                16 => self.image_rows::<16>(&mut transfer, bytes),
+                _ => self.image_rows::<32>(&mut transfer, bytes),
             }
             self.transfer = (transfer.at < total).then_some(transfer);
             return;
@@ -575,9 +672,7 @@ impl Gs {
             let (x, y) = (transfer.x + transfer.at % transfer.columns, transfer.y + transfer.at / transfer.columns);
             let (x, y) = (x & 0x7ff, y & 0x7ff);
             let page = layout::place(transfer.format, transfer.base, transfer.width, x, y).0 % MEMORY / PAGE;
-            if self.waiting.pending.holds(page) {
-                self.flush();
-            }
+            self.settle_page(page);
             let value = bytes[bit / 8..(bit + bits).div_ceil(8)].iter().rev().fold(0, |value, byte| value << 8 | u32::from(*byte));
             self.set_raw(transfer.format, transfer.base, transfer.width, x, y, value >> (bit % 8), 0);
             bit += bits;
@@ -647,6 +742,35 @@ impl Gs {
     pub fn third(&mut self, low: u64, high: u64) {
         std::mem::swap(&mut self.tag, &mut self.third);
         self.gif(low, high);
+        std::mem::swap(&mut self.tag, &mut self.third);
+    }
+
+    /// Quadwords of a GIF path, four words each.
+    pub fn gif_all(&mut self, words: &[u32]) {
+        let mut left = words;
+        while let [a, b, c, d, rest @ ..] = left {
+            if let Some(tag) = self.tag.as_mut().filter(|tag| tag.loops > 0 && tag.format >= 2) {
+                // Nothing but image data for so many.
+                let mut bytes = [0; 1024];
+                let count = (tag.loops as usize).min(left.len() / 4).min(bytes.len() / 16);
+                tag.loops -= count as u32;
+                let (data, rest) = left.split_at(4 * count);
+                for (bytes, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(data) {
+                    *bytes = word.to_le_bytes();
+                }
+                self.image(&bytes[..16 * count]);
+                left = rest;
+                continue;
+            }
+            self.gif(u64::from(*a) | u64::from(*b) << 32, u64::from(*c) | u64::from(*d) << 32);
+            left = rest;
+        }
+    }
+
+    /// Quadwords of the third path, as [`Self::gif_all`].
+    pub fn third_all(&mut self, words: &[u32]) {
+        std::mem::swap(&mut self.tag, &mut self.third);
+        self.gif_all(words);
         std::mem::swap(&mut self.tag, &mut self.third);
     }
 
@@ -905,8 +1029,8 @@ impl Gs {
         if draw.is_empty() {
             return;
         }
-        if self.waiting.turns_away(&draw) {
-            self.flush();
+        if self.waiting.is_large() || self.waiting.turns_away(&draw) {
+            self.hand_over();
         }
         self.now += 1;
         if draw.shade.textured {
@@ -979,7 +1103,11 @@ impl Gs {
         let spares = &mut self.spares;
         let mut blank = || -> Arc<Vec<AtomicU32>> {
             match spares.iter().position(|spare| spare.len() == size && Arc::strong_count(spare) == 1) {
-                Some(n) => spares.swap_remove(n),
+                Some(n) => {
+                    // After whatever the thread that let go of it read.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    spares.swap_remove(n)
+                }
                 None => Arc::new((0..size).map(|_| AtomicU32::new(0)).collect()),
             }
         };
@@ -993,12 +1121,12 @@ impl Gs {
                 }
             }
             self.decoded += across * down * TILE.0 * TILE.1;
-            Texture {
+            Box::new(Texture {
                 texels: Texels { colours: blank(), across: across * TILE.0 },
                 ready: vec![false; across * down],
                 pages,
                 stamp: self.now,
-            }
+            })
         });
         if texture.pages.iter().any(|page| self.written[page] >= texture.stamp) {
             texture.ready.fill(false);
@@ -1029,17 +1157,16 @@ impl Gs {
             }
         }
         if !tiles.is_empty() {
-            if self.waiting.pending.meets(&texture.pages) {
-                self.flush();
-            }
+            self.settle(&texture.pages);
             let started = profile::start();
+            let palette = if indexed { self.palette(tex0) } else { Vec::new() };
             // A few at a time: one alone is done before another thread would have it.
             draw::share(tiles.len().div_ceil(TOGETHER), &|part| {
                 for &(tile_x, tile_y) in tiles.iter().skip(part * TOGETHER).take(TOGETHER) {
                     let across = tile_x * TILE.0..((tile_x + 1) * TILE.0).min(width);
                     for y in tile_y * TILE.1..((tile_y + 1) * TILE.1).min(height) {
                         let row = y * texture.texels.across;
-                        self.decode(tex0, across.clone(), y, &texture.texels.colours[row + across.start..row + across.end]);
+                        self.decode(tex0, &palette, across.clone(), y, &texture.texels.colours[row + across.start..row + across.end]);
                     }
                 }
             });
@@ -1054,21 +1181,13 @@ impl Gs {
         texels
     }
 
-    /// The colours of the texels `across` of the row `y` as the memory has them.
-    fn decode(&self, tex0: u64, across: std::ops::Range<usize>, y: usize, into: &[AtomicU32]) {
-        let (base, stride, format) = (field(tex0, 0, 14) as usize * 256, field(tex0, 14, 6) as usize * 64, field(tex0, 20, 6) as u32);
-        let indexed = matches!(format, PSMT8 | PSMT4 | PSMT8H | PSMT4HL | PSMT4HH);
-        let held = if indexed { field(tex0, 51, 4) as u32 } else { format };
-        let entries = if bits_of(held) == 16 { 512 } else { 256 };
-        let first = field(tex0, 56, 5) as usize * 16;
-        let row = layout::row(format, base, stride, y);
-        let mask = u32::MAX >> (32 - bits_of(format));
-        // A format without alpha takes it from TEXA: one value, or two by the pixel's own bit; and
-        // black may be nothing at all.
+    /// What makes a texel's colour of one held in `format`: a format without alpha takes it from
+    /// `TEXA`, one value, or two by the pixel's own bit; and black may be nothing at all.
+    fn alpha(&self, format: u32) -> impl Fn(u32) -> u32 + use<> {
         let (clear, low, high) =
             (field(self.texa, 15, 1) != 0, (field(self.texa, 0, 8) as u32) << 24, (field(self.texa, 32, 8) as u32) << 24);
-        let (none, bit) = (matches!(held, PSMCT24 | PSMZ24), matches!(held, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S));
-        let whole = |colour: u32| {
+        let (none, bit) = (matches!(format, PSMCT24 | PSMZ24), matches!(format, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S));
+        move |colour| {
             let rgb = colour & 0xff_ffff;
             if bit && colour >> 24 != 0 {
                 rgb | high
@@ -1077,16 +1196,35 @@ impl Gs {
             } else {
                 colour
             }
-        };
+        }
+    }
+
+    /// The colour of each index of a texture through the lookup table.
+    fn palette(&self, tex0: u64) -> Vec<u32> {
+        let held = field(tex0, 51, 4) as u32;
+        let entries = if bits_of(held) == 16 { 512 } else { 256 };
+        let first = field(tex0, 56, 5) as usize * 16;
+        let whole = self.alpha(held);
+        let indices = 1 << bits_of(field(tex0, 20, 6) as u32);
+        (0..indices).map(|index| whole(u32::from_le_bytes(self.clut[(first + index) % entries]))).collect()
+    }
+
+    /// The colours of the texels `across` of the row `y` as the memory has them, by the `palette`
+    /// where the texture has one.
+    fn decode(&self, tex0: u64, palette: &[u32], across: std::ops::Range<usize>, y: usize, into: &[AtomicU32]) {
+        let (base, stride, format) = (field(tex0, 0, 14) as usize * 256, field(tex0, 14, 6) as usize * 64, field(tex0, 20, 6) as u32);
+        let row = layout::row(format, base, stride, y);
+        let mask = u32::MAX >> (32 - bits_of(format));
         let raw = |x: usize| {
             let (at, half) = row.at(x);
             self.memory.word(at) >> (8 * (at & 3) + if half { 4 } else { 0 }) & mask
         };
-        if indexed {
+        if !palette.is_empty() {
             for (x, texel) in across.zip(into) {
-                texel.store(whole(u32::from_le_bytes(self.clut[(first + raw(x) as usize) & (entries - 1)])), Relaxed);
+                texel.store(palette[raw(x) as usize], Relaxed);
             }
         } else {
+            let whole = self.alpha(format);
             for (x, texel) in across.zip(into) {
                 texel.store(whole(draw::widened(raw(x), format)), Relaxed);
             }

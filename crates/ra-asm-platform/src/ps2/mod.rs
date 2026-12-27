@@ -10,6 +10,7 @@
 //!
 //! [`machine`] is the whole console, both processors with their devices, started at its boot ROM.
 
+mod beside;
 pub mod card;
 pub mod cdvd;
 mod draw;
