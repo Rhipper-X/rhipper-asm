@@ -9,10 +9,15 @@
 //!
 //! The host's copy lags behind where something was drawn: [`Renderer::fetch`] brings a part of it
 //! up to date before the console reads it.
+//!
+//! With a `scale`, every batch is drawn once more into a copy of the video memory that is so many
+//! times as large (`gpu/detail.wgsl`), which [`Renderer::picture`] shows a part of. The console
+//! never sees that one.
 
 use std::sync::Arc;
 
-use super::{Plane, Shade, Texture, VRAM_HEIGHT, VRAM_WIDTH};
+use super::{Plane, Shade, Texture, VRAM_HEIGHT, VRAM_WIDTH, Vertex, wide};
+use crate::host::Frame;
 use crate::raster::Rect;
 use crate::vulkan::{Buffer, Commands, Device, Kernel, Use};
 
@@ -43,6 +48,13 @@ const SET_MASK: u32 = 16;
 const CHECK_MASK: u32 = 32;
 const LOAD: u32 = 64;
 const COPY: u32 = 128;
+/// Its corners are before its rows, for the larger copy.
+const TRIANGLE: u32 = 4096;
+const CORNERS: usize = 9;
+
+/// The most pixels of the larger copy across one of the console's, and the largest picture.
+const MOST: usize = 8;
+const PICTURE: usize = 640 * 512;
 
 /// The rows of a shape that has every pixel of its bounds.
 const WHOLE: u32 = u32::MAX;
@@ -155,9 +167,20 @@ pub(super) struct Primitive<'a> {
     pub(super) set_mask: bool,
     pub(super) check_mask: bool,
     pub(super) window: [u32; 4],
+    /// A triangle's corners, and the drawing area its rows were cut to.
+    pub(super) corners: Option<[Vertex; 3]>,
+    pub(super) area: Rect,
 }
 
 impl Primitive<'_> {
+    /// The part of the drawing area a triangle's corners span.
+    fn span(&self, corners: &[Vertex; 3]) -> Rect {
+        let ([a, b, c], area) = (corners, self.area);
+        let least = |of: fn(&Vertex) -> i32| of(a).min(of(b)).min(of(c));
+        let most = |of: fn(&Vertex) -> i32| of(a).max(of(b)).max(of(c));
+        Rect::new(least(|v| v.x), least(|v| v.y), most(|v| v.x), most(|v| v.y)).intersect(area)
+    }
+
     pub(super) fn bounds(&self) -> Rect {
         let first = Rect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         self.rows
@@ -179,13 +202,81 @@ impl Primitive<'_> {
     }
 
     /// Where in the memory the primitive's texels may be.
-    fn texels(&self, texture: &Texture) -> impl Iterator<Item = Rect> {
+    fn texels(&self, texture: &Texture) -> impl Iterator<Item = Rect> + use<> {
+        self.texels_in(texture, [self.reach(&self.uv[0]), self.reach(&self.uv[1])])
+    }
+
+    /// As [`Self::texels`], for all between a triangle's corners.
+    fn texels_between(&self, texture: &Texture, corners: &[Vertex; 3]) -> impl Iterator<Item = Rect> + use<> {
+        let reach = |n: usize| {
+            let [a, b, c] = corners.map(|v| v.uv[n]);
+            (a.min(b).min(c), a.max(b).max(c))
+        };
+        self.texels_in(texture, [reach(0), reach(1)])
+    }
+
+    fn texels_in(&self, texture: &Texture, reach: [(i32, i32); 2]) -> impl Iterator<Item = Rect> + use<> {
         let windowed = self.window[0] | self.window[1] != 0;
-        let [(left, right), (top, bottom)] = if windowed { [(0, 255); 2] } else { [self.reach(&self.uv[0]), self.reach(&self.uv[1])] };
+        let [(left, right), (top, bottom)] = if windowed { [(0, 255); 2] } else { reach };
         let shift = 2u32.saturating_sub(texture.depth);
         let (left, right) = (left >> shift, right >> shift);
         wrapped(texture.page.0 as i32 + left, texture.page.1 as i32 + top, right - left + 1, bottom - top + 1)
     }
+}
+
+/// The first column and the one after the last that a triangle has anything of between two rows,
+/// edges and all: what the larger copy may draw there.
+fn band(corners: &[(i32, i32); 3], top: i32, bottom: i32) -> (i32, i32) {
+    let (mut low, mut high) = (f64::MAX, f64::MIN);
+    let mut meet = |x: f64| (low, high) = (low.min(x), high.max(x));
+    for (n, &a) in corners.iter().enumerate() {
+        let b = corners[(n + 1) % 3];
+        if (top..=bottom).contains(&a.1) {
+            meet(f64::from(a.0));
+        }
+        for row in [top, bottom] {
+            if (a.1 < row) != (b.1 < row) {
+                meet(f64::from(a.0) + f64::from(b.0 - a.0) * f64::from(row - a.1) / f64::from(b.1 - a.1));
+            }
+        }
+    }
+    if low > high { (0, 0) } else { (low.floor() as i32, high.ceil() as i32 + 1) }
+}
+
+/// The larger copy of the video memory, and what draws it.
+struct Detail {
+    scale: usize,
+    draw: Kernel,
+    memory: Buffer,
+    download: Buffer,
+    /// The last picture, where in the video memory it is, and what was drawn since.
+    shown: Frame,
+    of: Option<[usize; 4]>,
+    since: Blocks,
+}
+
+impl Detail {
+    fn new(device: &Arc<Device>, scale: usize) -> Result<Self, String> {
+        let area = scale * scale;
+        Ok(Self {
+            scale,
+            draw: Kernel::new(device, include_bytes!(concat!(env!("OUT_DIR"), "/detail.spv")), 7)?,
+            memory: Buffer::new(device, MEMORY * area, Use::Shaders)?,
+            download: Buffer::new(device, 2 * PICTURE * area, Use::Download)?,
+            shown: Frame::default(),
+            of: None,
+            since: Blocks::default(),
+        })
+    }
+}
+
+/// What a submission brings back for the host.
+enum Wanted<'a> {
+    Nothing,
+    /// The rows of blocks of the video memory.
+    Blocks(&'a Blocks),
+    /// Parts of the larger copy: where from, where to, how many bytes.
+    Picture(&'a [(usize, usize, usize)]),
 }
 
 /// A submission's data.
@@ -248,6 +339,7 @@ pub(super) struct Renderer {
     memory: Buffer,
     data: Buffer,
     download: Buffer,
+    detail: Option<Detail>,
     device: Arc<Device>,
     work: Work,
     batch: Batch,
@@ -265,9 +357,13 @@ fn sound<T>(result: Result<T, String>) -> T {
 }
 
 impl Renderer {
-    /// A renderer whose video memory starts as `vram`.
-    pub(super) fn new(vram: &[u16]) -> Result<Self, String> {
+    /// A renderer whose video memory starts as `vram`, and that draws a copy `scale` times as large
+    /// as well when that is more than one: an even number, up to [`MOST`].
+    pub(super) fn new(vram: &[u16], scale: usize) -> Result<Self, String> {
         let device = Device::open()?;
+        // A row of a picture starts at a whole word when the scale is even.
+        let scale = scale.min(MOST) & !1;
+        let detail = if scale > 1 { Some(Detail::new(&device, scale)?) } else { None };
         let slot = || Ok::<_, String>(Slot { commands: Commands::new(&device)?, upload: Buffer::new(&device, ROOM, Use::Upload)? });
         let mut renderer = Self {
             slots: (0..SLOTS).map(|_| slot()).collect::<Result<_, _>>()?,
@@ -276,6 +372,7 @@ impl Renderer {
             memory: Buffer::new(&device, MEMORY, Use::Shaders)?,
             data: Buffer::new(&device, ROOM, Use::Shaders)?,
             download: Buffer::new(&device, MEMORY, Use::Download)?,
+            detail,
             device,
             work: Work::default(),
             batch: Batch::default(),
@@ -298,7 +395,10 @@ impl Renderer {
     /// own order gets right: `Err` with the parts of the memory the software renderer needs.
     pub(super) fn draw(&mut self, primitive: &Primitive, palette: &[u16; 256]) -> Result<(), Blocks> {
         let (shade, mode) = (primitive.shade, primitive.mode);
-        let bounds = primitive.bounds();
+        let covered = primitive.bounds();
+        // The larger copy has pixels of a triangle the console has none of.
+        let corners = primitive.corners.as_ref().filter(|_| self.detail.is_some());
+        let bounds = corners.map_or(covered, |corners| primitive.span(corners));
         if bounds.is_empty() {
             return Ok(());
         }
@@ -317,12 +417,17 @@ impl Renderer {
         .fold(((mode >> 5) & 3) << 8 | texture.depth << 10, |all, (on, flag)| if *on { all | flag } else { all });
         if shade.textured {
             // A word is written whole, so a texel beside a pixel is in its way as well.
-            let words = Rect::new(bounds.left & !1, bounds.top, (bounds.right + 1) & !1, bounds.bottom);
-            let overlaps = primitive.texels(&texture).any(|part| !part.intersect(words).is_empty());
-            reads = Blocks::of(primitive.texels(&texture));
-            if overlaps {
-                reads.add(bounds);
-                return Err(reads);
+            if !covered.is_empty() {
+                let words = Rect::new(covered.left & !1, covered.top, (covered.right + 1) & !1, covered.bottom);
+                let overlaps = primitive.texels(&texture).any(|part| !part.intersect(words).is_empty());
+                reads = Blocks::of(primitive.texels(&texture));
+                if overlaps {
+                    reads.add(covered);
+                    return Err(reads);
+                }
+            }
+            if let Some(corners) = corners {
+                reads.join(&Blocks::of(primitive.texels_between(&texture, corners)));
             }
         }
         self.make_room(&reads, &Blocks::of([bounds]));
@@ -346,6 +451,14 @@ impl Renderer {
         shape.v = [v.at, v.dx, v.dy];
         shape.rows = WHOLE;
         if !primitive.whole {
+            if let Some(corners) = corners {
+                shape.flags |= TRIANGLE;
+                for v in corners {
+                    let place = v.x as u32 & 0xffff | (v.y as u32) << 16;
+                    let rgb = v.rgb[0] as u32 | (v.rgb[1] as u32) << 8 | (v.rgb[2] as u32) << 16;
+                    self.work.rows.extend([place, rgb, v.uv[0] as u32 | (v.uv[1] as u32) << 8]);
+                }
+            }
             let first = self.work.rows.len();
             self.work.rows.resize(first + (bounds.bottom - bounds.top) as usize, 0);
             for &(y, from, to) in primitive.rows {
@@ -353,7 +466,7 @@ impl Renderer {
             }
             shape.rows = first as u32;
         }
-        self.newer.add(bounds);
+        self.newer.add(covered);
         self.add(shape);
         Ok(())
     }
@@ -465,7 +578,7 @@ impl Renderer {
         // One that has nothing to do need not wait for the blank.
         let submitted = enough || self.work.shapes.len() >= WORTH && self.slots[self.at].commands.is_done();
         if submitted {
-            self.submit(None);
+            self.submit(&Wanted::Nothing);
         }
         self.batch.reads.join(reads);
         self.batch.writes.join(writes);
@@ -476,9 +589,19 @@ impl Renderer {
     fn add(&mut self, shape: Shape) {
         let number = self.work.shapes.len() as u32;
         let [left, top, right, bottom] = shape.bounds;
+        if let Some(detail) = &mut self.detail {
+            detail.since.add(Rect::new(left, top, right, bottom));
+        }
+        let corners = (shape.flags & TRIANGLE != 0).then(|| {
+            let words = &self.work.rows[shape.rows as usize - CORNERS..];
+            [0, 3, 6].map(|n| (i32::from(words[n] as i16), words[n] as i32 >> 16))
+        });
         for row in top >> TILE..=(bottom - 1) >> TILE {
             let (mut from, mut to) = (left, right);
-            if shape.rows != WHOLE {
+            if let Some(corners) = &corners {
+                let (low, high) = band(corners, (row << TILE).max(top), ((row + 1) << TILE).min(bottom));
+                (from, to) = (low.max(left), high.min(right));
+            } else if shape.rows != WHOLE {
                 let part = (row << TILE).max(top) - top..((row + 1) << TILE).min(bottom) - top;
                 let rows = &self.work.rows[shape.rows as usize + part.start as usize..shape.rows as usize + part.end as usize];
                 let held = rows.iter().filter(|row| **row != 0);
@@ -531,7 +654,7 @@ impl Renderer {
             return;
         }
         let wanted = Blocks(std::array::from_fn(|n| self.newer.0[n] & blocks.0[n]));
-        self.submit(Some(&wanted));
+        self.submit(&Wanted::Blocks(&wanted));
         sound(self.slots[self.at].commands.wait());
         for (row, columns) in wanted.0.iter().enumerate().filter(|(_, columns)| **columns != 0) {
             for y in 8 * row..8 * row + 8 {
@@ -552,15 +675,56 @@ impl Renderer {
         self.fetch(&Blocks([u32::MAX; VRAM_HEIGHT / 8]), vram);
     }
 
-    /// Gives all there is, and has the rows of blocks `wanted` copied for the host after it.
-    fn submit(&mut self, wanted: Option<&Blocks>) {
+    /// What [`Self::picture`] had last.
+    pub(super) fn shown(&self) -> Option<&Frame> {
+        self.detail.as_ref().map(|detail| &detail.shown)
+    }
+
+    /// Has [`Self::shown`] be the part of the video memory at `x`, `y`, which may go round its edges,
+    /// as the larger copy has it: whether there is one.
+    pub(super) fn picture(&mut self, (x, y): (usize, usize), (width, height): (usize, usize)) -> bool {
+        let Some(scale) = self.detail.as_ref().map(|detail| detail.scale) else { return false };
+        let (across, down, stride) = (width * scale, height * scale, ROW * scale);
+        if width * height > PICTURE || width > VRAM_WIDTH || height > VRAM_HEIGHT {
+            return false;
+        }
+        // A program shows most of its pictures more than once.
+        let of = Some([x, y, width, height]);
+        let there = Blocks::of(wrapped(x as i32, y as i32, width as i32, height as i32));
+        if self.detail.as_ref().is_some_and(|detail| detail.of == of && !detail.since.meets(&there)) {
+            return true;
+        }
+        let mut parts = Vec::with_capacity(2 * down);
+        for row in 0..down {
+            let from = (y * scale + row) % (VRAM_HEIGHT * scale) * stride;
+            let first = across.min((VRAM_WIDTH - x) * scale);
+            parts.push((from + 2 * x * scale, 2 * row * across, 2 * first));
+            if first < across {
+                parts.push((from, 2 * (row * across + first), 2 * (across - first)));
+            }
+        }
+        self.submit(&Wanted::Picture(&parts));
+        sound(self.slots[self.at].commands.wait());
+        let Some(detail) = &mut self.detail else { return false };
+        (detail.of, detail.since) = (of, Blocks::default());
+        (detail.shown.width, detail.shown.height) = (across as u32, down as u32);
+        detail.shown.pixels.resize(across * down, 0);
+        let words = detail.download.words(0, across * down / 2);
+        for (pair, word) in detail.shown.pixels.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+            *pair = [wide(*word as u16), wide((word >> 16) as u16)];
+        }
+        true
+    }
+
+    /// Gives all there is, and has what is `wanted` copied for the host after it.
+    fn submit(&mut self, wanted: &Wanted) {
         self.close();
         sound(self.try_submit(wanted));
         self.work.clear();
         self.palette = None;
     }
 
-    fn try_submit(&mut self, wanted: Option<&Blocks>) -> Result<(), String> {
+    fn try_submit(&mut self, wanted: &Wanted) -> Result<(), String> {
         self.at = (self.at + 1) % SLOTS;
         let Slot { commands, upload } = &mut self.slots[self.at];
         commands.begin()?;
@@ -586,15 +750,34 @@ impl Renderer {
         commands.copy(upload, &self.data, &[(0, 0, end)]);
         let part = |n: usize| (&self.data, parts[n].0, parts[n].1);
         let set = commands.bind(&self.draw, &[(&self.memory, 0, MEMORY), part(0), part(1), part(2), part(3), part(4)])?;
+        let detail = match &self.detail {
+            Some(detail) => {
+                let large = (&detail.memory, 0, detail.memory.size);
+                let parts = [(&self.memory, 0, MEMORY), part(0), part(1), part(2), part(3), part(4), large];
+                Some((detail, commands.bind(&detail.draw, &parts)?))
+            }
+            None => None,
+        };
         for (first, count) in &work.batches {
             commands.barrier();
             commands.run(&self.draw, set, *first, *count);
+            // What this one reads of the video memory nothing of the batch writes.
+            if let Some((detail, set)) = detail {
+                commands.run_times(&detail.draw, set, *first, *count, (detail.scale * detail.scale) as u32);
+            }
         }
-        if let Some(wanted) = wanted {
-            commands.barrier();
-            let copies: Vec<_> =
-                wanted.0.iter().enumerate().filter(|(_, row)| **row != 0).map(|(n, _)| (n * 8 * ROW, n * 8 * ROW, 8 * ROW)).collect();
-            commands.copy(&self.memory, &self.download, &copies);
+        match (wanted, &self.detail) {
+            (Wanted::Blocks(blocks), _) => {
+                commands.barrier();
+                let rows = blocks.0.iter().enumerate().filter(|(_, row)| **row != 0);
+                let copies: Vec<_> = rows.map(|(n, _)| (n * 8 * ROW, n * 8 * ROW, 8 * ROW)).collect();
+                commands.copy(&self.memory, &self.download, &copies);
+            }
+            (Wanted::Picture(parts), Some(detail)) => {
+                commands.barrier();
+                commands.copy(&detail.memory, &detail.download, parts);
+            }
+            _ => {}
         }
         commands.give()
     }
@@ -616,6 +799,15 @@ mod tests {
     fn a_rectangle_past_the_edges_goes_round() {
         let parts: Vec<Rect> = wrapped(1020, 510, 8, 4).collect();
         assert_eq!(parts, [Rect::new(1020, 510, 1024, 512), Rect::new(0, 510, 4, 512), Rect::new(1020, 0, 1024, 2), Rect::new(0, 0, 4, 2)]);
+    }
+
+    #[test]
+    fn a_band_of_a_triangle_is_as_wide_as_its_edges_are_there() {
+        let corners = [(0, 0), (100, 0), (0, 100)];
+        assert_eq!(band(&corners, 0, 8), (0, 101));
+        assert_eq!(band(&corners, 48, 56), (0, 53));
+        assert_eq!(band(&corners, 96, 100), (0, 5));
+        assert_eq!(band(&corners, 104, 112), (0, 0));
     }
 
     #[test]

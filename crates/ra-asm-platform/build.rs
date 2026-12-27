@@ -2,15 +2,24 @@
 
 use std::path::Path;
 
-const SHADERS: [&str; 3] = ["ps2/gpu/draw", "ps2/gpu/patch", "psx/gpu/pixels"];
+/// The shaders, each with what goes before it.
+const SHADERS: [(&str, Option<&str>); 4] = [
+    ("ps2/gpu/draw", None),
+    ("ps2/gpu/patch", None),
+    ("psx/gpu/pixels", Some("psx/gpu/shapes")),
+    ("psx/gpu/detail", Some("psx/gpu/shapes")),
+];
 
 fn main() {
     let out = std::env::var("OUT_DIR").expect("cargo names the folder");
-    for shader in SHADERS {
-        let path = format!("src/{shader}.wgsl");
-        println!("cargo::rerun-if-changed={path}");
-        let source = std::fs::read_to_string(&path).expect("the shader is there");
-        let words = compile(&source).unwrap_or_else(|why| panic!("{path}: {why}"));
+    for (shader, before) in SHADERS {
+        let read = |shader: &str| {
+            let path = format!("src/{shader}.wgsl");
+            println!("cargo::rerun-if-changed={path}");
+            std::fs::read_to_string(&path).expect("the shader is there")
+        };
+        let source = before.map(read).unwrap_or_default() + &read(shader);
+        let words = compile(&source).unwrap_or_else(|why| panic!("{shader}: {why}"));
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let name = Path::new(shader).file_name().expect("a name").to_string_lossy().into_owned();
         std::fs::write(Path::new(&out).join(name + ".spv"), bytes).expect("the folder can be written to");

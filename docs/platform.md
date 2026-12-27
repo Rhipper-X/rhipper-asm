@@ -94,6 +94,13 @@ the GPU's own integer arithmetic, so its pixels are the software renderer's, bit
 dithering, the four blends and the mask bit. The rows a shape covers, which its time is counted by,
 are still found on the processor, and a shape that reads what it draws over is drawn there.
 
+`PSX_SCALE` (2, 4, 6 or 8; 4 in a window, and 1 for the console's own) has it draw every shape once
+more into a copy of the video memory that many times as large, which is what is shown
+(`psx/gpu/detail.wgsl`): a triangle's edges, colours and texels are worked out for each of the finer
+pixels, and what was drawn and is then copied or used as a sixteen-bit texture keeps its detail.
+Lines, rectangles and loaded images are the console's pixels, larger, and a 24-bit picture is shown
+as it is. The console only ever reads its own video memory, which the scale does not change.
+
 **PlayStation 2 (`ps2`).** The EE's side: the interrupt controller, the timers, the serial port,
 the GIF with its DMA channel (normal and chained), the graphics synthesizer (the GIF's three packet
 forms, the general registers, points, lines, strips, fans and sprites, shading, texturing with the

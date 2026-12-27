@@ -312,6 +312,9 @@ pub struct Psx {
 
 /// The environment variable that says who draws: `vulkan` or `software`.
 pub const RENDERER: &str = "PSX_RENDERER";
+/// The one that says how many pixels a picture drawn by `vulkan` has for each of the console's
+/// across and down: 1, 2, 4, 6 or 8.
+pub const SCALE: &str = "PSX_SCALE";
 
 impl Psx {
     pub fn new(host: Host) -> Self {
@@ -322,7 +325,8 @@ impl Psx {
         // The host's graphics processor draws where `PSX_RENDERER` is `vulkan`, which a port with a
         // window sets; the software renderer does otherwise, and where there is none that can.
         if std::env::var_os(RENDERER).is_some_and(|name| name == "vulkan") {
-            match gpu.accelerate() {
+            let scale = std::env::var(SCALE).ok().and_then(|scale| scale.trim().parse().ok()).unwrap_or(1);
+            match gpu.accelerate(scale) {
                 Ok(name) => println!("drawn by {name}"),
                 Err(why) => eprintln!("drawn in software: {why}"),
             }

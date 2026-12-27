@@ -352,12 +352,17 @@ impl Commands {
 
     /// Has `kernel` run `count` groups, numbered from `first`.
     pub(crate) fn run(&mut self, kernel: &Kernel, set: vk::DescriptorSet, first: u32, count: u32) {
+        self.run_times(kernel, set, first, count, 1);
+    }
+
+    /// As [`Self::run`], each group `times` over, which its second number tells apart.
+    pub(crate) fn run_times(&mut self, kernel: &Kernel, set: vk::DescriptorSet, first: u32, count: u32, times: u32) {
         // SAFETY: the command buffer is being written, and the kernel takes a first group.
         unsafe {
             let raw = &self.device.raw;
             raw.cmd_bind_pipeline(self.raw, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
             raw.cmd_bind_descriptor_sets(self.raw, vk::PipelineBindPoint::COMPUTE, kernel.layout, 0, &[set], &[]);
-            raw.cmd_dispatch_base(self.raw, first, 0, 0, count, 1, 1);
+            raw.cmd_dispatch_base(self.raw, first, 0, 0, count, times, 1);
         }
     }
 

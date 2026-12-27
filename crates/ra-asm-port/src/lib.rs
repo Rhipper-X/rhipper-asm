@@ -327,6 +327,10 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var(ra_asm_platform::psx::RENDERER, "vulkan") };
     }
+    if !headless && std::env::var_os(ra_asm_platform::psx::SCALE).is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(ra_asm_platform::psx::SCALE, "4") };
+    }
     if arguments.entries.is_some() || arguments.stats {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var("RA_RUN_STATS", "1") };

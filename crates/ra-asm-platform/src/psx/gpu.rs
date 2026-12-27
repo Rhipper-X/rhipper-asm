@@ -9,6 +9,8 @@
 #[path = "gpu/renderer.rs"]
 mod renderer;
 
+use std::borrow::Cow;
+
 use self::renderer::{Blocks, Primitive, Renderer};
 use super::meters;
 use crate::host::Frame;
@@ -152,6 +154,14 @@ impl Texture {
             _ => at(u),
         }
     }
+}
+
+/// A pixel of the video memory as a picture has it.
+#[inline(always)]
+fn wide(pixel: u16) -> u32 {
+    let eight = |five: u32| five << 3 | five >> 2;
+    let pixel = u32::from(pixel);
+    eight(pixel & 0x1f) << 16 | eight(pixel >> 5 & 0x1f) << 8 | eight(pixel >> 10 & 0x1f)
 }
 
 /// What a pixel of a primitive stores, but for the mask bit the drawing sets: the texel or the
@@ -339,14 +349,16 @@ impl Gpu {
         }
     }
 
-    /// Has the host's graphics processor draw from here on, and says which that is.
+    /// Has the host's graphics processor draw from here on, and says which that is. With a `scale`
+    /// of 2, 4, 6 or 8 the pictures have so many pixels for each of the console's across and down;
+    /// what the console reads of its video memory stays its own.
     ///
     /// # Errors
     ///
     /// Why there is none that can: the software renderer goes on.
-    pub fn accelerate(&mut self) -> Result<String, String> {
+    pub fn accelerate(&mut self, scale: usize) -> Result<String, String> {
         self.fetch(None);
-        let host = Renderer::new(&self.vram)?;
+        let host = Renderer::new(&self.vram, scale)?;
         let name = host.name().to_string();
         self.host = Some(Box::new(host));
         Ok(name)
@@ -870,7 +882,7 @@ impl Gpu {
             let ends = [(drawn.top, drawn.left, drawn.right), (drawn.bottom - 1, drawn.left, drawn.right)];
             let uv = [plane(first_u, step_u, 0), plane(corner.uv[1], 0, step_v)];
             let pixels = (drawn.right - drawn.left) as u64 * (drawn.bottom - drawn.top) as u64;
-            if self.on_host(&ends, true, corner.rgb.map(|c| plane(c, 0, 0)), uv, shade, pixels, |gpu| gpu.rectangle(command, w)) {
+            if self.on_host(&ends, None, true, corner.rgb.map(|c| plane(c, 0, 0)), uv, shade, pixels, |gpu| gpu.rectangle(command, w)) {
                 return;
             }
         }
@@ -904,7 +916,8 @@ impl Gpu {
             });
             let flat = v[0].rgb.map(|c| Plane { origin: p[core], at: (c as u32) << 24, dx: 0, dy: 0 });
             let rgb = if shade.shaded { rgb } else { flat };
-            self.on_host(&rows, false, rgb, uv, shade, pixels, |gpu| gpu.draw_triangle(v, shade));
+            let corners = v.map(|corner| Vertex { rgb: if shade.shaded { corner.rgb } else { v[0].rgb }, ..corner });
+            self.on_host(&rows, Some(corners), false, rgb, uv, shade, pixels, |gpu| gpu.draw_triangle(v, shade));
             return;
         }
         raster::rows(p, self.area, |y, from, to| self.row(y, from..to, &rgb, &uv, v[0].rgb, shade));
@@ -916,6 +929,7 @@ impl Gpu {
     fn on_host(
         &mut self,
         rows: &[(i32, i32, i32)],
+        corners: Option<[Vertex; 3]>,
         whole: bool,
         rgb: [Plane; 3],
         uv: [Plane; 2],
@@ -925,7 +939,7 @@ impl Gpu {
     ) -> bool {
         let Some(host) = &mut self.host else { return false };
         let (mode, set_mask, check_mask, window) = (self.mode, self.set_mask, self.check_mask, self.window);
-        let primitive = Primitive { rows, whole, rgb, uv, shade, mode, set_mask, check_mask, window };
+        let primitive = Primitive { rows, whole, rgb, uv, shade, mode, set_mask, check_mask, window, corners, area: self.area };
         match host.draw(&primitive, &self.palette) {
             Ok(()) => self.drawn += pixels,
             Err(needed) => {
@@ -1064,7 +1078,7 @@ impl Gpu {
                 }
             }
             let none = Plane { origin, at: 0, dx: 0, dy: 0 };
-            self.on_host(&rows, false, planes, [none; 2], shade, pixels.len() as u64, |_| {});
+            self.on_host(&rows, None, false, planes, [none; 2], shade, pixels.len() as u64, |_| {});
             return;
         }
         for (x, y, rgb) in pixels {
@@ -1098,8 +1112,7 @@ impl Gpu {
     /// program keeps its textures and what it drew off the screen.
     pub fn video_memory(&mut self) -> Frame {
         self.fetch(None);
-        let wide = |five: u16| u32::from((five << 3) | (five >> 2));
-        let pixels = self.vram.iter().map(|p| wide(p & 0x1f) << 16 | wide((p >> 5) & 0x1f) << 8 | wide((p >> 10) & 0x1f)).collect();
+        let pixels = self.vram.iter().map(|&pixel| wide(pixel)).collect();
         Frame { width: VRAM_WIDTH as u32, height: VRAM_HEIGHT as u32, pixels }
     }
 
@@ -1129,14 +1142,23 @@ impl Gpu {
     /// The picture the television shows: the part of the video memory the display starts at, in
     /// fifteen or twenty-four bits; black while the display is off. At 480 interlaced lines the
     /// video memory holds the two fields' lines by turns, so its rows in order are the fields woven.
-    pub fn frame(&mut self) -> Frame {
+    pub fn frame(&mut self) -> Cow<'_, Frame> {
         let (width, height) = self.resolution();
         let mut frame = Frame::new(width, height);
         if self.host.is_some() {
             meter::add(meters::THERE, 1);
         }
         if self.display_off {
-            return frame;
+            return Cow::Owned(frame);
+        }
+        // Three bytes to a pixel are nothing the GPU drew, and have no detail.
+        if self.display_mode & 0x10 == 0 {
+            self.give_load();
+            let start = (usize::from(self.display_start.0 as u16), usize::from(self.display_start.1 as u16));
+            let size = (width as usize, height as usize);
+            if self.host.as_mut().is_some_and(|host| host.picture(start, size)) {
+                return self.host.as_ref().and_then(|host| host.shown()).map_or(Cow::Owned(frame), Cow::Borrowed);
+            }
         }
         if self.host.is_some() {
             let words = if self.display_mode & 0x10 != 0 { width * 3 / 2 + 1 } else { width };
@@ -1144,7 +1166,6 @@ impl Gpu {
             self.fetch(Some(&Blocks::of(renderer::wrapped(x, y, words as i32, height.min(VRAM_HEIGHT as u32) as i32))));
         }
         let (x0, y0) = (self.display_start.0 as usize, self.display_start.1 as usize);
-        let wide = |five: u16| u32::from((five << 3) | (five >> 2));
         for y in 0..height as usize {
             let row = ((y0 + y) & 0x1ff) * VRAM_WIDTH;
             for x in 0..width as usize {
@@ -1156,12 +1177,11 @@ impl Gpu {
                     };
                     byte(x * 3) << 16 | byte(x * 3 + 1) << 8 | byte(x * 3 + 2)
                 } else {
-                    let pixel = self.vram[row + ((x0 + x) & 0x3ff)];
-                    wide(pixel & 0x1f) << 16 | wide((pixel >> 5) & 0x1f) << 8 | wide((pixel >> 10) & 0x1f)
+                    wide(self.vram[row + ((x0 + x) & 0x3ff)])
                 };
             }
         }
-        frame
+        Cow::Owned(frame)
     }
 }
 
@@ -1200,8 +1220,63 @@ mod tests {
     /// processor draws: every pixel, every word read back and the time taken are the same.
     #[test]
     fn the_graphics_processor_draws_the_same_pixels() {
+        the_same_pixels(1);
+    }
+
+    /// Nor does the larger copy change any.
+    #[test]
+    fn a_scale_leaves_the_consoles_pixels_as_they_are() {
+        the_same_pixels(2);
+    }
+
+    /// At four times the size: what has no edges but the pixels' own is each of its pixels as a
+    /// block, a triangle's edge is finer, and a texture as large as the pixels is not blurred.
+    #[test]
+    fn a_scale_draws_finer_triangles_and_the_same_pixels_else() {
         let (mut soft, mut hard) = (gpu(), gpu());
-        if let Err(why) = hard.accelerate() {
+        if let Err(why) = hard.accelerate(4) {
+            eprintln!("not compared: {why}");
+            return;
+        }
+        let mut both = |words: &[u32]| {
+            for &word in words {
+                soft.gp0(word);
+                hard.gp0(word);
+            }
+            (soft.frame().into_owned(), hard.frame().into_owned())
+        };
+        let blocks = |small: &Frame, large: &Frame| {
+            assert_eq!((large.width, large.height), (4 * small.width, 4 * small.height));
+            (0..large.pixels.len()).all(|n| {
+                let (x, y) = (n % large.width as usize, n / large.width as usize);
+                large.pixels[n] == small.pixels[y / 4 * small.width as usize + x / 4]
+            })
+        };
+        // An image of 16 by 16 beside the picture, a fill, and the image as a rectangle, flipped
+        // and not, in a triangle pair, and copied; a line.
+        let mut image = vec![0xe300_0000, 0xe400_0000 | 1023 | 511 << 10, 0xa000_0000, 640, 16 | 16 << 16];
+        image.extend((0..128u32).map(|n| (n * 0x0123_0457) | 0x0421_0421));
+        both(&image);
+        both(&[0x0220_4060, 0, 64 | 32 << 16]);
+        both(&[0xe100_0000 | 0x10a, 0x6500_0000, 8 | 8 << 16, 0, 16 | 16 << 16]);
+        both(&[0xe100_0000 | 0x310a, 0x6500_0000, 40 | 8 << 16, 15, 16 | 16 << 16]);
+        both(&[0x8000_0000, 640, 72 | 8 << 16, 16 | 16 << 16]);
+        let (small, large) = both(&[0x4080_ff20, 100 | 10 << 16, 140 | 33 << 16]);
+        assert!(blocks(&small, &large));
+        let page = 0x10a << 16;
+        let quad = [0x2d00_0000, 8 | 40 << 16, 0, 24 | 40 << 16, page | 16, 8 | 56 << 16, 16 << 8, 24 | 56 << 16, 16 << 8 | 16];
+        let (small, large) = both(&quad);
+        assert!(blocks(&small, &large), "a quad as large as its texture");
+        let (small, large) = both(&[0x2000_00ff, 100 | 100 << 16, 140 | 100 << 16, 100 | 130 << 16]);
+        let red = |frame: &Frame| frame.pixels.iter().filter(|pixel| **pixel == 0x00ff_0000).count();
+        // Half of 40 by 30, and of 160 by 120, with the pixels its edge goes through.
+        assert!((600..640).contains(&red(&small)) && (9600..9760).contains(&red(&large)), "{} and {}", red(&small), red(&large));
+        assert!(!blocks(&small, &large));
+    }
+
+    fn the_same_pixels(scale: usize) {
+        let (mut soft, mut hard) = (gpu(), gpu());
+        if let Err(why) = hard.accelerate(scale) {
             eprintln!("not compared: {why}");
             return;
         }
@@ -1282,7 +1357,8 @@ mod tests {
                 soft.gp0(word);
                 hard.gp0(word);
                 if n == look && round % 4 == 0 {
-                    assert!(soft.frame().pixels == hard.frame().pixels, "the picture of round {round}");
+                    let (soft, hard) = (soft.frame(), hard.frame());
+                    assert!(scale > 1 || soft.pixels == hard.pixels, "the picture of round {round}");
                 }
             }
             assert_eq!((soft.busy, soft.queued), (hard.busy, hard.queued), "the time of round {round}");
