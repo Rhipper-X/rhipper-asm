@@ -4,6 +4,7 @@
 //! Rhipper Agent's.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cover;
 mod engine;
 mod fonts;
 mod log;
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui};
 
 use crate::engine::{From, Job, State};
-use crate::settings::Settings;
+use crate::settings::{SCALES, Settings};
 use crate::title::{Function, Kind, Port, Title};
 
 /// The frames a preview runs: enough for a program to draw its first picture.
@@ -55,6 +56,7 @@ enum Answer {
     Title(Result<Title, String>),
     Functions(Result<Vec<Function>, String>),
     Code(String, Result<String, String>),
+    Cover(Option<egui::ColorImage>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +96,8 @@ struct App {
     title: Late<Title>,
     functions: Late<Vec<Function>>,
     picture: Option<egui::TextureHandle>,
+    /// The cover of a disc's box.
+    cover: Late<egui::TextureHandle>,
     preview: Option<Preview>,
     /// The function shown at the right, by address, and its code.
     code: Option<(String, Late<String>)>,
@@ -106,6 +110,8 @@ struct App {
     engine_lines: bool,
     /// Whether the open title has a recompiled program that is current.
     built: bool,
+    /// Whether that program was made before there was a resolution to choose.
+    fixed_scale: bool,
     /// What the page says of the open title's runs of its port: how much of the last was compiled.
     runs: Option<String>,
     /// What went wrong outside a job, shown until the next thing done.
@@ -209,6 +215,7 @@ impl App {
             title: Late::Unasked,
             functions: Late::Unasked,
             picture: None,
+            cover: Late::Unasked,
             preview: None,
             code: None,
             tab: Tab::Overview,
@@ -217,6 +224,7 @@ impl App {
             ended: true,
             engine_lines: false,
             built: false,
+            fixed_scale: false,
             runs: None,
             fault: None,
         };
@@ -258,10 +266,12 @@ impl App {
         self.title = Late::Asked;
         self.functions = Late::Unasked;
         self.picture = None;
+        self.cover = Late::Unasked;
         self.preview = None;
         self.code = None;
         self.job = None;
         self.built = false;
+        self.fixed_scale = false;
         self.runs = None;
         self.fault = None;
         self.filter.clear();
@@ -322,9 +332,19 @@ impl App {
                     self.save();
                     let port = title.port(&self.ports);
                     self.built = port.is_built(&title);
+                    self.fixed_scale = self.built && title.kind.is_ps1() && !port.knows(ra_asm_platform::psx::SCALE);
                     self.runs = port.runs();
+                    if let Some(serial) = title.serial.clone() {
+                        let second = title.kind.is_ps2();
+                        self.cover = Late::Asked;
+                        self.ask(ctx, move || Answer::Cover(cover::of(&serial, second)));
+                    }
                     self.title = Late::Here(title);
                 }
+                Answer::Cover(Some(cover)) => {
+                    self.cover = Late::Here(ctx.load_texture("cover", cover, egui::TextureOptions::LINEAR));
+                }
+                Answer::Cover(None) => self.cover = Late::Failed("No cover found".to_owned()),
                 Answer::Title(Err(e)) => self.title = Late::Failed(e),
                 Answer::Functions(found) => self.functions = found.map_or_else(Late::Failed, Late::Here),
                 Answer::Code(address, found) => {
@@ -347,7 +367,7 @@ impl App {
             self.ended = true;
             if *work == Work::Recompile && job.state() == State::Done {
                 match port.finish() {
-                    Ok(()) => self.built = true,
+                    Ok(()) => (self.built, self.fixed_scale) = (true, false),
                     Err(e) => self.fault = Some(format!("{e:#}")),
                 }
             }
@@ -386,9 +406,11 @@ impl App {
             Work::RunPort => ("Run recompiled", vec![title.run_port(ras, &port)]),
             Work::Export => ("Export", vec![title.export(ras, bios.as_deref(), &port, &port.exported(&self.ports))]),
         };
+        let runs = matches!(work, Work::Run | Work::RunPort) && title.kind.is_ps1();
+        let environment = if runs { self.settings.options(&title.path).environment() } else { Vec::new() };
         self.fault = None;
         self.ended = false;
-        self.job = Some((work, port, Job::start(name, steps)));
+        self.job = Some((work, port, Job::start_in(name, steps, environment)));
     }
 
     fn start_preview(&mut self) {
@@ -559,18 +581,31 @@ impl App {
     }
 
     fn title_view(&mut self, ui: &mut Ui) {
-        let Late::Here(title) = &self.title else { return };
-        let color = kind_color(title.kind);
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new(&title.name).strong());
-            widgets::badge(ui, title.kind.name(), color);
-            if self.built {
-                widgets::badge(ui, "recompiled", theme::online());
-            }
+        ui.horizontal_top(|ui| {
+            self.cover_view(ui);
+            ui.vertical(|ui| {
+                let Late::Here(title) = &self.title else { return };
+                let color = kind_color(title.kind);
+                ui.add(egui::Label::new(RichText::new(&title.name).heading().strong()).truncate());
+                ui.horizontal(|ui| {
+                    widgets::badge(ui, title.kind.name(), color);
+                    if let Some(region) = title.region {
+                        widgets::badge(ui, region, theme::trace());
+                    }
+                    if let Some(serial) = &title.serial {
+                        widgets::badge(ui, serial, theme::dim());
+                    }
+                    if self.built {
+                        widgets::badge(ui, "recompiled", theme::online());
+                    }
+                });
+                ui.add(egui::Label::new(RichText::new(title.path.display().to_string()).small().color(theme::dim())).truncate());
+                ui.add_space(6.0);
+                self.actions(ui);
+                ui.add_space(4.0);
+                self.options(ui);
+            });
         });
-        ui.label(RichText::new(title.path.display().to_string()).small().color(theme::dim()));
-        ui.add_space(6.0);
-        self.actions(ui);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let Late::Here(title) = &self.title else { return };
@@ -593,6 +628,56 @@ impl App {
             Tab::Functions => self.functions_view(ui),
             Tab::Imports => self.imports_view(ui),
             Tab::Sections => self.sections_view(ui),
+        }
+    }
+
+    /// The cover of a disc's box, or a box its size while there is none.
+    fn cover_view(&self, ui: &mut Ui) {
+        const HEIGHT: f32 = 196.0;
+        let none = match &self.cover {
+            Late::Unasked => return,
+            Late::Here(cover) => {
+                let image = egui::Image::new(cover).max_size(egui::vec2(HEIGHT * 1.2, HEIGHT)).corner_radius(6);
+                let rect = ui.add(image).rect;
+                ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, theme::rule()), egui::StrokeKind::Inside);
+                ui.add_space(8.0);
+                return;
+            }
+            Late::Asked => None,
+            Late::Failed(why) => Some(why),
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(HEIGHT, HEIGHT), Sense::hover());
+        ui.painter().rect(rect, 6, theme::panel(), Stroke::new(1.0, theme::rule()), egui::StrokeKind::Inside);
+        if let Some(why) = none {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, why, FontId::proportional(12.0), theme::dim());
+        } else {
+            ui.put(rect, egui::Spinner::new());
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The bubble of what can be chosen for the title: a row a setting.
+    fn options(&mut self, ui: &mut Ui) {
+        let Late::Here(title) = &self.title else { return };
+        if !title.kind.is_ps1() {
+            return;
+        }
+        let path = title.path.clone();
+        let mut options = self.settings.options(&path);
+        let on = SCALES.iter().position(|&scale| scale == options.scale).unwrap_or(0);
+        let note = if self.fixed_scale {
+            "Recompile again first: this copy was made before it could change"
+        } else {
+            match options.scale {
+                1 => "As the console draws it. Used from the next start",
+                6.. => "Needs a fast graphics card. Used from the next start",
+                _ => "Sharper 3D. Used from the next start",
+            }
+        };
+        if let Some(n) = widgets::setting(ui, "Resolution", &SCALES.map(|scale| format!("{scale}×")), on, note) {
+            options.scale = SCALES[n];
+            self.settings.choose(&path, options);
+            self.save();
         }
     }
 

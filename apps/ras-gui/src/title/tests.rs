@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Kind, Port, Title, boot_line, compiled_line, functions, region, serial, size};
+use super::{Kind, Port, Title, boot_line, compiled_line, disc_name, functions, region, serial, size};
 
 fn title(info: &Value) -> Title {
     Title::of(Path::new("/titles/a program.exe"), info, &Value::Null, &Value::Null, None)
@@ -167,6 +167,18 @@ fn a_disc_is_known_by_its_boot_line() {
     assert_eq!(serial(&boot).as_deref(), Some("SLUS-12345"));
     assert_eq!(serial("cdrom:\\MAIN.EXE;1"), None);
     assert_eq!((region("SLUS-12345"), region("SCES-12345"), region("SLPS-12345")), (Some("North America"), Some("Europe"), Some("Japan")));
+}
+
+#[test]
+fn a_disc_is_called_by_its_files_name() {
+    for (stem, name) in [
+        ("A Game - Part Two (USA) (v1.1)", "A Game - Part Two"),
+        ("A Game (USA) (Disc 1)", "A Game, disc 1"),
+        ("a_game [SLUS-12345]", "a game"),
+        ("(USA)", "(USA)"),
+    ] {
+        assert_eq!(disc_name(stem), name);
+    }
 }
 
 #[test]

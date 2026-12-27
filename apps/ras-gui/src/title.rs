@@ -52,6 +52,10 @@ impl Kind {
         matches!(self, Self::Ps1Disc | Self::Ps1Program | Self::Ps1Bios | Self::Console) || self.is_ps2()
     }
 
+    pub(crate) fn is_ps1(self) -> bool {
+        matches!(self, Self::Ps1Disc | Self::Ps1Program | Self::Ps1Bios)
+    }
+
     pub(crate) fn is_ps2(self) -> bool {
         matches!(self, Self::Ps2Disc | Self::Ps2Bios)
     }
@@ -110,8 +114,11 @@ pub(crate) struct Function {
 pub(crate) struct Title {
     pub path: PathBuf,
     pub kind: Kind,
-    /// What the title is called: a disc's serial or volume, a ROM's version, a file's name.
+    /// What the title is called: a disc's or a file's name, a ROM's version.
     pub name: String,
+    /// A disc's serial, which its cover is found by, and the region it is of.
+    pub serial: Option<String>,
+    pub region: Option<&'static str>,
     /// What it is, a name and a value a row, under a heading a group.
     pub facts: Vec<(&'static str, Vec<(&'static str, String)>)>,
     pub warnings: Vec<String>,
@@ -170,10 +177,10 @@ impl Title {
             }
         };
         let mut name = file.clone();
+        let (mut disc_serial, mut disc_region) = (None, None);
         if let Some(disc) = disc {
-            if let Some(serial) = &disc.serial {
-                name.clone_from(serial);
-            }
+            name = disc_name(&path.file_stem().unwrap_or_default().to_string_lossy());
+            (disc_serial, disc_region) = (disc.serial.clone(), disc.region);
             let tracks = format!("{} ({} audio)", disc.tracks, disc.audio);
             group(
                 "Disc",
@@ -263,6 +270,8 @@ impl Title {
             path: path.to_owned(),
             kind,
             name,
+            serial: disc_serial,
+            region: disc_region,
             facts,
             warnings: rows(&info["warnings"]).iter().filter_map(text).collect(),
             sections: rows(sections)
@@ -452,6 +461,14 @@ impl Port {
         std::fs::write(self.mark(), "").with_context(|| format!("cannot write in {}", self.dir.display()))
     }
 
+    /// Whether the engine the port was recompiled with knows the setting `name`: an older one does
+    /// as it did, whatever is chosen.
+    pub(crate) fn knows(&self, name: &str) -> bool {
+        let engine = format!("{}ra_asm_port{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+        let bytes = std::fs::read(self.dir.join(engine));
+        bytes.map_or(true, |bytes| bytes.windows(name.len()).any(|at| at == name.as_bytes()))
+    }
+
     /// Whether a recompile finished since `title` last changed.
     pub(crate) fn is_built(&self, title: &Title) -> bool {
         let when = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -581,6 +598,16 @@ impl DiscLabel {
             length: format!("{}:{:02}", seconds / 60, seconds % 60),
         })
     }
+}
+
+/// The game's name in a disc image's: `A Game (USA) (Disc 1)` is `A Game, disc 1`.
+fn disc_name(stem: &str) -> String {
+    let stem = stem.replace('_', " ");
+    let end = stem.find(['(', '[']).filter(|&at| at > 0).unwrap_or(stem.len());
+    let name = stem[..end].trim();
+    let lower = stem.to_ascii_lowercase();
+    let number = lower.split_once("(disc ").and_then(|(_, rest)| rest.split(')').next());
+    number.map_or_else(|| name.to_owned(), |number| format!("{name}, disc {}", number.trim()))
 }
 
 /// The path the line `named` of a `SYSTEM.CNF` boots: `BOOT`, or `BOOT2` on the second console's.
