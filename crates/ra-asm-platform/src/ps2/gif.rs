@@ -27,9 +27,29 @@ impl Third {
         (self.masked || self.mode & 1 != 0 || self.paused) && gs.third_idle()
     }
 
-    /// Whether what comes goes straight on, whatever it is.
-    pub fn is_open(&self) -> bool {
-        !self.masked && self.mode & 1 == 0 && !self.paused && !self.once && self.queue.is_empty()
+    /// How many of the quadwords that come go straight on, whatever they are: all while the path is
+    /// open, and a tag's data in any case.
+    pub fn straight(&self, gs: &Gs) -> usize {
+        if !self.queue.is_empty() {
+            0
+        } else if !self.masked && self.mode & 1 == 0 && !self.paused && !self.once {
+            usize::MAX
+        } else {
+            gs.third_left()
+        }
+    }
+
+    /// Sends on quadwords that go straight, four words each.
+    pub fn feed_straight(&mut self, words: &[u32], gs: &mut Gs) {
+        gs.third_all(words);
+        self.pause(gs);
+    }
+
+    /// The path stands after the one packet it was let through for.
+    fn pause(&mut self, gs: &Gs) {
+        if self.once && gs.third_idle() {
+            (self.once, self.paused) = (false, true);
+        }
     }
 
     /// Whether it takes no more for now.
@@ -48,9 +68,7 @@ impl Third {
             && let Some([low, high]) = self.queue.pop_front()
         {
             gs.third(low, high);
-            if self.once && gs.third_idle() {
-                (self.once, self.paused) = (false, true);
-            }
+            self.pause(gs);
         }
     }
 
@@ -82,6 +100,22 @@ mod tests {
 
     /// A packet of one register that does nothing.
     const PACKET: [[u64; 2]; 2] = [[1 | 0x8000 | 1 << 60, 0xe], [0, 0x0f]];
+
+    #[test]
+    fn a_tags_data_goes_straight_through_a_mask() {
+        let (mut path, mut gs) = (Third::default(), Gs::new());
+        assert_eq!(path.straight(&gs), usize::MAX);
+        // The mask comes off for one packet, of three quadwords after its tag.
+        path.mask(true);
+        assert_eq!(path.straight(&gs), 0);
+        path.mask(false);
+        path.feed(3 | 0x8000 | 1 << 60, 0xe, &mut gs);
+        assert_eq!(path.straight(&gs), 3);
+        path.feed_straight(&[0, 0, 0x0f, 0].repeat(2), &mut gs);
+        assert!(!path.stands(&gs));
+        path.feed_straight(&[0, 0, 0x0f, 0], &mut gs);
+        assert!(path.stands(&gs) && path.straight(&gs) == 0);
+    }
 
     #[test]
     fn a_masked_path_stands_between_packets() {

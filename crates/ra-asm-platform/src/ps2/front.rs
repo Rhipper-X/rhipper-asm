@@ -289,6 +289,11 @@ impl Gs {
         self.third.is_over()
     }
 
+    /// The quadwords of data the third path's last tag has left.
+    pub fn third_left(&self) -> usize {
+        self.third.left
+    }
+
     /// Whether the path's packet ended: its last tag had the end bit and its data is through.
     pub fn idle(&self) -> bool {
         self.path.is_over()

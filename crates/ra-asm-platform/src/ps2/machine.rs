@@ -62,6 +62,10 @@ const ALONE: u64 = 256;
 /// The instructions that pass between the vertical blank's mark and its interrupt. The register is
 /// read past the caches, so a loop that waits for the mark sees it before the handler clears it.
 const HELD: i32 = 12;
+/// The turns the main processor ends at much the same place before it may be waiting there, and the
+/// most of them where it was found to do something else.
+const PATIENCE: u32 = 2;
+const MOST_PATIENCE: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
@@ -160,6 +164,11 @@ pub struct Machine {
     pub hardware: Hardware,
     /// Each processor is in a loop of nothing.
     idle: (bool, bool),
+    /// The words the main processor waits for one of to change, in a loop that does nothing else.
+    waits: Option<Vec<(u32, u32)>>,
+    /// Where the last turn left it, for how many turns it is near there, and for how many it is to be
+    /// before the loop is looked at.
+    near: (u32, u32, u32),
     turns: u32,
     native: Native,
     /// The main processor came to its instruction by a jump, where compiled code may start.
@@ -195,6 +204,8 @@ impl Machine {
             ee: Ee::new(),
             iop: Iop::new(),
             idle: (false, false),
+            waits: None,
+            near: (0, 0, PATIENCE),
             turns: 0,
             native: Native::default(),
             arrived: true,
@@ -419,8 +430,13 @@ impl Machine {
             }
             self.hardware.held = false;
         }
-        // A processor that waits for an interrupt in a loop of nothing need not go round it.
-        let busy = (!self.idle.0 || self.ee.interrupted(&self.hardware), !self.idle.1 || self.iop.interrupted(&self.hardware));
+        // A processor that waits for an interrupt in a loop of nothing need not go round it, nor
+        // one that only looks whether something changed.
+        let called = self.ee.interrupted(&self.hardware);
+        if called || self.waits.as_ref().is_some_and(|seen| seen.iter().any(|&(at, was)| self.hardware.word(at) != was)) {
+            self.waits = None;
+        }
+        let busy = (!self.idle.0 && self.waits.is_none() || called, !self.idle.1 || self.iop.interrupted(&self.hardware));
         // No turn goes past the next event by more than the least of one.
         let most = if busy.0 || busy.1 { MOST } else { WAIT };
         let left = self.hardware.clock.until_next().unwrap_or(0);
@@ -428,6 +444,7 @@ impl Machine {
         if busy.0 {
             interpreted += self.run_main(cycles as i32);
             self.idle.0 = self.ee.idles(&mut self.hardware);
+            self.look();
         }
         self.ee.count(cycles);
         let begun = sampled.then(Instant::now);
@@ -448,6 +465,23 @@ impl Machine {
             let nanos = |time: std::time::Duration| (time.as_nanos() as u64).saturating_sub(*LOOK) * u64::from(meters::SAMPLED);
             meter::add(meters::IOP_NANOS, nanos(between - begun));
             meter::add(meters::DEVICE_NANOS, nanos(between.elapsed()));
+        }
+    }
+
+    /// Sees whether the main processor only waits, where it stays near one place.
+    fn look(&mut self) {
+        const NEAR: u32 = 0x100;
+        let (at, turns, patience) = &mut self.near;
+        if self.ee.pc.abs_diff(*at) >= NEAR {
+            (*turns, *patience) = (0, PATIENCE);
+        }
+        (*at, *turns) = (self.ee.pc, *turns + 1);
+        if *turns > *patience {
+            self.waits = self.ee.waits(&mut self.hardware);
+            // That may have ended anywhere, and code is only to be made from where a jump goes.
+            self.arrived = self.native.enters(self.ee.pc);
+            *turns = 0;
+            *patience = if self.waits.is_some() { PATIENCE } else { (*patience * 2).min(MOST_PATIENCE) };
         }
     }
 
@@ -506,6 +540,11 @@ impl Hardware {
                 Event::Open => self.open_third(),
             }
         }
+    }
+
+    /// A word of the Emotion Engine's RAM.
+    fn word(&self, at: u32) -> u32 {
+        drivers::get(&self.ram, at as usize, 4)
     }
 
     /// The Emotion Engine's RAM.
@@ -803,15 +842,20 @@ iop channel {n}: {:x?}",
     }
 
     /// Moves many of the quadwords channel `n` has to move at once, where they are for a vector unit
-    /// or the open third path and lie together in RAM: whether it did.
+    /// or go straight through the third path and lie together in RAM: whether it did.
     fn transfer_many(&mut self, n: usize) -> bool {
         const MANY: usize = 64;
         let channel = &self.dma[n];
-        if !(n < 2 || n == GIF && self.third.is_open()) || channel.address >> 31 != 0 {
+        let most = match n {
+            0 | 1 => MANY,
+            GIF => MANY.min(self.third.straight(&self.gs)),
+            _ => 0,
+        };
+        if most < 2 || channel.address >> 31 != 0 {
             return false;
         }
         let at = channel.address as usize & (RAM_SIZE as usize - 16);
-        let count = MANY.min(channel.quadwords as usize).min((RAM_SIZE as usize - at) / 16);
+        let count = most.min(channel.quadwords as usize).min((RAM_SIZE as usize - at) / 16);
         if count < 2 {
             return false;
         }
@@ -825,7 +869,7 @@ iop channel {n}: {:x?}",
         channel.quadwords -= count as u32;
         channel.address = channel.address.wrapping_add(16 * count as u32);
         let taken = if n == GIF {
-            self.gs.third_all(words);
+            self.third.feed_straight(words, &mut self.gs);
             count
         } else {
             self.feed(n == 1, words, true)
@@ -1531,6 +1575,33 @@ mod tests {
     use super::ee::Bus as _;
     use super::iop::Bus as _;
     use super::*;
+
+    #[test]
+    fn a_loop_that_only_looks_is_not_gone_round() {
+        // `lw a0, 0x200(zero)`, `beqz a0, -2`, its slot, `sw a0, 0x204(zero)` and a loop of nothing.
+        let wait = [0x8c04_0200, 0x1080_fffe, 0, 0xac04_0204, 0x1000_ffff, 0];
+        // The same with a count of the trips, which is something done.
+        let count = [0x8c04_0200, 0x24a5_0001, 0x1080_fffd, 0, 0xac04_0204, 0x1000_ffff, 0];
+        for (code, waits) in [(&wait[..], true), (&count[..], false)] {
+            let mut machine = Machine::new(Vec::new());
+            for (n, word) in code.iter().enumerate() {
+                machine.hardware.write32(0x1000 + 4 * n as u32, *word);
+            }
+            machine.ee.stand(0x1000);
+            for _ in 0..200 {
+                machine.turn();
+            }
+            assert_eq!(machine.waits.is_some(), waits);
+            let ran = machine.ee.steps;
+            machine.turn();
+            assert_eq!(machine.ee.steps == ran, waits);
+            assert_eq!(machine.hardware.read32(0x204), 0);
+            // As the other processor or a channel would.
+            machine.hardware.write32(0x200, 7);
+            machine.turn();
+            assert_eq!((machine.hardware.read32(0x204), machine.waits.is_none()), (7, true));
+        }
+    }
 
     #[test]
     fn a_packet_crosses_from_the_io_processor() {

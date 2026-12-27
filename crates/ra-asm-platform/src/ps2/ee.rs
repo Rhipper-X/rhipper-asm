@@ -153,6 +153,26 @@ impl Default for Ee {
     }
 }
 
+/// Whether an instruction changes nothing but the general registers and where the run goes on: the
+/// bytes it reads from memory, if any.
+fn looks(word: u32) -> Option<Option<u32>> {
+    let plain = match word >> 26 {
+        0 => matches!(
+            word & 63,
+            0 | 2..=4 | 6..=8 | 0xa | 0xb | 0xf | 0x14 | 0x16 | 0x17 | 0x21 | 0x23..=0x27 | 0x2a | 0x2b | 0x2d | 0x2f | 0x38 | 0x3a..=0x3c | 0x3e | 0x3f
+        ),
+        1 => word >> 16 & 31 < 4,
+        2..=7 | 9..=15 | 0x14..=0x17 | 0x19 => true,
+        0x20 | 0x24 => return Some(Some(1)),
+        0x21 | 0x25 => return Some(Some(2)),
+        0x23 | 0x27 => return Some(Some(4)),
+        0x37 => return Some(Some(8)),
+        0x1e => return Some(Some(16)),
+        _ => false,
+    };
+    plain.then_some(None)
+}
+
 fn sext32(value: u32) -> u64 {
     i64::from(value.cast_signed()).cast_unsigned()
 }
@@ -487,6 +507,39 @@ impl Ee {
             }
             at == self.pc
         }
+    }
+
+    /// Goes once round the loop the processor is in: the words of RAM it reads and what they were,
+    /// when it does nothing else and has every register as before. It then goes on so until one of
+    /// the words is another's to change, or an interrupt comes. Nothing when it is no such loop; what
+    /// ran until that showed did run.
+    pub(super) fn waits(&mut self, bus: &mut impl Bus) -> Option<Vec<(u32, u32)>> {
+        const LONGEST: usize = 96;
+        if !self.straight() || self.interrupted(bus) {
+            return None;
+        }
+        let (start, mut before, mut seen) = (self.pc, self.r, Vec::new());
+        for _ in 0..LONGEST {
+            let word = self.peek(bus, self.pc);
+            if let Some(size) = looks(word)? {
+                let at = (self.r[(word >> 21 & 31) as usize] as u32).wrapping_add_signed(i32::from(word as u16 as i16));
+                // RAM by its own address, past the caches, or as the kernel sees it.
+                if !matches!(at >> 25, 0 | 0x10 | 0x40 | 0x50) || at % size != 0 {
+                    return None;
+                }
+                let first = at & 0x01ff_fffc;
+                seen.extend((0..size.div_ceil(4)).map(|n| (first + 4 * n, bus.read32(first + 4 * n))));
+            }
+            self.step(bus);
+            if self.pc == start && self.straight() {
+                if self.r == before {
+                    return Some(seen);
+                }
+                before = self.r;
+                seen.clear();
+            }
+        }
+        None
     }
 
     fn peek(&self, bus: &mut impl Bus, at: u32) -> u32 {

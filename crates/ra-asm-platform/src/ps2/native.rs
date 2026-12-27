@@ -727,7 +727,8 @@ impl Native {
 
     /// Whether there is code to enter at `at`, as far as the table in front of it says.
     pub(super) fn enters(&self, at: u32) -> bool {
-        self.slots[at as usize / 4 % FAST].entry == at
+        // There is no table where nothing is compiled.
+        self.slots.get(at as usize / 4 % FAST).is_some_and(|slot| slot.entry == at)
     }
 
     pub fn on(&self) -> bool {
