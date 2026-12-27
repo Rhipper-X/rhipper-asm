@@ -932,7 +932,7 @@ fn infer_from(
         }
         let mut next: HashMap<String, Signature> = HashMap::new();
         for fact in facts {
-            let params: Vec<Kind> = if target.shares_positions() {
+            let mut params: Vec<Kind> = if target.shares_positions() {
                 // A position is one register of either class.
                 let positions = (0..ints.max(floats))
                     .rev()
@@ -994,6 +994,7 @@ fn infer_from(
                     width += slot;
                 }
             }
+            fill_registers(&mut params, &mut stack_params, fact, target);
             let returns = if fact.noreturn { None } else { returns.get(&fact.name).copied().flatten() };
             // A function the lift sees every caller of hands back, besides what the convention
             // says, each callee-saved register it leaves changed that a caller reads after the
@@ -1113,6 +1114,31 @@ fn infer_from(
         }
     }
     signatures
+}
+
+/// Makes the C of a function with arguments on the stack take them there: an argument goes on the
+/// stack only once the registers of its class are full, and C compiled for the console puts it in
+/// a register that is free. Code that was never lifted, an overlay the program loads, calls the
+/// function by the convention, and found its arguments a register off.
+///
+/// With the float registers full and an integer one free, what is on the stack is floats. With a
+/// register of either class free it is taken for integers, after registers the code does not read.
+fn fill_registers(params: &mut Vec<Kind>, stack_params: &mut [Kind], fact: &Facts, target: Target) {
+    if stack_params.is_empty() || !target.single_floats() {
+        return;
+    }
+    let floats = params.iter().filter(|k| matches!(k, Kind::Float | Kind::Double)).count();
+    let ints = params.len() - floats;
+    let registers = target.int_param_slots().len();
+    if ints >= registers {
+        return;
+    }
+    let words = fact.stack.argument_reads.values().all(|&bits| bits <= 32);
+    if floats == target.float_params() && words {
+        stack_params.fill(Kind::Float);
+    } else {
+        params.splice(ints..ints, std::iter::repeat_n(Kind::Int, registers - ints));
+    }
 }
 
 /// What the ABI step assumes of the `F_` functions of `module` under `signatures`, in a stable

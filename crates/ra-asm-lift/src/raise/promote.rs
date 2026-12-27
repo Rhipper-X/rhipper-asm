@@ -420,7 +420,7 @@ fn run(f: &mut Function, abi: Option<&Abi<'_>>, target: Target) {
             });
             let width = kind.stack_width(target.stack_slot());
             let (ty, value) = if width == 8 {
-                (Type::I64, Operand::Local(v))
+                (kind.ty(), Operand::Local(v))
             } else {
                 let low = f.new_value(&format!("stack.arg{k}.lo"), Type::I32);
                 prologue.push(Instruction {

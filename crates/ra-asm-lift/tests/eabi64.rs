@@ -511,6 +511,26 @@ fn parameters_on_the_stack_are_a_register_apart() {
     assert_eq!(signature.stack_params.len(), 3, "{signature:?}");
 }
 
+/// An argument is on the stack because the registers of its class are full, and its type says so:
+/// floats beside a free integer register, and integers after eight of them, read or not.
+#[test]
+fn an_argument_on_the_stack_is_not_taken_from_a_free_register() {
+    use ra_asm_lift::raise::abi::Kind;
+    let add = |ft: u32| 0x11 << 26 | 0x10 << 21 | ft << 16; // add.s $f0, $f0, $ft
+    let mut floats = vec![i(0x31, SP, 0, 0), i(0x31, SP, 1, 8), add(1)];
+    floats.extend((12..20).map(add));
+    floats.extend([i(0x39, A0, 0, 0), JR_RA, NOP]); // swc1 $f0, 0($a0)
+    let program = raised(&[(AT, floats)]);
+    let signature = &program.signatures[&program.function(AT).name];
+    assert_eq!(signature.stack_params, [Kind::Float; 2], "{signature:?}");
+    assert_eq!(signature.params.len(), 9, "{signature:?}");
+
+    let integers = vec![i(0x23, SP, V0, 0), JR_RA, r(V0, A0, V0, 0, 0x21)];
+    let program = raised(&[(AT, integers)]);
+    let signature = &program.signatures[&program.function(AT).name];
+    assert_eq!((&signature.params[..], &signature.stack_params[..]), (&[Kind::Int; 8][..], &[Kind::Int][..]), "{signature:?}");
+}
+
 /// Small data past the program's sections is still at its distance from `$gp`, which every function
 /// but the first finds set. `$f28` has `$gp`'s number, and is another register.
 #[test]
