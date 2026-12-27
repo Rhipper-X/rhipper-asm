@@ -103,6 +103,14 @@ the IPU, the DMA controller and the SIF; the I/O processor with its own DMA chan
 the disc drive, the two controller ports with their memory cards (8 MB, kept as the PS1's are) and
 the SPU2's two cores. No call of either kernel is answered: the ROM's own run.
 
+The GS is drawn by the host's graphics processor in a window, and in software without one or where
+there is no Vulkan 1.1; `PS2_RENDERER` picks `vulkan` or `software` for either. The Vulkan renderer
+(`ps2/gpu.rs`) is a compute shader over a copy of the local memory that does the GS's own integer
+arithmetic, tile by tile in the primitives' order, so every blend equation, destination alpha and
+a buffer read as another format's texture are as they are in software, and not what the host's
+blending units make of them. Colours and textures in perspective are of 32-bit floats there, so a
+pixel may be a level off.
+
 Its code is compiled. `ras port ROM --with DISC` runs both once, takes every function that ran on
 either processor and every vector program, and links them into one program; what a later run finds
 new is compiled as it runs, and only the instructions a compiled function cannot do are

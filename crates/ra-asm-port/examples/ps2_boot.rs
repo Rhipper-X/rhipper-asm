@@ -18,6 +18,10 @@ fn main() {
     let start = std::time::Instant::now();
     meter::watch();
     let mut machine = Machine::new(rom);
+    // PS2_RENDERER: `vulkan` has the host's graphics processor draw.
+    if std::env::var_os("PS2_RENDERER").is_some_and(|name| name == "vulkan") {
+        println!("drawn by {}", machine.hardware.gs.accelerate().expect("a graphics processor"));
+    }
     // PS2_DISC: the image of the disc in the tray.
     if let Some(disc) = std::env::var_os("PS2_DISC") {
         machine.hardware.drivers.cdvd.insert(disc.as_ref()).expect("the disc opens");

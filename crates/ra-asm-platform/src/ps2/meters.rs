@@ -33,6 +33,8 @@ pub const BESIDE_NANOS: usize = 13;
 /// Those of the synthesizer's own thread, and those the console waited for it.
 pub const GS_NANOS: usize = 14;
 pub const WAIT_NANOS: usize = 15;
+/// The blanks up to which the host's graphics processor drew.
+pub const THERE: usize = 16;
 
 /// One turn of the machine in so many is timed.
 pub const SAMPLED: u32 = 16;
@@ -87,7 +89,11 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
             name: "GS",
             value: format!("{:.0}%", 100.0 * filled(mean(PIXELS)) / cycles),
             details: vec![
-                format!("draw {:.1}, textures {:.1}, picture {:.1} ms", part(Part::Draw), part(Part::Decode), part(Part::Show)),
+                if mean(THERE) > 0.0 {
+                    format!("Vulkan, picture {:.1} ms", part(Part::Show))
+                } else {
+                    format!("draw {:.1}, textures {:.1}, picture {:.1} ms", part(Part::Draw), part(Part::Decode), part(Part::Show))
+                },
                 format!("{:.1} + {:.1} ms beside, waited {:.1}", millis(GS_NANOS), millis(BESIDE_NANOS), millis(WAIT_NANOS)),
                 format!("{} shapes, {} px", short(mean(PRIMITIVES)), short(mean(PIXELS))),
             ],

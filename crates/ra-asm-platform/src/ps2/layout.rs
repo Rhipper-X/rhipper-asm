@@ -100,6 +100,25 @@ static TABLES: LazyLock<Vec<Table>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The tables for a shader: a word for each format (where its table starts, its page's size as
+/// powers of two from the bits 16 and 20 on, a pixel's bits from 24 on), then the tables.
+pub(super) fn table() -> Vec<u32> {
+    let (mut formats, mut places) = (Vec::new(), Vec::<u32>::new());
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    for (format, table) in TABLES.iter().enumerate() {
+        // Most formats have the same order.
+        let start = starts.iter().find(|(other, _)| TABLES[*other].at == table.at).map_or(places.len(), |(_, start)| *start);
+        if start == places.len() {
+            starts.push((format, start));
+            places.extend(table.at.iter().map(|at| u32::from(*at)));
+        }
+        assert!(start < 1 << 16, "the tables' starts are of sixteen bits");
+        formats.push(start as u32 | table.across << 16 | table.down << 20 | (bits_of(format as u32) as u32) << 24);
+    }
+    formats.extend(places);
+    formats
+}
+
 /// The byte of a page that holds its pixel at (`x`, `y`), and whether it is in the upper half.
 fn within(format: u32, x: usize, y: usize) -> (usize, bool) {
     // The depth formats have the same pages with their blocks in another order.

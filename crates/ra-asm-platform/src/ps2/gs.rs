@@ -3,18 +3,20 @@
 //! the GIF's packets, and the privileged ones at its own addresses, which say what the television
 //! shows. A vertex written to `XYZ2` kicks the drawing of the primitive `PRIM` names once enough
 //! of them are there; each pixel goes through the scissor, the alpha test, the depth test and the
-//! blend to the frame buffer. It is rendered in software, by `draw`,
-//! in the order the packets arrive.
+//! blend to the frame buffer. It is rendered in software, by `draw`, or by the host's graphics
+//! processor, by `gpu`, in the order the packets arrive.
 //!
 //! The local memory has the hardware's own order of pages, blocks and columns, which `layout` knows.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::beside::Beside;
 use super::draw::{self, Draw, MEMORY, PAGE, Pages, Queue, Shade, Texels, Vertex, Wrap};
+use super::gpu::{Paint, Renderer};
 use super::layout::{self, PSMCT16, PSMCT16S, PSMCT24, PSMT4, PSMT4HH, PSMT4HL, PSMT8, PSMT8H, PSMZ16, PSMZ16S, PSMZ24, bits_of};
 use super::meters;
+use super::television::{Picture, Registers, Television};
 use crate::host::Frame;
 use crate::raster::Rect;
 use crate::{meter, profile};
@@ -80,16 +82,6 @@ pub(super) const CSR_FIELD: u64 = 1 << 13;
 /// The status register at first: the FIFO empty, the revision and the identifier of the chip.
 pub(super) const FRESH: u64 = 0x551b_4000;
 
-/// A read circuit: its buffer, where in it the picture starts, and where on the screen it is.
-struct Circuit {
-    base: usize,
-    stride: usize,
-    format: u32,
-    from: (usize, usize),
-    at: (usize, usize),
-    size: (usize, usize),
-}
-
 /// The two drawing environments a primitive picks between.
 #[derive(Debug, Clone, Copy, Default)]
 struct Context {
@@ -145,7 +137,7 @@ type Key = [u64; 4];
 
 /// A quick mix of a [`Key`], which is looked up for every primitive.
 #[derive(Default)]
-struct Mix(u64);
+pub(super) struct Mix(u64);
 
 impl std::hash::Hasher for Mix {
     fn write(&mut self, bytes: &[u8]) {
@@ -165,6 +157,8 @@ type Textures = std::collections::HashMap<Key, Box<Texture>, std::hash::BuildHas
 
 pub struct Chip {
     memory: Arc<draw::Memory>,
+    /// The renderer on the host's graphics processor, where it draws.
+    gpu: Option<Box<Renderer>>,
     /// The primitives that wait to be drawn.
     waiting: Queue,
     /// Those that are being drawn.
@@ -177,13 +171,10 @@ pub struct Chip {
     spares: Vec<Arc<Vec<AtomicU32>>>,
     /// The texels of all the textures, and what tells one lookup table from another.
     decoded: usize,
-    /// The last two pictures of an interlaced screen, the newer first, and their fields.
-    fields: [Option<(bool, Frame)>; 2],
+    television: Arc<Mutex<Television>>,
     clut_mark: u64,
-    /// The privileged registers, by offset.
-    privileged: std::collections::BTreeMap<u64, u64>,
-    /// The status register, of which only the field matters here: its events are the console's.
-    csr: u64,
+    /// The privileged registers.
+    registers: Registers,
     contexts: [Context; 2],
     prim: u64,
     prmode: u64,
@@ -243,23 +234,16 @@ pub(super) fn field(value: u64, low: u32, bits: u32) -> u64 {
     (value >> low) & ((1 << bits) - 1)
 }
 
-/// Whether two colours are as good as the same.
-fn near(a: u32, b: u32) -> bool {
-    a == b || [0, 8, 16].iter().all(|shift| (a >> shift & 0xff).abs_diff(b >> shift & 0xff) < 12)
-}
-
-/// `color` with each part of it held to what is between those of `a` and `b`.
-fn between(color: u32, a: u32, b: u32) -> u32 {
-    [0, 8, 16].iter().fold(0, |out, shift| {
-        let part = |of: u32| of >> shift & 0xff;
-        out | part(color).clamp(part(a).min(part(b)), part(a).max(part(b))) << shift
-    })
+/// Whether a texture of `format` is of indices into the lookup table.
+fn indexed(format: u32) -> bool {
+    matches!(format, PSMT8 | PSMT4 | PSMT8H | PSMT4HL | PSMT4HH)
 }
 
 impl Chip {
     pub fn new() -> Self {
         Self {
             memory: Arc::new(draw::Memory::new()),
+            gpu: None,
             waiting: Queue::default(),
             beside: Beside::default(),
             now: 1,
@@ -267,10 +251,9 @@ impl Chip {
             textures: Textures::default(),
             spares: Vec::new(),
             decoded: 0,
-            fields: [None, None],
+            television: Arc::default(),
             clut_mark: 0,
-            privileged: std::collections::BTreeMap::new(),
-            csr: FRESH,
+            registers: Registers::default(),
             contexts: [Context::default(); 2],
             prim: 0,
             prmode: 0,
@@ -300,13 +283,23 @@ impl Chip {
         }
     }
 
+    /// Has the host's graphics processor draw from here on, and says which that is.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none that can: the software renderer goes on.
+    pub fn accelerate(&mut self) -> Result<String, String> {
+        self.flush();
+        let gpu = Renderer::new()?;
+        let name = gpu.name().to_string();
+        self.gpu = Some(Box::new(gpu));
+        Ok(name)
+    }
+
     // region The privileged registers
 
     pub fn read(&self, offset: u64) -> u64 {
-        match offset & !0xf {
-            CSR => self.csr,
-            other => self.privileged.get(&other).copied().unwrap_or(0),
-        }
+        self.registers.read(offset)
     }
 
     pub fn write(&mut self, offset: u64, value: u64) {
@@ -315,12 +308,12 @@ impl Chip {
                 // The reset bit clears the chip's state.
                 if value & 0x200 != 0 {
                     self.flush();
-                    let memory = self.memory.clone();
-                    *self = Self { memory, ..Self::new() };
+                    let (memory, gpu) = (self.memory.clone(), self.gpu.take());
+                    *self = Self { memory, gpu, ..Self::new() };
                 }
             }
             other => {
-                self.privileged.insert(other, value);
+                self.registers.others.insert(other, value);
             }
         }
     }
@@ -328,34 +321,19 @@ impl Chip {
     /// The vertical blank: the field that alternates.
     pub fn vblank(&mut self) {
         self.hand_over();
-        self.csr ^= CSR_FIELD;
-    }
-
-    /// One read circuit: its buffer, the place and the size of its picture on the screen in pixels.
-    fn circuit(&self, second: bool) -> Option<Circuit> {
-        if self.read(PMODE) & if second { 2 } else { 1 } == 0 {
-            return None;
-        }
-        let (dispfb, display) = if second { (self.read(DISPFB2), self.read(DISPLAY2)) } else { (self.read(DISPFB1), self.read(DISPLAY1)) };
-        if display == 0 {
-            return None;
-        }
-        let across = field(display, 23, 4) as usize + 1;
-        // An interlaced display that reads every line in both fields shows each of them twice.
-        let twice = if self.read(SMODE2) & 3 == 3 { 2 } else { 1 };
-        let down = (field(display, 27, 2) as usize + 1) * twice;
-        Some(Circuit {
-            base: field(dispfb, 0, 9) as usize * 8192,
-            stride: field(dispfb, 9, 6) as usize * 64,
-            format: field(dispfb, 15, 5) as u32,
-            from: (field(dispfb, 32, 11) as usize, field(dispfb, 43, 11) as usize),
-            at: (field(display, 0, 12) as usize / across, field(display, 12, 11) as usize / down),
-            size: ((field(display, 32, 12) as usize + 1) / across, (field(display, 44, 11) as usize + 1) / down),
-        })
+        self.registers.csr ^= CSR_FIELD;
     }
 
     /// Has the memory as it is once everything so far is drawn.
     pub(super) fn flush(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.fetch_all(&self.memory);
+        }
+        self.flush_host();
+    }
+
+    /// Has what waits for the software renderer drawn.
+    fn flush_host(&mut self) {
         if self.waiting.is_empty() && self.beside.is_done() {
             return;
         }
@@ -368,6 +346,13 @@ impl Chip {
 
     /// Has what waits drawn while the console runs on.
     fn hand_over(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.hand_over(&self.memory);
+            meter::add(meters::THERE, 1);
+            let drawn = std::mem::take(&mut gpu.drawn);
+            self.count(drawn);
+            return;
+        }
         if self.waiting.is_empty() {
             return;
         }
@@ -389,6 +374,9 @@ impl Chip {
 
     /// Has `pages` as they are once everything so far is drawn.
     fn settle(&mut self, pages: &Pages) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.fetch(pages, &self.memory);
+        }
         if self.waiting.pending.meets(pages) || self.beside.meets(pages) {
             self.flush();
         }
@@ -396,142 +384,60 @@ impl Chip {
 
     /// As [`Self::settle`], for one page.
     fn settle_page(&mut self, page: usize) {
-        if self.waiting.pending.holds(page) || self.beside.holds(page) {
-            self.flush();
-        }
-    }
-
-    /// The pages the television's picture is read from.
-    fn shown(&self) -> Pages {
         let mut pages = Pages::default();
-        for circuit in [self.circuit(false), self.circuit(true)].into_iter().flatten() {
-            let lines = circuit.from.1..circuit.from.1 + circuit.size.1;
-            for y in lines.clone().step_by(8).chain(lines.last()) {
-                for x in (circuit.from.0..circuit.from.0 + circuit.size.0 + 63).step_by(64) {
-                    pages.add(layout::place(circuit.format, circuit.base, circuit.stride, x, y).0 % MEMORY / PAGE);
-                }
-            }
-        }
-        pages
+        pages.add(page);
+        self.settle(&pages);
     }
 
-    /// The picture as a person sees it on the television. An interlaced screen whose fields a
-    /// program draws one by one shows every other line at a time, half a line apart: its picture is
-    /// the lines of the last two fields, but where something moved between them: there a line of
-    /// the older is held to what is between its neighbours of the newer. Called at the blank.
+    /// Has `page` ready to be written to, and says whether the graphics processor has the rest of
+    /// it, so that it needs to be told which bits are.
+    fn open_page(&mut self, page: usize) -> bool {
+        self.written[page] = self.now;
+        match &mut self.gpu {
+            Some(gpu) => gpu.write(page, &self.memory),
+            None => {
+                self.settle_page(page);
+                false
+            }
+        }
+    }
+
+    /// Stores the bits of `mask` in the word the byte `at` is in, of a page opened for it;
+    /// `shared` is what [`Self::open_page`] said.
+    #[inline]
+    fn store(&self, at: usize, value: u32, mask: u32, shared: bool) {
+        self.memory.set_word(at, value, mask);
+        if shared && let Some(gpu) = &self.gpu {
+            gpu.masks.set_word(at, u32::MAX, mask);
+        }
+    }
+
+    /// The picture as a person sees it on the television. Called at the blank.
     pub fn screen(&mut self) -> Frame {
-        self.settle(&self.shown());
+        self.show().take()
+    }
+
+    /// As [`Self::screen`], or that picture once it is there: the graphics processor's are made
+    /// while the next one is drawn.
+    pub(super) fn show(&mut self) -> Picture {
+        let pages = self.registers.shown();
+        if self.gpu.is_some() {
+            self.flush_host();
+        }
+        if let Some(gpu) = &mut self.gpu {
+            return gpu.show(&pages, self.registers.clone(), self.television.clone(), &self.memory);
+        }
+        self.settle(&pages);
         let started = profile::start();
-        let screen = self.picture();
+        let mut television = self.television.lock().unwrap_or_else(PoisonError::into_inner);
+        let screen = television.picture(&self.registers, |at| self.memory.word(at));
         profile::end(profile::Part::Show, started);
-        screen
+        Picture::Made(screen)
     }
 
-    fn picture(&mut self) -> Frame {
-        let frame = self.frame();
-        if self.read(SMODE2) & 3 != 3 {
-            self.fields = [None, None];
-            return frame;
-        }
-        // The blank that ended this field has the register at the next one's already.
-        let odd = self.csr & CSR_FIELD == 0;
-        let (width, height) = (frame.width as usize, frame.height as usize);
-        let [last, before] = &self.fields;
-        let same =
-            |held: &Option<(bool, Frame)>, of: bool| held.as_ref().is_some_and(|(o, f)| *o == of && f.pixels.len() == frame.pixels.len());
-        let woven = same(last, !odd) && same(before, odd);
-        let mut out = Frame::new(width as u32, height as u32 * 2);
-        let line = |y: usize| y * width..(y + 1) * width;
-        draw::share_rows(&mut out.pixels, 2 * width, &|y, pair| {
-            let (first, second) = pair.split_at_mut(width);
-            let (own, other) = if odd { (second, first) } else { (first, second) };
-            own.copy_from_slice(&frame.pixels[line(y)]);
-            // The lines of this field above and below the other's line.
-            let (above, below) = if odd { (y.saturating_sub(1), y) } else { (y, (y + 1).min(height - 1)) };
-            // A row that is the same as two fields ago all along needs no look at each pixel.
-            let unmoved = |y: usize| before.as_ref().is_some_and(|(_, f)| f.pixels[line(y)] == frame.pixels[line(y)]);
-            if let Some((_, last)) = last
-                && woven
-                && unmoved(above)
-                && unmoved(below)
-            {
-                other.copy_from_slice(&last.pixels[line(y)]);
-                return;
-            }
-            for (x, out) in other.iter_mut().enumerate() {
-                let (a, b) = (frame.pixels[above * width + x], frame.pixels[below * width + x]);
-                let still = |y: usize, now: u32| before.as_ref().is_some_and(|(_, f)| near(f.pixels[y * width + x], now));
-                *out = match last {
-                    Some((_, last)) if woven && still(above, a) && still(below, b) => last.pixels[y * width + x],
-                    Some((_, last)) if woven => between(last.pixels[y * width + x], a, b),
-                    _ => (a & b) + ((a ^ b) >> 1 & 0x7f_7f7f),
-                };
-            }
-        });
-        self.fields.swap(0, 1);
-        self.fields[0] = Some((odd, frame));
-        out
-    }
-
-    /// The picture of one field: what the two read circuits show, the first mixed over the
-    /// second; a black one before a program set them up.
+    /// The picture of one field.
     pub fn frame(&self) -> Frame {
-        let circuits = [self.circuit(false), self.circuit(true)];
-        let edges = |pick: fn(&Circuit) -> (usize, usize)| circuits.iter().flatten().map(pick);
-        let left = edges(|c| c.at).map(|(x, _)| x).min().unwrap_or(0);
-        let top = edges(|c| c.at).map(|(_, y)| y).min().unwrap_or(0);
-        let width = edges(|c| (c.at.0 + c.size.0, 0)).map(|(x, _)| x).max().unwrap_or(0) - left;
-        let height = edges(|c| (0, c.at.1 + c.size.1)).map(|(_, y)| y).max().unwrap_or(0) - top;
-        if width == 0 || height == 0 || width > 1024 || height > 1100 {
-            return Frame::new(640, 448);
-        }
-        let pmode = self.read(PMODE);
-        let background = self.read(BGCOLOR) as u32 & 0xff_ffff;
-        let mut frame = Frame::new(width as u32, height as u32);
-        draw::share_rows(&mut frame.pixels, width, &|y, line| {
-            let rows = circuits.each_ref().map(|circuit| {
-                let c = circuit.as_ref()?;
-                let y = (y + top).checked_sub(c.at.1).filter(|y| *y < c.size.1)?;
-                Some(layout::row(c.format, c.base, c.stride, c.from.1 + y))
-            });
-            // Puts a circuit's part of the row into `line`, each pixel made of its colour and what is
-            // there.
-            let show = |n: usize, line: &mut [u32], mix: &dyn Fn(&mut [u32], &[u32])| {
-                let (Some(c), Some(row)) = (&circuits[n], &rows[n]) else { return };
-                let mask = u32::MAX >> (32 - bits_of(c.format));
-                let mut colours = [0; 1024];
-                let colours = &mut colours[..c.size.0];
-                for (x, colour) in colours.iter_mut().enumerate() {
-                    let (at, half) = row.at(c.from.0 + x);
-                    let value = self.memory.word(at) >> (8 * (at & 3) + if half { 4 } else { 0 });
-                    *colour = draw::widened(value & mask, c.format);
-                }
-                let first = c.at.0 - left;
-                mix(&mut line[first..first + c.size.0], colours);
-            };
-            let whole = |line: &mut [u32], colours: &[u32]| line.copy_from_slice(colours);
-            line.fill(background);
-            if pmode & 0x80 == 0 {
-                show(1, line, &whole);
-            }
-            let fixed = (pmode & 0x20 != 0).then(|| field(pmode, 8, 8) as u32);
-            // Nothing under it, or nothing of that seen: the first circuit as it is.
-            if circuits[1].is_none() && pmode & 0x80 == 0 || fixed == Some(255) {
-                show(0, line, &whole);
-            } else {
-                show(0, line, &|line, colours| {
-                    for (under, over) in line.iter_mut().zip(colours) {
-                        let alpha = fixed.unwrap_or((over >> 24) * 2).min(255);
-                        let part = |shift: u32| ((over >> shift & 0xff) * alpha + (*under >> shift & 0xff) * (255 - alpha)) / 255;
-                        *under = part(0) | part(8) << 8 | part(16) << 16;
-                    }
-                });
-            }
-            for pixel in line {
-                *pixel = (*pixel & 0xff) << 16 | *pixel & 0xff00 | *pixel >> 16 & 0xff;
-            }
-        });
-        frame
+        self.registers.frame(|at| self.memory.word(at))
     }
 
     // endregion
@@ -551,8 +457,8 @@ impl Chip {
     fn set_raw(&mut self, format: u32, base: usize, stride: usize, x: usize, y: usize, value: u32, keep: u32) {
         let (at, high) = layout::place(format, base, stride, x, y);
         let shift = 8 * (at & 3) + if high { 4 } else { 0 };
-        self.written[at % MEMORY / PAGE] = self.now;
-        self.memory.set_word(at, value << shift, (u32::MAX >> (32 - bits_of(format)) & !keep) << shift);
+        let shared = self.open_page(at % MEMORY / PAGE);
+        self.store(at, value << shift, (u32::MAX >> (32 - bits_of(format)) & !keep) << shift, shared);
     }
 
     /// The pixel at (`x`, `y`) of the buffer at the byte `base`, `stride` pixels wide, as red,
@@ -615,7 +521,7 @@ impl Chip {
     fn image_rows<const BITS: usize>(&mut self, transfer: &mut Transfer, bytes: &[u8]) {
         let total = transfer.columns * transfer.rows;
         let mask = u32::MAX >> (32 - BITS);
-        let (count, mut n, mut last) = (bytes.len() * 8 / BITS, 0, usize::MAX);
+        let (count, mut n, mut last, mut shared) = (bytes.len() * 8 / BITS, 0, usize::MAX, false);
         while n < count && transfer.at < total {
             let (column, line) = (transfer.at % transfer.columns, transfer.at / transfer.columns);
             let row = layout::row(transfer.format, transfer.base, transfer.width, (transfer.y + line) & 0x7ff);
@@ -624,8 +530,7 @@ impl Chip {
                 let (at, high) = row.at((transfer.x + column + k) & 0x7ff);
                 let page = at % MEMORY / PAGE;
                 if page != last {
-                    self.settle_page(page);
-                    self.written[page] = self.now;
+                    shared = self.open_page(page);
                     last = page;
                 }
                 let from = (n + k) * BITS;
@@ -635,7 +540,7 @@ impl Chip {
                     _ => u32::from_le_bytes([bytes[from / 8], bytes[from / 8 + 1], bytes[from / 8 + 2], bytes[from / 8 + 3]]),
                 };
                 let shift = 8 * (at & 3) + if high { 4 } else { 0 };
-                self.memory.set_word(at, (value & mask) << shift, mask << shift);
+                self.store(at, (value & mask) << shift, mask << shift, shared);
             }
             n += run;
             transfer.at += run;
@@ -663,8 +568,6 @@ impl Chip {
         while bit + bits <= bytes.len() * 8 && transfer.at < total {
             let (x, y) = (transfer.x + transfer.at % transfer.columns, transfer.y + transfer.at / transfer.columns);
             let (x, y) = (x & 0x7ff, y & 0x7ff);
-            let page = layout::place(transfer.format, transfer.base, transfer.width, x, y).0 % MEMORY / PAGE;
-            self.settle_page(page);
             let value = bytes[bit / 8..(bit + bits).div_ceil(8)].iter().rev().fold(0, |value, byte| value << 8 | u32::from(*byte));
             self.set_raw(transfer.format, transfer.base, transfer.width, x, y, value >> (bit % 8), 0);
             bit += bits;
@@ -856,7 +759,7 @@ impl Chip {
     fn start_transfer(&mut self, direction: u64) {
         self.split.clear();
         if direction == 2 {
-            self.flush();
+            self.flush_host();
         }
         let (columns, rows) = (field(self.trxreg, 0, 12) as usize, field(self.trxreg, 32, 12) as usize);
         match direction {
@@ -887,6 +790,23 @@ impl Chip {
                 let (dx, dy) = (field(self.trxpos, 32, 11) as usize, field(self.trxpos, 48, 11) as usize);
                 if columns * rows == 0 {
                     return;
+                }
+                if self.gpu.is_some() {
+                    // No block is smaller than eight by eight, and a rectangle may start within one.
+                    let rows_of = |from: usize| (from & !7..from + rows).step_by(8);
+                    let mut read = Pages::default();
+                    for y in rows_of(sy) {
+                        let row = layout::row(format, source, source_width, y);
+                        (sx & !7..sx + columns).step_by(8).for_each(|x| read.add(row.at(x).0 % MEMORY / PAGE));
+                    }
+                    let mut write = Pages::default();
+                    for y in rows_of(dy) {
+                        let row = layout::row(target_format, target, target_width, y);
+                        (dx & !7..dx + columns).step_by(8).for_each(|x| write.add(row.at(x).0 % MEMORY / PAGE));
+                    }
+                    read.join(&write);
+                    self.settle(&read);
+                    write.iter().for_each(|page| _ = self.open_page(page));
                 }
                 let memory = &self.memory;
                 let mut pixels = vec![0; columns * rows];
@@ -983,6 +903,7 @@ impl Chip {
         self.drawn[0] += 1;
         meter::add(meters::PRIMITIVES, 1);
         // What the last one was drawn by, unless a register of it was written since.
+        let same = matches!(&self.shaded, Some((of, _)) if *of == attributes);
         let shade = match &self.shaded {
             Some((of, shade)) if *of == attributes => shade.clone(),
             _ => {
@@ -991,8 +912,16 @@ impl Chip {
                 shade
             }
         };
+        // Before a primitive without a pixel is passed over: the next one may be drawn as it was.
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| !same) {
+            gpu.changed = true;
+        }
         let mut draw = Draw::new(kind, vertices, shade);
         if draw.is_empty() {
+            return;
+        }
+        if self.gpu.is_some() {
+            self.vertex_there(draw, context.tex0);
             return;
         }
         if self.waiting.is_large() || self.waiting.turns_away(&draw) {
@@ -1007,6 +936,38 @@ impl Chip {
             self.written[page] = self.now;
         }
         self.waiting.push(draw, &written);
+    }
+
+    /// Has the graphics processor draw a primitive, or the software renderer one that is not for it.
+    fn vertex_there(&mut self, mut draw: Draw, tex0: u64) {
+        let written = draw.written();
+        self.now += 1;
+        let mut gpu = self.gpu.take().expect("it draws there");
+        let paint = || Paint {
+            tex0,
+            palette: if draw.shade.textured && indexed(field(tex0, 20, 6) as u32) { self.palette(tex0) } else { Vec::new() },
+            alpha: [field(self.texa, 0, 8) as u32, field(self.texa, 32, 8) as u32].map(|alpha| alpha << 24),
+            clear: field(self.texa, 15, 1) != 0,
+        };
+        let taken = gpu.draw(&draw, &written, tex0, paint, &self.memory);
+        if !taken {
+            let mut pages = written[0];
+            pages.join(&written[1]);
+            pages.join(&draw.pages(draw.shade.depth));
+            gpu.fetch(&pages, &self.memory);
+            written.iter().flat_map(Pages::iter).for_each(|page| _ = gpu.write(page, &self.memory));
+        }
+        self.gpu = Some(gpu);
+        if !taken {
+            if draw.shade.textured {
+                draw.texels = Some(self.texels(&draw, tex0));
+            }
+            self.waiting.push(draw, &written);
+            self.flush_host();
+        }
+        for page in written.iter().flat_map(Pages::iter) {
+            self.written[page] = self.now;
+        }
     }
 
     fn shade(&self, attributes: u64, context: &Context) -> Shade {
@@ -1051,7 +1012,7 @@ impl Chip {
     /// The texture of a primitive, with every texel the primitive may reach decoded.
     fn texels(&mut self, draw: &Draw, tex0: u64) -> Texels {
         let format = field(tex0, 20, 6) as u32;
-        let indexed = matches!(format, PSMT8 | PSMT4 | PSMT8H | PSMT4HL | PSMT4HH);
+        let indexed = indexed(format);
         let wrap = draw.shade.wrap;
         let (width, height) = (wrap[0].extent(), wrap[1].extent());
         let (across, down) = (width.div_ceil(TILE.0), height.div_ceil(TILE.1));
@@ -1382,6 +1343,91 @@ mod tests {
             gs.frame().pixels
         };
         assert!(picture(false) == picture(true));
+    }
+
+    /// The same primitives by both renderers, in every format and with every blend: how many of
+    /// the frame's pixels are not the same, and of how many.
+    fn apart(frame: u32, texture: u32, seed: u32) -> Option<(usize, usize)> {
+        // Three vertices anywhere, `off` to the right.
+        let three = |gs: &mut Chip, any: &mut dyn FnMut(u64) -> u64, off: u64| {
+            for _ in 0..3 {
+                gs.register(reg::RGBAQ, any(1 << 24) | any(256) << 24 | u64::from((1.0 + any(4) as f32).to_bits()) << 32);
+                let share = |n: u64| u64::from((n as f32 / 32.0).to_bits());
+                gs.register(reg::ST, share(any(100)) | share(any(100)) << 32);
+                gs.register(reg::UV, any(1200) | any(1200) << 16);
+                gs.register(reg::XYZF2, (off + any(260 * 16)) | any(260 * 16) << 16 | any(5000) << 32 | any(256) << 56);
+            }
+        };
+        let picture = |there: bool| {
+            let mut gs = gs();
+            if there && let Err(why) = gs.accelerate() {
+                eprintln!("not compared: {why}");
+                return None;
+            }
+            let mut state = seed;
+            let mut any = |below: u64| {
+                state = state.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+                u64::from(state >> 8) % below
+            };
+            // A texture of 64 by 64 at the block 0x2000 and its table at 0x2400, of noise.
+            for y in 0..64 {
+                for x in 0..64 {
+                    gs.set_raw(texture, 0x20_0000, 64, x, y, any(1 << 24) as u32 * 0x101, 0);
+                }
+            }
+            for n in 0..256 {
+                gs.set_raw(0, 0x24_0000, 64, n % 16, n / 16, any(1 << 24) as u32 | (any(0x81) as u32) << 24, 0);
+            }
+            gs.register(reg::FRAME, 4 << 16 | u64::from(frame) << 24);
+            gs.register(reg::ZBUF, 0x80 | if bits_of(frame) == 16 { 2 << 24 } else { 0 });
+            gs.register(reg::SCISSOR, (255 << 16) | (255 << 48));
+            gs.register(reg::TEXA, 0x80 << 32 | 0x40 | 1 << 15);
+            for _ in 0..150 {
+                // Some are drawn as the last one was, which may have been off the screen.
+                let (new, off) = (any(3) != 0, if any(4) == 0 { 300 * 16 } else { 0 });
+                if !new {
+                    three(&mut gs, &mut any, off);
+                    continue;
+                }
+                gs.register(
+                    reg::TEX0,
+                    0x2000 | 1 << 14 | u64::from(texture) << 20 | 6 << 26 | 6 << 30 | any(8) << 34 | 0x2400 << 37 | 1 << 61,
+                );
+                gs.register(reg::TEX1, any(2) << 5);
+                gs.register(reg::CLAMP, any(16) | 5 << 4 | 40 << 14 | 9 << 24 | 50 << 34);
+                gs.register(reg::ALPHA, any(3) | any(3) << 2 | any(3) << 4 | any(3) << 6 | any(256) << 32);
+                gs.register(reg::COLCLAMP, any(2));
+                gs.register(reg::PABE, u64::from(any(8) == 0));
+                gs.register(reg::FBA, u64::from(any(8) == 0));
+                // One in a few with the alpha test, and with the destination's.
+                let tests = if any(3) == 0 { 1 | any(8) << 1 | any(256) << 4 | any(4) << 12 } else { 0 };
+                gs.register(reg::TEST, tests | u64::from(any(6) == 0) << 14 | any(2) << 15 | 1 << 16 | (1 + any(3)) << 17);
+                gs.register(reg::FRAME, 4 << 16 | u64::from(frame) << 24 | if any(5) == 0 { 0xff_00ff << 32 } else { 0 });
+                gs.register(reg::FOGCOL, any(1 << 24));
+                // Shading, a texture, fog, blending and the kind of coordinates.
+                gs.register(reg::PRIM, [0, 1, 3, 3, 3, 6, 6][any(7) as usize] | any(64) << 3 & !(1 << 7) | any(2) << 8);
+                three(&mut gs, &mut any, off);
+            }
+            gs.flush();
+            let of = |base: usize, format: u32| -> Vec<u32> {
+                (0..256 * 256).map(|n| draw::widened(gs.raw(format, base, 256, n % 256, n / 256), format)).collect()
+            };
+            Some(of(0, frame))
+        };
+        let (here, there) = (picture(false)?, picture(true)?);
+        Some((here.iter().zip(&there).filter(|(a, b)| a != b).count(), here.len()))
+    }
+
+    #[test]
+    fn the_graphics_processor_draws_what_the_host_does() {
+        let mut worst = Vec::new();
+        let frames = [0, PSMCT24, PSMCT16, PSMCT16S].into_iter().cycle();
+        for (frame, texture) in frames.zip([0, PSMCT24, PSMCT16, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH]) {
+            let Some((apart, of)) = apart(frame, texture, texture * 77 + 1) else { return };
+            worst.push((apart * 1000 / of, frame, texture));
+        }
+        worst.sort_unstable();
+        assert!(worst.last().is_some_and(|(apart, ..)| *apart < 10), "pixels in a thousand, frame, texture: {worst:?}");
     }
 
     #[test]

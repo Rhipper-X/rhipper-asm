@@ -31,6 +31,10 @@ impl Pages {
         self.0[page / 64 % 8] |= 1 << (page % 64);
     }
 
+    pub(super) fn remove(&mut self, page: usize) {
+        self.0[page / 64 % 8] &= !(1 << (page % 64));
+    }
+
     pub(super) fn holds(&self, page: usize) -> bool {
         self.0[page / 64 % 8] >> (page % 64) & 1 != 0
     }
@@ -266,7 +270,7 @@ pub(super) struct Draw {
     pub(super) v: [Vertex; 3],
     pub(super) shade: Shade,
     pub(super) texels: Option<Texels>,
-    bounds: Rect,
+    pub(super) bounds: Rect,
     /// Its pixels are drawn one at a time.
     pub(super) alone: bool,
 }
@@ -280,7 +284,10 @@ impl Draw {
         };
         let edge = |pick: fn(&Vertex) -> i32| {
             let all = v[..used].iter().map(pick);
-            (all.clone().min().unwrap_or(0) >> 4, (all.max().unwrap_or(0) >> 4) + 1)
+            let (low, high) = (all.clone().min().unwrap_or(0), all.max().unwrap_or(0));
+            // An area has the pixels whose corners are in it, those on its right and its bottom
+            // edge left out: one as large as its buffer has nothing of what is after it.
+            if kind > 2 { ((low + 15) >> 4, (high + 15) >> 4) } else { (low >> 4, (high >> 4) + 1) }
         };
         let ((left, right), (top, bottom)) = (edge(|v| v.x), edge(|v| v.y));
         let bounds = Rect::new(left, top, right, bottom).intersect(shade.scissor);
@@ -298,7 +305,8 @@ impl Draw {
         [self.pages(self.shade.frame), if depth { self.pages(self.shade.depth) } else { Pages::default() }]
     }
 
-    fn pages(&self, buffer: (usize, usize, u32)) -> Pages {
+    /// The pages of a buffer that the primitive's bounds are on.
+    pub(super) fn pages(&self, buffer: (usize, usize, u32)) -> Pages {
         let mut pages = Pages::default();
         let down = if is_16(buffer.2) { 64 } else { 32 };
         for y in self.bounds.top / down..=(self.bounds.bottom - 1) / down {
@@ -328,7 +336,7 @@ impl Draw {
     }
 
     /// A vertex's place on the texture, in texels.
-    fn texel(&self, v: &Vertex) -> [f64; 2] {
+    pub(super) fn texel(&self, v: &Vertex) -> [f64; 2] {
         if self.shade.fixed_uv {
             return v.uv.map(f64::from);
         }

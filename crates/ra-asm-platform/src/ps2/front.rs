@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use super::gs::{CSR, CSR_FIELD, CSR_FINISH, CSR_SIGNAL, CSR_VSINT, Chip, FINISH, FRESH, IMR, SIGNAL, field};
 use super::meters;
+use super::television::Picture;
 use super::vif::{self, Unit, Unpack};
 use super::vu::Vu;
 use crate::host::Frame;
@@ -63,7 +64,7 @@ struct Batch {
     /// Whether any step is the unit's.
     units: bool,
     /// What the chip showed.
-    picture: Option<Frame>,
+    picture: Option<Picture>,
 }
 
 /// The unit's thread: the unit while it is there, and the events its packets had in them.
@@ -132,7 +133,7 @@ impl Batch {
                 Step::Write(offset, value) => chip.write(offset, value),
                 Step::Blank => chip.vblank(),
                 Step::Forget => chip.forget(),
-                Step::Show => self.picture = Some(chip.screen()),
+                Step::Show => self.picture = Some(chip.show()),
                 Step::Load { .. } | Step::Unpack(..) | Step::Start { .. } | Step::Home => unreachable!("the unit's own"),
             }
         }
@@ -221,7 +222,7 @@ pub struct Gs {
     chip: Arc<Mutex<Chip>>,
     threads: Option<Threads>,
     /// The pictures done, and how many were asked for and not given yet.
-    pictures: VecDeque<Frame>,
+    pictures: VecDeque<Picture>,
     asked: usize,
     /// How many batches are on their way.
     flying: usize,
@@ -417,11 +418,12 @@ impl Gs {
         while self.pictures.is_empty() {
             self.wait();
         }
+        let picture = self.pictures.pop_front().map(Picture::take);
         if let Some(started) = started {
             meter::add(meters::WAIT_NANOS, started.elapsed().as_nanos() as u64);
         }
         self.asked -= 1;
-        self.pictures.pop_front()
+        picture
     }
 
     /// The picture of one field.
@@ -429,6 +431,15 @@ impl Gs {
         let mut chip = self.chip();
         chip.flush();
         chip.frame()
+    }
+
+    /// Has the host's graphics processor draw from here on, and says which that is.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none that can: the software renderer goes on.
+    pub fn accelerate(&mut self) -> Result<String, String> {
+        self.chip().accelerate()
     }
 
     /// The primitives and the pixels drawn so far.

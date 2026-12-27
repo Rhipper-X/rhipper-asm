@@ -387,6 +387,7 @@ pub mod raster;
 pub mod scanout;
 pub mod sector;
 pub mod thread;
+mod vulkan;
 #[cfg(windows)]
 pub mod window;
 

@@ -60,7 +60,8 @@ impl Beside {
         self.flying > 0 && self.pages.meets(pages)
     }
 
-    pub(super) fn holds(&self, page: usize) -> bool {
+    #[cfg(test)]
+    fn holds(&self, page: usize) -> bool {
         self.flying > 0 && self.pages.holds(page)
     }
 

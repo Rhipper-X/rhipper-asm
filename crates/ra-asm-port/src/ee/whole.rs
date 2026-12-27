@@ -597,6 +597,18 @@ fn moved(built: &str, beside: &Path) -> String {
     }
 }
 
+/// Has the host's graphics processor draw where `PS2_RENDERER` is `vulkan`, and in a window unless
+/// it is `software`; the software renderer does otherwise, and where there is none that can.
+fn accelerate(machine: &mut Machine, shown: bool) {
+    let asked = std::env::var("PS2_RENDERER").unwrap_or_default();
+    if asked == "vulkan" || shown && asked != "software" {
+        match machine.hardware.gs.accelerate() {
+            Ok(name) => println!("drawn by {name}"),
+            Err(why) => eprintln!("drawn in software: {why}"),
+        }
+    }
+}
+
 fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
     let Held { rom, code: kept, programs, disc } = held;
     let headless = args.first().is_some_and(|a| a == "--headless");
@@ -621,6 +633,7 @@ fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
         load(&mut machine, args.first().or(disc.as_ref()).map(Path::new))?;
         return play(&mut machine);
     }
+    accelerate(&mut machine, false);
     if let Some(disc) = &disc {
         insert(&mut machine, disc.as_ref())?;
         machine.hardware.drivers.sio2.cards[0] = Some(Card::open(&cache.join("card0.ps2"))?);
@@ -687,6 +700,7 @@ pub fn run_rom(run: Run) -> anyhow::Result<()> {
         load(&mut machine, run.disc)?;
         return play(&mut machine);
     };
+    accelerate(&mut machine, false);
     // A run that is looked at changes nothing of the user's.
     if let Some(disc) = run.disc {
         insert(&mut machine, disc)?;
@@ -775,6 +789,7 @@ pub fn play(machine: &mut Machine) -> anyhow::Result<()> {
         }
     };
     windowed();
+    accelerate(machine, true);
     let title = machine.hardware.drivers.cdvd.title().unwrap_or("PlayStation 2 BIOS").to_owned();
     let window = Window::open(&title).context("cannot open a window")?;
     let mut window = Shared(std::rc::Rc::new(std::cell::RefCell::new(window)));
