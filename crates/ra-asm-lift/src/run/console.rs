@@ -597,12 +597,13 @@ impl Runtime<'_> {
         // A program that waits comes round to the registers it had: one that computes (a
         // checksum over its code reads memory and stores nothing, too) never has the same twice.
         let registers = match interrupted {
-            Some(state) => vm.memory.read_vec(state, 32 * 8).map_or(0, |bytes| {
-                bytes.chunks_exact(8).fold(site ^ 0xcbf2_9ce4_8422_2325, |hash, word| {
-                    (hash ^ u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]]))
-                        .wrapping_mul(0x0100_0000_01b3)
+            Some(state) => {
+                let mut bytes = [0; 32 * 8];
+                vm.memory.read(state, &mut bytes).map_or(0, |()| {
+                    let words = bytes.as_chunks::<8>().0.iter();
+                    words.fold(site ^ 0xcbf2_9ce4_8422_2325, |hash, word| (hash ^ u64::from_le_bytes(*word)).wrapping_mul(0x0100_0000_01b3))
                 })
-            }),
+            }
             None => 0,
         };
         let familiar = machine.registers.contains(&registers);

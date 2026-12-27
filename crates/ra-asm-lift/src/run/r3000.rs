@@ -1071,14 +1071,18 @@ impl<'a> Runtime<'a> {
     }
 
     fn r3000_load(&mut self, vm: &mut Vm<'_>, state: u64, cpu: &mut Cpu) -> Result<(), Stop> {
+        // All at once: this runs at every look at the machine and at every way in and out.
+        let mut bytes = [0; 8 * (MIPS_LO as usize + 1)];
+        vm.memory.read(state, &mut bytes)?;
+        let held = bytes.as_chunks::<8>().0;
+        let word = |n: usize| u64::from_le_bytes(held[n]) as u32;
         for n in 1..32 {
-            cpu.r[n] = vm.memory.read_u64(state + 8 * n as u64)? as u32;
+            cpu.r[n] = word(n);
         }
+        (cpu.hi, cpu.lo) = (word(usize::from(MIPS_HI)), word(usize::from(MIPS_LO)));
         if let Some(gp) = self.processor()?.gp {
             cpu.r[28] = vm.memory.read_u64(gp)? as u32;
         }
-        cpu.hi = vm.memory.read_u64(state + 8 * u64::from(MIPS_HI))? as u32;
-        cpu.lo = vm.memory.read_u64(state + 8 * u64::from(MIPS_LO))? as u32;
         Ok(())
     }
 
@@ -1088,14 +1092,21 @@ impl<'a> Runtime<'a> {
         if let Some((n, value)) = cpu.load.take() {
             cpu.r[n] = value;
         }
-        for n in 1..32 {
-            vm.memory.write_u64(state + 8 * n as u64, sext(cpu.r[n]))?;
+        // From the first register on: the state's zero stays as it is.
+        let mut bytes = [0; 8 * MIPS_LO as usize];
+        for (n, held) in (1..).zip(bytes.as_chunks_mut::<8>().0) {
+            let value = match n {
+                1..32 => cpu.r[n],
+                32 => cpu.hi,
+                _ => cpu.lo,
+            };
+            *held = sext(value).to_le_bytes();
         }
+        vm.memory.write(state + 8, &bytes)?;
         if let Some(gp) = self.processor()?.gp {
             vm.memory.write_u64(gp, sext(cpu.r[28]))?;
         }
-        vm.memory.write_u64(state + 8 * u64::from(MIPS_HI), sext(cpu.hi))?;
-        vm.memory.write_u64(state + 8 * u64::from(MIPS_LO), sext(cpu.lo))
+        Ok(())
     }
 
     /// Runs the code at `entry` over the state at `state` until the function it starts returns:
