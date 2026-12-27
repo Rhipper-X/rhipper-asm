@@ -1453,7 +1453,7 @@ mod tests {
             // A texture of 64 by 64 at the block 0x2000 and its table at 0x2400, of noise.
             for y in 0..64 {
                 for x in 0..64 {
-                    gs.set_raw(texture, 0x20_0000, 64, x, y, any(1 << 24) as u32 * 0x101, 0);
+                    gs.set_raw(texture, 0x20_0000, 64, x, y, (any(1 << 24) as u32).wrapping_mul(0x101), 0);
                 }
             }
             for n in 0..256 {
