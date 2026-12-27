@@ -53,6 +53,11 @@ pub trait Video {
     /// reference; a picture to show takes none.
     fn video_memory(&mut self, _words: &[u16]) {}
 
+    /// Whether [`Video::video_memory`] is of any use to the host.
+    fn takes_video_memory(&self) -> bool {
+        false
+    }
+
     /// Called often between two frames, for a picture that has to answer the system meanwhile (a
     /// window's messages); `false` once the person closed it.
     fn idle(&mut self) -> bool {
@@ -308,6 +313,10 @@ impl Video for Capture {
         let done = until.as_mut().is_some_and(|until| until(&kept));
         kept.until = until;
         (kept.limit == 0 || number < kept.limit) && !done
+    }
+
+    fn takes_video_memory(&self) -> bool {
+        self.lock().video_memory.is_some()
     }
 
     fn video_memory(&mut self, words: &[u16]) {

@@ -323,6 +323,10 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         overlay::start(news)?;
     }
     shared::add_imports(imports);
+    if !headless && std::env::var_os(ra_asm_platform::psx::RENDERER).is_none() {
+        // SAFETY: the run's thread is not started yet: no other thread reads the environment.
+        unsafe { std::env::set_var(ra_asm_platform::psx::RENDERER, "vulkan") };
+    }
     if arguments.entries.is_some() || arguments.stats {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var("RA_RUN_STATS", "1") };

@@ -26,6 +26,8 @@ pub const MOVED: usize = 9;
 pub const HELD: usize = 10;
 /// The instructions run one at a time, not by compiled code.
 pub const INTERPRETED: usize = 11;
+/// The frames the host's graphics processor drew.
+pub const THERE: usize = 12;
 
 pub const CONSOLE: Console = Console { name: "PlayStation", rows };
 
@@ -78,7 +80,11 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
             value: format!("{:.0}%", 100.0 * drawing / cycles),
             details: vec![
                 format!("{} / {} cycles", gpu(drawing), gpu(cycles)),
-                format!("{:.1} ms here", millis(Part::Draw)),
+                if mean(THERE) > 0.0 {
+                    format!("Vulkan, {:.1} + {:.1} ms here", millis(Part::Draw), millis(Part::Show))
+                } else {
+                    format!("{:.1} ms here", millis(Part::Draw))
+                },
                 format!("{} shapes, {} px", short(mean(PRIMITIVES)), short(mean(PIXELS))),
             ],
             history: graph(&|r| of(r, r.counts[DRAWING])),

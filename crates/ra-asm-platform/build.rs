@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-const SHADERS: [&str; 2] = ["ps2/gpu/draw", "ps2/gpu/patch"];
+const SHADERS: [&str; 3] = ["ps2/gpu/draw", "ps2/gpu/patch", "psx/gpu/pixels"];
 
 fn main() {
     let out = std::env::var("OUT_DIR").expect("cargo names the folder");

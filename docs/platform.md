@@ -87,6 +87,13 @@ name (the TTY and `printf`, files through the host's storage, the string and mem
 heap, events, the pad driver, the root counters, the handler chains, the exit hook) and the two
 critical-section system calls.
 
+A port in a window has the host's graphics processor do the GPU's drawing, and the software renderer
+where there is no Vulkan 1.1 or no window; `PSX_RENDERER` picks `vulkan` or `software` for either.
+The Vulkan renderer (`psx/gpu/renderer.rs`) is a compute shader over a copy of the video memory with
+the GPU's own integer arithmetic, so its pixels are the software renderer's, bit for bit: texels,
+dithering, the four blends and the mask bit. The rows a shape covers, which its time is counted by,
+are still found on the processor, and a shape that reads what it draws over is drawn there.
+
 **PlayStation 2 (`ps2`).** The EE's side: the interrupt controller, the timers, the serial port,
 the GIF with its DMA channel (normal and chained), the graphics synthesizer (the GIF's three packet
 forms, the general registers, points, lines, strips, fans and sprites, shading, texturing with the
