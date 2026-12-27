@@ -528,11 +528,10 @@ fn run(held: Held, args: &[String]) -> anyhow::Result<()> {
     for frame in 1..=frames {
         hold(&mut machine, &press, frame);
         machine.frame();
-        let screen = machine.hardware.gs.screen();
+        let wanted = args.get(2).filter(|_| frame % every == 0 || frame + 6 > frames);
+        let screen = if wanted.is_some() { Some(machine.hardware.gs.screen()) } else { machine.hardware.gs.next_screen() };
         meter::frame(std::time::Duration::from_micros(16_683), std::time::Duration::ZERO);
-        if let Some(name) = args.get(2)
-            && (frame % every == 0 || frame + 6 > frames)
-        {
+        if let (Some(name), Some(screen)) = (wanted, screen) {
             let mut out = format!("P6 {} {} 255\n", screen.width, screen.height).into_bytes();
             out.extend(screen.pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
             std::fs::write(format!("{name}{frame:05}.ppm"), out)?;
@@ -693,7 +692,9 @@ pub fn play(machine: &mut Machine) -> anyhow::Result<()> {
             eprintln!("ra: the console's settings are not kept: {why}");
         }
         window.play(&std::mem::take(&mut machine.hardware.drivers.spu.out), spu2::RATE);
-        if !window.present(&machine.hardware.gs.screen()) {
+        if let Some(screen) = machine.hardware.gs.next_screen()
+            && !window.present(&screen)
+        {
             return Ok(());
         }
     }

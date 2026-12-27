@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use super::gs::Gs;
+use super::front::Gs;
 
 /// The quadwords the interface holds.
 const ROOM: usize = 16;

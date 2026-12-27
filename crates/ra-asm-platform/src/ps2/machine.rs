@@ -11,17 +11,17 @@ use std::time::Instant;
 
 use super::drivers::{self, Drivers, line};
 use super::ee::{self, Ee};
+use super::front::Gs;
 use super::gif::Third;
-use super::gs::Gs;
 use super::iop::{self, Iop};
 use super::ipu::Ipu;
 use super::meters;
 use super::native::{Native, Processor, Watch};
-use super::vif::{Ask, Vif};
+use super::vif::{Ask, Near, Unit, Vif};
 use super::vu::Vu;
 use super::{NTSC, RAM_SIZE, SCRATCHPAD, Timer, intc};
 use crate::clock::Scheduler;
-use crate::{meter, profile};
+use crate::meter;
 
 /// The boot ROM's size, and its physical address on both processors.
 pub const ROM: usize = 4 << 20;
@@ -124,7 +124,6 @@ pub struct Hardware {
     third: Third,
     pub drivers: Drivers,
     vu0: Vu,
-    vu1: Vu,
     vif: [Vif; 2],
     ipu: Ipu,
     /// The interrupt controller's line is still on its way, for [`HELD`].
@@ -210,7 +209,6 @@ impl Machine {
                 third: Third::default(),
                 drivers: Drivers::new(),
                 vu0: Vu::new(0x1000),
-                vu1: Vu::new(0x4000),
                 vif: [Vif::default(), Vif::default()],
                 ipu: Ipu::default(),
                 held: false,
@@ -247,13 +245,13 @@ impl Machine {
     pub fn compile_programs_with(&mut self, compilers: [Box<dyn super::vu::native::Compiler>; 2]) {
         let [first, second] = compilers;
         self.hardware.vu0.compile_with(first, true);
-        self.hardware.vu1.compile_with(second, false);
+        self.hardware.gs.unit().compile_with(second, false);
     }
 
     /// Has the vector units' programs run both compiled and interpreted, and say where they part.
     pub fn shadow_programs(&mut self) {
         self.hardware.vu0.shadow();
-        self.hardware.vu1.shadow();
+        self.hardware.gs.unit().shadow();
     }
 
     /// The regions of code the run asked its compiler for, and those it has.
@@ -462,6 +460,16 @@ impl Machine {
     }
 }
 
+/// Gives `vif` the first of `words`, or as many as are plain data: how many that was.
+fn feed_some(vif: &mut Vif, words: &[u32], unit: &mut impl Unit) -> usize {
+    let data = vif.feed_data(words, unit);
+    if data > 0 {
+        return data;
+    }
+    vif.feed(words[0], unit);
+    1
+}
+
 impl Hardware {
     fn advance(&mut self, cycles: u32) {
         self.drivers.tick(cycles / RATIO);
@@ -507,7 +515,7 @@ impl Hardware {
 
     /// The state of the interrupts, the channels and the SIF, for a look at what each side waits
     /// for.
-    pub fn report(&self) -> String {
+    pub fn report(&mut self) -> String {
         use std::fmt::Write as _;
         let mut out = format!(
             "intc {:#x} mask {:#x}  dmac {:#x}  shared {:x?}
@@ -518,7 +526,9 @@ iop stat {:#x} mask {:#x}",
             out,
             "
 vu1 {:?}  vu0 {:?}  gs {:?}",
-            self.vu1.ran, self.vu0.ran, self.gs.drawn
+            { self.gs.unit().ran },
+            self.vu0.ran,
+            self.gs.drawn()
         );
         let _ = write!(
             out,
@@ -637,21 +647,19 @@ iop channel {n}: {:x?}",
     /// Words for the interface of a vector unit: the whole quadwords it took. All, unless it may
     /// `stop` before one its stream does not get to.
     fn feed(&mut self, second: bool, words: &[u32], stop: bool) -> usize {
+        let n = usize::from(second);
         let mut at = 0;
         while at < words.len() {
-            if stop && at % 4 == 0 && self.vif[usize::from(second)].waits() {
+            if stop && at % 4 == 0 && self.vif[n].waits() {
                 break;
             }
-            let (vif, vu) = if second { (&mut self.vif[1], &mut self.vu1) } else { (&mut self.vif[0], &mut self.vu0) };
-            let data = vif.feed_data(&words[at..], &mut self.gs);
-            if data > 0 {
-                at += data;
-                continue;
-            }
-            vif.feed(words[at], vu, &mut self.gs);
-            at += 1;
-            if vif.asks.is_some() {
-                self.answer(usize::from(second));
+            at += if second {
+                feed_some(&mut self.vif[1], &words[at..], &mut self.gs)
+            } else {
+                feed_some(&mut self.vif[0], &words[at..], &mut Near { vu: &mut self.vu0, gs: &mut self.gs })
+            };
+            if self.vif[n].asks.is_some() {
+                self.answer(n);
             }
         }
         self.vif_interrupt(second);
@@ -672,8 +680,11 @@ iop channel {n}: {:x?}",
                 }
                 Ask::End => self.open_third(),
             }
-            let vu = if n == 1 { &mut self.vu1 } else { &mut self.vu0 };
-            self.vif[n].go_on(vu, &mut self.gs);
+            if n == 1 {
+                self.vif[1].go_on(&mut self.gs);
+            } else {
+                self.vif[0].go_on(&mut Near { vu: &mut self.vu0, gs: &mut self.gs });
+            }
         }
     }
 
@@ -781,13 +792,10 @@ iop channel {n}: {:x?}",
 
     /// Runs channel `n`, from its start or from where its data was held up.
     fn go_on(&mut self, n: usize) {
-        // What of it the synthesizer drew and decoded is counted there.
-        let before = profile::nanos();
         let started = meter::on().then(Instant::now);
         let (moved, done) = self.transfer(n);
         if let Some(started) = started {
-            let spent: u64 = profile::nanos().iter().zip(before).map(|(now, before)| now - before).sum();
-            meter::add(meters::DMA_NANOS, (started.elapsed().as_nanos() as u64).saturating_sub(spent));
+            meter::add(meters::DMA_NANOS, started.elapsed().as_nanos() as u64);
         }
         if done {
             self.clock.after(u64::from(moved.max(1)) * 2 + 16, Event::Dma(n));
@@ -1225,8 +1233,11 @@ iop channel {n}: {:x?}",
             }
             0x1000_3800..=0x1000_3fff => {
                 let n = usize::from(at & 0x400 != 0);
-                let vu = if n == 1 { &mut self.vu1 } else { &mut self.vu0 };
-                self.vif[n].write(at, value, vu, &mut self.gs);
+                if n == 1 {
+                    self.vif[1].write(at, value, &mut self.gs);
+                } else {
+                    self.vif[0].write(at, value, &mut Near { vu: &mut self.vu0, gs: &mut self.gs });
+                }
                 self.answer(n);
                 self.vif_interrupt(n == 1);
                 if at & 0x1f0 == 0x10 && self.runs(n) && !self.ending(n) && !self.vif[n].waits() {
@@ -1266,10 +1277,11 @@ iop channel {n}: {:x?}",
                 }
                 1 => (&mut self.vu0.memory, place & 0xfff),
                 2 => {
-                    self.vu1.changed = true;
-                    (&mut self.vu1.program, place & 0x3fff)
+                    let unit = self.gs.unit();
+                    unit.changed = true;
+                    (&mut unit.program, place & 0x3fff)
                 }
-                _ => (&mut self.vu1.memory, place & 0x3fff),
+                _ => (&mut self.gs.unit().memory, place & 0x3fff),
             }),
             0x1c00_0000..=0x1c1f_ffff => Some((&mut self.drivers.ram, place & (drivers::RAM - 1))),
             ROM_AT..=0x1fff_ffff => Some((&mut self.rom, place & (ROM - 1))),

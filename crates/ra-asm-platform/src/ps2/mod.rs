@@ -17,6 +17,7 @@ mod draw;
 pub mod drivers;
 pub mod ee;
 mod float;
+pub mod front;
 pub mod gif;
 pub mod gs;
 pub mod iop;
@@ -157,7 +158,7 @@ impl Timer {
 pub struct Ps2 {
     host: Host,
     clock: Scheduler<Event>,
-    pub gs: gs::Gs,
+    pub gs: front::Gs,
     i_stat: u32,
     i_mask: u32,
     d_stat: u32,
@@ -178,7 +179,7 @@ impl Ps2 {
         Self {
             host,
             clock,
-            gs: gs::Gs::new(),
+            gs: front::Gs::new(),
             i_stat: 0,
             i_mask: 0,
             d_stat: 0,
@@ -493,7 +494,6 @@ mod tests {
         ps2.write(&mut ram, GIF_CHANNEL, 32, 0x101);
         assert_eq!(ps2.read(&mut ram, GIF_CHANNEL, 32) & 0x100, 0, "the channel stopped");
         assert_ne!(ps2.read(&mut ram, D_STAT, 32) & 4, 0, "its interrupt is pending");
-        ps2.gs.flush();
         let frame = ps2.gs.frame();
         assert_eq!((frame.pixels[0], frame.pixels[7 * 640 + 7], frame.pixels[8]), (0x00ff_0000, 0x00ff_0000, 0));
     }

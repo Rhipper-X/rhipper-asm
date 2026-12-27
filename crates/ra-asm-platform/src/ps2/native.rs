@@ -652,8 +652,8 @@ impl Watch {
 
 struct Installed {
     compiled: Rc<Compiled>,
-    /// The pages of the RAM its words are in.
-    pages: Vec<u32>,
+    /// The pages its words are at, and those of the memory they are in.
+    pages: Rc<Vec<(u32, u32)>>,
 }
 
 /// The compiled code of a run.
@@ -663,6 +663,8 @@ pub struct Native {
     /// Everything compiled, by entry: the memory holds one at a time of those at one address.
     known: HashMap<u32, Vec<Rc<Compiled>>>,
     installed: HashMap<u32, Installed>,
+    /// The pages of all of it that the map has a say in, and those of the memory they are.
+    mapped: HashSet<(u32, u32)>,
     slots: Vec<Slot>,
     /// How often the interpreter came to an address with no code.
     heat: HashMap<u32, u32>,
@@ -711,7 +713,7 @@ impl Native {
             self.written::<C>(hardware);
         }
         if std::mem::take(&mut core.link().remapped) {
-            self.remapped();
+            self.remapped(core);
         }
         let at = core.pc();
         let place = at as usize / 4 % FAST;
@@ -744,6 +746,10 @@ impl Native {
         if let Some(installed) = self.installed.get(&at) {
             self.slots[at as usize / 4 % FAST] = Slot::of(&installed.compiled, at);
             return true;
+        }
+        if core.place(at).is_none() {
+            // Looked at once it is mapped.
+            return false;
         }
         let heat = self.heat.entry(at).or_default();
         *heat += 1;
@@ -787,15 +793,20 @@ impl Native {
         let mut pages = Vec::new();
         for (start, words) in &compiled.ranges {
             for at in (*start..).step_by(4).take(words.len()) {
-                let Some(at) = core.place(at).filter(|&at| u64::from(at) < C::RAM) else { continue };
-                let (page, word) = (at >> 12, at as usize / 4);
-                watch.words[word / 64] |= 1 << (word % 64);
-                if !pages.contains(&page) {
+                let Some(place) = core.place(at) else { continue };
+                let page = (at >> 12, place >> 12);
+                if pages.last() != Some(&page) && !pages.contains(&page) {
                     pages.push(page);
+                }
+                if u64::from(place) < C::RAM {
+                    let word = place as usize / 4;
+                    watch.words[word / 64] |= 1 << (word % 64);
                 }
             }
         }
-        for &page in &pages {
+        self.mapped.extend(pages.iter().filter(|(at, _)| at >> 18 != 2));
+        let pages = Rc::new(pages);
+        for &(_, page) in pages.iter().filter(|(_, page)| u64::from(*page) << 12 < C::RAM) {
             // A store to the page is the machine's from now on.
             if !std::mem::replace(&mut watch.pages[page as usize], true) {
                 core.link().forget();
@@ -826,12 +837,19 @@ impl Native {
     fn written<C: Core>(&mut self, hardware: &mut Hardware) {
         let written = C::watch(hardware).take();
         let gone: Vec<u32> =
-            self.installed.iter().filter(|(_, i)| i.pages.iter().any(|page| written.contains(page))).map(|(at, _)| *at).collect();
+            self.installed.iter().filter(|(_, i)| i.pages.iter().any(|(_, page)| written.contains(page))).map(|(at, _)| *at).collect();
         self.remove(&gone);
     }
 
-    fn remapped(&mut self) {
-        let gone: Vec<u32> = self.installed.keys().copied().filter(|at| at >> 30 != 2).collect();
+    /// Takes out the code whose addresses are of another place in memory now, or of none.
+    fn remapped<C: Core>(&mut self, core: &C) {
+        let moved = |&(at, page): &(u32, u32)| core.place(at << 12).map(|place| place >> 12) != Some(page);
+        // A system call or two of every frame ends here, and most move nothing.
+        if !self.mapped.iter().any(moved) {
+            return;
+        }
+        self.mapped.retain(|page| !moved(page));
+        let gone: Vec<u32> = self.installed.iter().filter(|(_, i)| i.pages.iter().any(moved)).map(|(at, _)| *at).collect();
         self.remove(&gone);
         self.heat.retain(|at, _| at >> 30 == 2);
     }

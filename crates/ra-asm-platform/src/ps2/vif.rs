@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use super::gs::Gs;
+use super::front::Gs;
 use super::vu::Vu;
 
 #[derive(Default)]
@@ -51,9 +51,56 @@ const BROKEN: u32 = 1 << 9;
 const STALLED: u32 = 1 << 10;
 const CALLED: u32 = 1 << 11;
 
-/// Hands the packet at `at` of a unit's memory to the synthesizer, to the tag that ends it. One
-/// that ends nowhere in the memory is dropped whole: the BIOS's own first program sends such a one.
-pub fn kick(gs: &mut Gs, memory: &[u8], at: usize) {
+/// What an interface has its unit do, in this order.
+pub trait Unit {
+    /// Has `words` in the program memory from the byte `at` on.
+    fn load(&mut self, at: usize, words: &[u32]);
+    /// Writes `data` as `unpack` has it, and returns the row as that leaves it.
+    fn unpack(&mut self, unpack: Unpack, data: &[u32]) -> [u32; 4];
+    /// Starts the program at the pair `at`, or goes on where the last one ended.
+    fn start(&mut self, at: Option<u16>, top: u16, itop: u16);
+    /// Hands quadwords straight to the synthesizer.
+    fn packet(&mut self, words: &[u32]);
+}
+
+/// A unit that does everything at once.
+pub struct Near<'a> {
+    pub vu: &'a mut Vu,
+    pub gs: &'a mut Gs,
+}
+
+impl Unit for Near<'_> {
+    fn load(&mut self, at: usize, words: &[u32]) {
+        load(self.vu, at, words);
+    }
+
+    fn unpack(&mut self, mut unpack: Unpack, data: &[u32]) -> [u32; 4] {
+        unpack.write(data, &mut self.vu.memory);
+        unpack.row
+    }
+
+    fn start(&mut self, at: Option<u16>, top: u16, itop: u16) {
+        (self.vu.top, self.vu.itop) = (top, itop);
+        self.vu.run(at, &mut |memory, at| kick(memory, at, |words| self.gs.gif_all(words)));
+    }
+
+    fn packet(&mut self, words: &[u32]) {
+        self.gs.gif_all(words);
+    }
+}
+
+pub fn load(vu: &mut Vu, at: usize, words: &[u32]) {
+    let size = vu.program.len();
+    vu.changed = true;
+    for (n, word) in words.iter().enumerate() {
+        let at = (at + 4 * n) % size;
+        vu.program[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// Hands the packet at `at` of a unit's memory on, to the tag that ends it. One that ends nowhere
+/// in the memory is dropped whole: the BIOS's own first program sends such a one.
+pub fn kick(memory: &[u8], at: usize, mut give: impl FnMut(&[u32])) {
     let quadword = |n: usize| {
         let at = (at + 16 * n) % memory.len();
         [0, 8].map(|half| u64::from_le_bytes(memory[at + half..at + half + 8].try_into().unwrap_or_default()))
@@ -78,9 +125,16 @@ pub fn kick(gs: &mut Gs, memory: &[u8], at: usize) {
             break;
         }
     }
-    for n in 0..length {
-        let [low, high] = quadword(n);
-        gs.gif(low, high);
+    let mut words = [[0; 4]; 64];
+    for first in (0..length).step_by(words.len()) {
+        let words = &mut words[..(length - first).min(64)];
+        for (n, words) in words.iter_mut().enumerate() {
+            let at = (at + 16 * (first + n)) % memory.len();
+            for (word, bytes) in words.iter_mut().zip(memory[at..at + 16].as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*bytes);
+            }
+        }
+        give(words.as_flattened());
     }
 }
 
@@ -91,26 +145,26 @@ impl Vif {
     }
 
     /// Takes the words that wait, as far as nothing holds the stream up.
-    pub fn go_on(&mut self, vu: &mut Vu, gs: &mut Gs) {
+    pub fn go_on(&mut self, unit: &mut impl Unit) {
         while !self.waits()
             && let Some(word) = self.queue.pop_front()
         {
-            self.take(word, vu, gs);
+            self.take(word, unit);
         }
     }
 
     /// Takes one word of the stream, which waits while the stream stands.
-    pub fn feed(&mut self, word: u32, vu: &mut Vu, gs: &mut Gs) {
+    pub fn feed(&mut self, word: u32, unit: &mut impl Unit) {
         if self.waits() {
             self.queue.push_back(word);
         } else {
-            self.take(word, vu, gs);
+            self.take(word, unit);
         }
     }
 
     /// Takes as many of `words` as are nothing but data of the command under way, and leaves its
     /// last to [`Self::feed`]: how many that was.
-    pub fn feed_data(&mut self, words: &[u32], gs: &mut Gs) -> usize {
+    pub fn feed_data(&mut self, words: &[u32], unit: &mut impl Unit) -> usize {
         if self.wanted < 2 || self.waits() || !self.queue.is_empty() {
             return 0;
         }
@@ -120,7 +174,7 @@ impl Vif {
                 return 0;
             }
             count &= !3;
-            gs.gif_all(&words[..count]);
+            unit.packet(&words[..count]);
         } else {
             self.data.extend_from_slice(&words[..count]);
         }
@@ -155,7 +209,7 @@ impl Vif {
     }
 
     /// Writes the register at `at`; what stood may go on.
-    pub fn write(&mut self, at: u32, value: u32, vu: &mut Vu, gs: &mut Gs) {
+    pub fn write(&mut self, at: u32, value: u32, unit: &mut impl Unit) {
         match at & 0x1f0 {
             0x10 => {
                 if value & 1 != 0 {
@@ -169,7 +223,7 @@ impl Vif {
                 }
                 if value & 8 != 0 {
                     self.held &= MARKED;
-                    self.go_on(vu, gs);
+                    self.go_on(unit);
                 }
             }
             0x30 => {
@@ -185,7 +239,7 @@ impl Vif {
         }
     }
 
-    fn take(&mut self, word: u32, vu: &mut Vu, gs: &mut Gs) {
+    fn take(&mut self, word: u32, unit: &mut impl Unit) {
         if self.wanted == 0 {
             self.command = word;
             self.wanted = self.length(word);
@@ -194,14 +248,13 @@ impl Vif {
             self.wanted -= 1;
             // A packet for the synthesizer goes on as it comes.
             if self.command >> 24 & 0x7e == 0x50 && self.data.len() == 4 {
-                let [a, b, c, d] = [0, 1, 2, 3].map(|n| u64::from(self.data[n]));
-                gs.gif(a | b << 32, c | d << 32);
+                unit.packet(&self.data);
                 self.data.clear();
             }
         }
         if self.wanted == 0 {
             let data = std::mem::take(&mut self.data);
-            self.run(&data, vu, gs);
+            self.run(&data, unit);
             self.data = data;
             self.data.clear();
             if self.command >> 31 != 0 {
@@ -236,7 +289,7 @@ impl Vif {
         (self.cycle.0 as usize, whole(self.cycle.1))
     }
 
-    fn run(&mut self, data: &[u32], vu: &mut Vu, gs: &mut Gs) {
+    fn run(&mut self, data: &[u32], unit: &mut impl Unit) {
         let immediate = self.command & 0xffff;
         let four = |data: &[u32]| [data[0], data[1], data[2], data[3]];
         match self.command >> 24 & 0x7f {
@@ -255,41 +308,70 @@ impl Vif {
                 self.mark = immediate;
                 self.held |= MARKED;
             }
-            0x14 | 0x15 => self.start(Some(immediate as u16), vu, gs),
-            0x17 => self.start(None, vu, gs),
+            0x14 | 0x15 => self.start(Some(immediate as u16), unit),
+            0x17 => self.start(None, unit),
             0x20 => self.mask = data[0],
             0x30 => self.row = four(data),
             0x31 => self.column = four(data),
-            0x4a => {
-                let size = vu.program.len();
-                vu.changed = true;
-                for (n, word) in data.iter().enumerate() {
-                    let at = (immediate as usize * 8 + 4 * n) % size;
-                    vu.program[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                }
-            }
-            code @ 0x60..=0x7f => self.unpack(code, data, vu),
+            0x4a => unit.load(immediate as usize * 8, data),
+            0x60..=0x7f => self.row = unit.unpack(self.unpacking(), data),
             _ => {}
         }
     }
 
-    fn start(&mut self, at: Option<u16>, vu: &mut Vu, gs: &mut Gs) {
-        vu.top = self.tops as u16;
-        vu.itop = self.itops as u16;
+    fn start(&mut self, at: Option<u16>, unit: &mut impl Unit) {
+        let (top, itop) = (self.tops as u16, self.itops as u16);
         // The two halves of the memory change places.
         self.second = !self.second;
         self.tops = self.base + if self.second { self.offset } else { 0 };
-        vu.run(at, &mut |memory, at| kick(gs, memory, at));
+        unit.start(at, top, itop);
     }
 
-    fn unpack(&mut self, code: u32, data: &[u32], vu: &mut Vu) {
+    /// The write to the unit's memory that the command under way is.
+    fn unpacking(&self) -> Unpack {
         let (cl, wl) = self.cycles();
+        Unpack {
+            command: self.command,
+            at: (self.command & 0x3ff) as usize + if self.command & 1 << 15 != 0 { self.tops as usize } else { 0 },
+            cl,
+            wl,
+            mask: self.mask,
+            mode: self.mode,
+            row: self.row,
+            column: self.column,
+        }
+    }
+}
+
+/// Packed vectors on their way to a unit's memory, with all that says how they go in.
+#[derive(Debug, Clone, Copy)]
+pub struct Unpack {
+    command: u32,
+    at: usize,
+    cl: usize,
+    wl: usize,
+    mask: u32,
+    mode: u32,
+    /// What is added, or written in place of the data; some modes keep the sums in it.
+    pub row: [u32; 4],
+    column: [u32; 4],
+}
+
+impl Unpack {
+    /// Whether the row is another one afterwards.
+    pub fn sums(&self) -> bool {
+        self.mode >= 2
+    }
+
+    /// Writes the vectors of `data`.
+    pub fn write(&mut self, data: &[u32], memory: &mut [u8]) {
+        let (cl, wl, mut at) = (self.cl, self.wl, self.at);
+        let code = self.command >> 24 & 0x7f;
         let count = match self.command >> 16 & 0xff {
             0 => 256,
             n => n as usize,
         };
         let unsigned = self.command & 1 << 14 != 0;
-        let mut at = (self.command & 0x3ff) as usize + if self.command & 1 << 15 != 0 { self.tops as usize } else { 0 };
         let (parts, width) = ((code >> 2 & 3) as usize + 1, [4, 2, 1, 2][(code & 3) as usize]);
         let five = code & 0xf == 0xf;
         // Elements are at multiples of their width, so each is in one word.
@@ -321,7 +403,7 @@ impl Vif {
                 };
                 taken += 1;
             }
-            self.place(at, vector, step.min(3), code & 0x10 != 0, five, vu);
+            self.place(at, vector, step.min(3), code & 0x10 != 0, five, memory);
             at += 1;
             step += 1;
             if step >= wl {
@@ -332,10 +414,10 @@ impl Vif {
     }
 
     /// Writes one vector, each lane its data, the row's, the column's or nothing.
-    fn place(&mut self, at: usize, vector: [u32; 4], step: usize, masked: bool, plain: bool, vu: &mut Vu) {
-        let at = at * 16 % vu.memory.len();
+    fn place(&mut self, at: usize, vector: [u32; 4], step: usize, masked: bool, plain: bool, memory: &mut [u8]) {
+        let at = at * 16 % memory.len();
         if !masked && (plain || self.mode == 0) {
-            for (into, value) in vu.memory[at..at + 16].as_chunks_mut::<4>().0.iter_mut().zip(vector) {
+            for (into, value) in memory[at..at + 16].as_chunks_mut::<4>().0.iter_mut().zip(vector) {
                 *into = value.to_le_bytes();
             }
             return;
@@ -355,7 +437,7 @@ impl Vif {
                 2 => self.column[step],
                 _ => continue,
             };
-            vu.memory[at + 4 * lane..at + 4 * lane + 4].copy_from_slice(&value.to_le_bytes());
+            memory[at + 4 * lane..at + 4 * lane + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
 }
@@ -379,7 +461,7 @@ mod tests {
         let (mut vif, mut vu, mut gs) = (Vif::default(), Vu::new(0x4000), Gs::new());
         // `stcycl 2, 1`, then two `v2-16` vectors at quadword 3.
         for word in [0x0100_0102, 0x6502_0003, 0xffff_0001, 0x0004_0003] {
-            vif.feed(word, &mut vu, &mut gs);
+            vif.feed(word, &mut Near { vu: &mut vu, gs: &mut gs });
         }
         assert_eq!((word(&vu, 3, 0), word(&vu, 3, 1)), (1, u32::MAX));
         assert_eq!((word(&vu, 4, 0), word(&vu, 5, 0), word(&vu, 5, 1)), (0, 3, 4));
@@ -388,13 +470,14 @@ mod tests {
     #[test]
     fn the_stream_stands_behind_a_command_that_interrupts() {
         let (mut vif, mut vu, mut gs) = (Vif::default(), Vu::new(0x4000), Gs::new());
+        let mut unit = Near { vu: &mut vu, gs: &mut gs };
         // `itop 1` that interrupts, then `itop 2`.
         for word in [0x8400_0001, 0x0400_0002] {
-            vif.feed(word, &mut vu, &mut gs);
+            vif.feed(word, &mut unit);
         }
         assert!(vif.calls && vif.waits());
         assert_eq!((vif.itops, vif.read(0) & (CALLED | STALLED)), (1, CALLED | STALLED));
-        vif.write(0x10, 8, &mut vu, &mut gs);
+        vif.write(0x10, 8, &mut unit);
         assert_eq!((vif.itops, vif.read(0)), (2, 0));
     }
 
@@ -403,7 +486,7 @@ mod tests {
         let (mut vif, mut vu, mut gs) = (Vif::default(), Vu::new(0x4000), Gs::new());
         // A program of one pair, the end's mark in both.
         for word in [0x0300_0010, 0x0200_0100, 0x4a02_0000, 0, 0x4000_02ff, 0, 0x4000_02ff, 0x1400_0000] {
-            vif.feed(word, &mut vu, &mut gs);
+            vif.feed(word, &mut Near { vu: &mut vu, gs: &mut gs });
         }
         assert_eq!((vu.top, vif.tops), (0x10, 0x110));
     }

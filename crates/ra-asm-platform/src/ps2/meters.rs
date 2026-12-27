@@ -68,12 +68,9 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
     let cycles = mean(CYCLES).max(1.0);
     let (ee, iop) = (mean(EE_RAN), mean(IOP_RAN));
     // What is left of the work once the others' is taken out is the main processor's.
-    let transfers = (millis(DMA_NANOS) - millis(VU_NANOS)).max(0.0);
-    let others = millis(IOP_NANOS)
-        + millis(DEVICE_NANOS)
-        + millis(VU_NANOS)
-        + transfers
-        + [Part::Draw, Part::Decode, Part::Show].map(part).iter().sum::<f64>();
+    // The second vector unit and the synthesizer run beside it.
+    let transfers = millis(DMA_NANOS);
+    let others = millis(IOP_NANOS) + millis(DEVICE_NANOS) + transfers + millis(WAIT_NANOS);
     let filled = |pixels: f64| pixels / PIPES / GS_CLOCK;
     vec![
         Row {
@@ -91,7 +88,7 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
             value: format!("{:.0}%", 100.0 * filled(mean(PIXELS)) / cycles),
             details: vec![
                 format!("draw {:.1}, textures {:.1}, picture {:.1} ms", part(Part::Draw), part(Part::Decode), part(Part::Show)),
-                format!("{:.1} ms beside", millis(BESIDE_NANOS)),
+                format!("{:.1} + {:.1} ms beside, waited {:.1}", millis(GS_NANOS), millis(BESIDE_NANOS), millis(WAIT_NANOS)),
                 format!("{} shapes, {} px", short(mean(PRIMITIVES)), short(mean(PIXELS))),
             ],
             history: graph(&|r| of(r, filled(r.counts[PIXELS] as f64))),
@@ -107,7 +104,7 @@ fn rows(readings: &[Reading]) -> Vec<Row> {
             value: format!("{:.0}%", 100.0 * mean(PAIRS) / cycles),
             details: vec![
                 format!("{} programs, {} pairs", short(mean(PROGRAMS)), short(mean(PAIRS))),
-                format!("{:.1} ms here", millis(VU_NANOS)),
+                format!("{:.1} ms beside", millis(VU_NANOS)),
             ],
             history: graph(&|r| of(r, r.counts[PAIRS] as f64)),
         },
@@ -128,6 +125,7 @@ mod tests {
     fn the_time_no_other_part_took_is_the_main_processors() {
         let mut reading = Reading { every: 40.0, took: 30.0, had: 16.7, ..Reading::default() };
         reading.parts[Part::Draw as usize] = 12.0;
+        reading.counts[WAIT_NANOS] = 12_000_000;
         (reading.counts[CYCLES], reading.counts[EE_RAN], reading.counts[IOP_RAN]) = (4_800_000, 1_200_000, 60_000);
         reading.counts[IOP_NANOS] = 3_000_000;
         reading.counts[PIXELS] = 1_920_000;

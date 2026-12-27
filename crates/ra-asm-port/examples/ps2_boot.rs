@@ -127,7 +127,7 @@ fn main() {
     if let Some(path) = recording {
         std::fs::write(path, ra_asm_port::wav(&sound, ra_asm_platform::ps2::spu2::RATE)).expect("the sound writes");
     }
-    let hardware = &machine.hardware;
+    let hardware = &mut machine.hardware;
     println!("{}", hardware.report());
     if let Some(path) = std::env::var_os("PS2_MEMORY") {
         std::fs::write(path, [hardware.memory_of_ee(), &hardware.drivers.ram].concat()).expect("the memory writes");

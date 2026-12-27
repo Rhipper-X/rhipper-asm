@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::Vu;
 
@@ -54,7 +54,7 @@ pub struct Made {
 }
 
 /// What makes programs into code, beside the run.
-pub trait Compiler {
+pub trait Compiler: Send {
     fn ask(&mut self, program: Asked);
     /// The programs done since the last call.
     fn done(&mut self) -> Vec<Made>;
@@ -63,9 +63,9 @@ pub trait Compiler {
 #[derive(Default)]
 pub(super) struct Native {
     compiler: Option<Box<dyn Compiler>>,
-    known: HashMap<u16, Vec<Rc<Made>>>,
+    known: HashMap<u16, Vec<Arc<Made>>>,
     /// What is in the program memory now, by entry: None for what is not compiled yet.
-    installed: HashMap<u16, Option<Rc<Made>>>,
+    installed: HashMap<u16, Option<Arc<Made>>>,
     asked: HashSet<u64>,
     /// Something reads the status register's flags, or did.
     status: bool,
@@ -115,7 +115,7 @@ impl Vu {
         if native.runs % 256 == 1 {
             for made in compiler.done() {
                 native.installed.remove(&made.entry);
-                native.known.entry(made.entry).or_default().push(Rc::new(made));
+                native.known.entry(made.entry).or_default().push(Arc::new(made));
             }
         }
         if std::mem::take(&mut self.changed) {

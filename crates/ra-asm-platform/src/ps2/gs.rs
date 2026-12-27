@@ -54,9 +54,11 @@ mod reg {
     pub(super) const TRXREG: u8 = 0x52;
     pub(super) const TRXDIR: u8 = 0x53;
     pub(super) const HWREG: u8 = 0x54;
-    pub(super) const SIGNAL: u8 = 0x60;
-    pub(super) const FINISH: u8 = 0x61;
 }
+
+/// Those that are only an event for the console, which `front` answers.
+pub(super) const SIGNAL: u8 = 0x60;
+pub(super) const FINISH: u8 = 0x61;
 
 /// The privileged registers by their offsets from `0x12000000`.
 pub const PMODE: u64 = 0x00;
@@ -74,7 +76,9 @@ pub const CSR_SIGNAL: u64 = 1 << 0;
 pub const CSR_FINISH: u64 = 1 << 1;
 pub const CSR_VSINT: u64 = 1 << 3;
 /// The field an interlaced screen shows.
-const CSR_FIELD: u64 = 1 << 13;
+pub(super) const CSR_FIELD: u64 = 1 << 13;
+/// The status register at first: the FIFO empty, the revision and the identifier of the chip.
+pub(super) const FRESH: u64 = 0x551b_4000;
 
 /// A read circuit: its buffer, where in it the picture starts, and where on the screen it is.
 struct Circuit {
@@ -159,7 +163,7 @@ impl std::hash::Hasher for Mix {
 
 type Textures = std::collections::HashMap<Key, Box<Texture>, std::hash::BuildHasherDefault<Mix>>;
 
-pub struct Gs {
+pub struct Chip {
     memory: Arc<draw::Memory>,
     /// The primitives that wait to be drawn.
     waiting: Queue,
@@ -178,8 +182,8 @@ pub struct Gs {
     clut_mark: u64,
     /// The privileged registers, by offset.
     privileged: std::collections::BTreeMap<u64, u64>,
-    pub csr: u64,
-    pub imr: u64,
+    /// The status register, of which only the field matters here: its events are the console's.
+    csr: u64,
     contexts: [Context; 2],
     prim: u64,
     prmode: u64,
@@ -227,10 +231,9 @@ struct Tag {
     registers: u64,
     count: u32,
     at: u32,
-    end: bool,
 }
 
-impl Default for Gs {
+impl Default for Chip {
     fn default() -> Self {
         Self::new()
     }
@@ -253,7 +256,7 @@ fn between(color: u32, a: u32, b: u32) -> u32 {
     })
 }
 
-impl Gs {
+impl Chip {
     pub fn new() -> Self {
         Self {
             memory: Arc::new(draw::Memory::new()),
@@ -267,9 +270,7 @@ impl Gs {
             fields: [None, None],
             clut_mark: 0,
             privileged: std::collections::BTreeMap::new(),
-            // The FIFO empty, the revision and the identifier of the chip.
-            csr: 0x551b_4000,
-            imr: 0x7f00,
+            csr: FRESH,
             contexts: [Context::default(); 2],
             prim: 0,
             prmode: 0,
@@ -304,7 +305,6 @@ impl Gs {
     pub fn read(&self, offset: u64) -> u64 {
         match offset & !0xf {
             CSR => self.csr,
-            IMR => self.imr,
             other => self.privileged.get(&other).copied().unwrap_or(0),
         }
     }
@@ -312,31 +312,23 @@ impl Gs {
     pub fn write(&mut self, offset: u64, value: u64) {
         match offset & !0xf {
             CSR => {
-                // A one acknowledges an event; the reset bit clears the chip's state.
-                self.csr &= !(value & 0x1f);
+                // The reset bit clears the chip's state.
                 if value & 0x200 != 0 {
                     self.flush();
                     let memory = self.memory.clone();
                     *self = Self { memory, ..Self::new() };
                 }
             }
-            IMR => self.imr = value & 0x7f00,
             other => {
                 self.privileged.insert(other, value);
             }
         }
     }
 
-    /// The vertical blank: the status register's event, and the field that alternates.
+    /// The vertical blank: the field that alternates.
     pub fn vblank(&mut self) {
         self.hand_over();
-        self.csr |= CSR_VSINT;
         self.csr ^= CSR_FIELD;
-    }
-
-    /// Whether an event the interrupt mask lets through is pending.
-    pub fn interrupt(&self) -> bool {
-        (self.csr & 0x1f) & !(self.imr >> 8) != 0
     }
 
     /// One read circuit: its buffer, the place and the size of its picture on the screen in pixels.
@@ -694,14 +686,7 @@ impl Gs {
         let Some(mut tag) = self.tag.filter(|t| t.loops > 0) else {
             let loops = field(low, 0, 15) as u32;
             let count = field(low, 60, 4) as u32;
-            let tag = Tag {
-                loops,
-                format: field(low, 58, 2) as u32,
-                registers: high,
-                count: if count == 0 { 16 } else { count },
-                at: 0,
-                end: low & 0x8000 != 0,
-            };
+            let tag = Tag { loops, format: field(low, 58, 2) as u32, registers: high, count: if count == 0 { 16 } else { count }, at: 0 };
             // The tag's own PRIM, when it carries one and there is data for it.
             if low & (1 << 46) != 0 && tag.format == 0 && loops > 0 {
                 self.register(reg::PRIM, field(low, 47, 11));
@@ -738,13 +723,6 @@ impl Gs {
         self.tag = Some(tag);
     }
 
-    /// A quadword of the third path, as [`Self::gif`].
-    pub fn third(&mut self, low: u64, high: u64) {
-        std::mem::swap(&mut self.tag, &mut self.third);
-        self.gif(low, high);
-        std::mem::swap(&mut self.tag, &mut self.third);
-    }
-
     /// Quadwords of a GIF path, four words each.
     pub fn gif_all(&mut self, words: &[u32]) {
         let mut left = words;
@@ -774,19 +752,9 @@ impl Gs {
         std::mem::swap(&mut self.tag, &mut self.third);
     }
 
-    /// Whether the third path is between two packets.
-    pub fn third_idle(&self) -> bool {
-        self.third.is_none_or(|t| t.loops == 0 && t.end)
-    }
-
     /// Drops the packets in flight: the next quadword is a tag.
     pub fn forget(&mut self) {
         (self.tag, self.third) = (None, None);
-    }
-
-    /// Whether the path's packet ended: its last tag had the end bit and its data is through.
-    pub fn idle(&self) -> bool {
-        self.tag.is_none_or(|t| t.loops == 0 && t.end)
     }
 
     /// A register in the packed form of a GIF packet: each has its own layout in the quadword.
@@ -881,8 +849,6 @@ impl Gs {
             reg::TRXREG => self.trxreg = value,
             reg::TRXDIR => self.start_transfer(value & 3),
             reg::HWREG => self.image(&value.to_le_bytes()),
-            reg::SIGNAL => self.csr |= CSR_SIGNAL,
-            reg::FINISH => self.csr |= CSR_FINISH,
             _ => {}
         }
     }
@@ -1239,8 +1205,8 @@ mod tests {
 
     /// A GS showing 640 by 448 from a 32-bit frame buffer at the start of its memory, with the
     /// scissor the whole of it and no offset.
-    fn gs() -> Gs {
-        let mut gs = Gs::new();
+    fn gs() -> Chip {
+        let mut gs = Chip::new();
         gs.write(PMODE, 1);
         gs.write(DISPFB1, 10 << 9);
         gs.write(DISPLAY1, (639 << 32) | (447 << 44));
@@ -1254,7 +1220,7 @@ mod tests {
         (x << 4) | (y << 4) << 16
     }
 
-    fn at(gs: &mut Gs, x: usize, y: usize) -> u32 {
+    fn at(gs: &mut Chip, x: usize, y: usize) -> u32 {
         gs.flush();
         gs.frame().pixels[y * 640 + x]
     }
@@ -1284,7 +1250,7 @@ mod tests {
             gs.gif(red | green << 32, if colour == 0 { 0xff } else { 0 });
             gs.gif((x << 4) | (y << 4) << 32, 0);
         }
-        assert!(gs.idle());
+        assert!(gs.tag.is_some_and(|tag| tag.loops == 0));
         assert_eq!(at(&mut gs, 0, 0), 0x00ff_0000, "red at the first corner");
         let middle = at(&mut gs, 32, 0);
         assert_eq!((middle >> 16, (middle >> 8) & 0xff), (127, 127), "half red, half green along the top");
@@ -1436,18 +1402,5 @@ mod tests {
         assert_eq!((shown[3].width, shown[3].height), (640, 448));
         assert!(shown[2].pixels == shown[3].pixels, "nothing moves from one field to the next");
         assert_eq!([1, 2, 3].map(|y| shown[3].pixels[y * 640]), [0, 0xff_0000, 0]);
-    }
-
-    #[test]
-    fn the_status_register_takes_events_and_gives_them_up_to_a_one() {
-        let mut gs = gs();
-        gs.register(reg::FINISH, 0);
-        gs.vblank();
-        assert_eq!(gs.read(CSR) & 0xf, CSR_FINISH | CSR_VSINT);
-        assert!(!gs.interrupt(), "every event is masked at first");
-        gs.write(IMR, 0x7700);
-        assert!(gs.interrupt());
-        gs.write(CSR, CSR_VSINT);
-        assert_eq!(gs.read(CSR) & 0xf, CSR_FINISH);
     }
 }
