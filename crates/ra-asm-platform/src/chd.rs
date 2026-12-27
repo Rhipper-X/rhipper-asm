@@ -10,7 +10,9 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::disc::{SYNC, Track};
 
@@ -62,12 +64,59 @@ pub(crate) struct Piece {
 }
 
 pub(crate) struct Chd {
+    path: PathBuf,
+    hunks: Hunks,
+    /// The hunk read last, decoded: a sector's neighbours are read next.
+    hunk: Option<(u32, Vec<u8>)>,
+    ahead: Option<Ahead>,
+}
+
+/// What it takes to decode a hunk.
+struct Hunks {
     file: File,
     hunk_bytes: u32,
     codecs: [u32; 4],
-    map: Vec<Entry>,
-    /// The hunk read last, decoded: a sector's neighbours are read next.
-    hunk: Option<(u32, Vec<u8>)>,
+    map: Arc<[Entry]>,
+}
+
+/// The thread that decodes the hunk after the one a program reads, which takes longer than the
+/// program has between two of a drive's sectors. It ends with its CHD.
+struct Ahead {
+    ask: Sender<u32>,
+    done: Receiver<(u32, Result<Vec<u8>, String>)>,
+    /// The hunk it was asked for and has not given yet.
+    asked: Option<u32>,
+}
+
+impl Ahead {
+    fn start(mut hunks: Hunks) -> Self {
+        let (ask, asked) = channel();
+        let (give, done) = channel();
+        std::thread::spawn(move || {
+            while let Ok(n) = asked.recv() {
+                if give.send((n, hunks.hunk(n))).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { ask, done, asked: None }
+    }
+
+    /// The hunk `n`, when it is the one asked for: waited for where it is not done yet.
+    fn take(&mut self, n: u32) -> Option<Vec<u8>> {
+        let asked = self.asked?;
+        let done = if asked == n { self.done.recv().ok() } else { self.done.try_recv().ok() };
+        // Another one still under way is dropped once it is done.
+        let (at, bytes) = done?;
+        self.asked = None;
+        bytes.ok().filter(|_| at == n)
+    }
+
+    fn ask(&mut self, n: u32) {
+        if self.asked.is_none() && self.ask.send(n).is_ok() {
+            self.asked = Some(n);
+        }
+    }
 }
 
 impl Chd {
@@ -106,7 +155,8 @@ impl Chd {
         if let Some(p) = pieces.iter().find(|p| p.frame + u64::from(p.sectors) > frames) {
             return Err(format!("track {} runs past its {frames} frames", p.track.number));
         }
-        let mut chd = Self { file, hunk_bytes, codecs, map, hunk: None };
+        let hunks = Hunks { file, hunk_bytes, codecs, map: map.into() };
+        let mut chd = Self { path: path.to_owned(), hunks, hunk: None, ahead: None };
         // A disc whose first sector cannot be read says why here: a read past this gives none.
         if let Some(first) = pieces.iter().find(|p| p.sectors > 0) {
             chd.frame(first.frame)?;
@@ -116,16 +166,38 @@ impl Chd {
 
     /// The frame `n`: a sector's bytes, then its subcode.
     pub(crate) fn frame(&mut self, n: u64) -> Result<&[u8], String> {
-        let per = u64::from(self.hunk_bytes) / FRAME as u64;
+        let per = u64::from(self.hunks.hunk_bytes) / FRAME as u64;
         let hunk = u32::try_from(n / per).map_err(|_| format!("frame {n} is past the map's end"))?;
-        if self.hunk.as_ref().is_none_or(|(at, _)| *at != hunk) {
-            let bytes = self.hunk(hunk)?;
+        let last = self.hunk.as_ref().map(|(at, _)| *at);
+        if last != Some(hunk) {
+            let bytes = match self.ahead.as_mut().and_then(|ahead| ahead.take(hunk)) {
+                Some(bytes) => bytes,
+                None => self.hunks.hunk(hunk)?,
+            };
             self.hunk = Some((hunk, bytes));
+            // One read after the other goes on so.
+            if last.is_some_and(|last| last + 1 == hunk) && hunk + 1 < self.hunks.map.len() as u32 {
+                self.ask_ahead(hunk + 1);
+            }
         }
         let at = (n % per) as usize * FRAME;
         Ok(&self.hunk.as_ref().expect("read above").1[at..at + FRAME])
     }
 
+    fn ask_ahead(&mut self, n: u32) {
+        if self.ahead.is_none() {
+            // A file of its own, as each has one place it reads at. Without it nothing is ahead.
+            let Ok(file) = File::open(&self.path) else { return };
+            let Hunks { hunk_bytes, codecs, ref map, .. } = self.hunks;
+            self.ahead = Some(Ahead::start(Hunks { file, hunk_bytes, codecs, map: map.clone() }));
+        }
+        if let Some(ahead) = &mut self.ahead {
+            ahead.ask(n);
+        }
+    }
+}
+
+impl Hunks {
     /// The hunk `n`, decoded and checked.
     fn hunk(&mut self, mut n: u32) -> Result<Vec<u8>, String> {
         let mut entry = *self.map.get(n as usize).ok_or_else(|| format!("hunk {n} is past the map's end"))?;
@@ -725,6 +797,29 @@ pub(crate) mod writer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_frame_is_the_same_whether_its_hunk_was_decoded_ahead_or_not() {
+        use super::writer::{Kept, chd};
+        use super::{Chd, FRAME};
+        const FRAMES: u32 = 40;
+        let kept = |n: u32| (0..FRAME as u32).map(|i| (i * 7 + n * 31 + i / 256) as u8).collect::<Vec<u8>>();
+        let frames: Vec<Vec<u8>> = (0..FRAMES).map(kept).collect();
+        let track = format!("TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:{FRAMES} PREGAP:0 PGTYPE:MODE1 PGSUB:RW POSTGAP:0");
+        let (_, image) = chd(&frames, 2, &[Kept::Lzma; FRAMES as usize / 2], &[&track]);
+        let path = std::env::temp_dir().join(format!("ra-chd-ahead-{}.chd", std::process::id()));
+        std::fs::write(&path, image).unwrap();
+        let (mut disc, _) = Chd::open(&path).unwrap();
+        // In order; then past what is on its way, back, and on from there; and in order to the end.
+        let order = (0..12).chain([30, 31, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4]).chain(20..FRAMES);
+        for n in order {
+            assert!(disc.frame(u64::from(n)).unwrap() == frames[n as usize], "frame {n}");
+        }
+        assert!(disc.ahead.is_some());
+        assert!(disc.frame(u64::from(FRAMES)).is_err());
+        drop(disc);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// The parity of a mode 2 sector is the same at any address, its header counted as zeroes,
     /// and the one a mode 1 sector of a zero header but for its mode has not; a mode 1 sector's
     /// is of its address too.
