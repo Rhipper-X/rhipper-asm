@@ -3,11 +3,11 @@
 # as v<version>, the version `ras --version` prints for the commit (<major>.<minor>.<commits>,
 # apps/ras/build.rs), which the workflow tags. It tests on Windows and Linux, builds the release
 # binary for each host, packs it with its runtime files, and publishes version.txt and
-# ras-<version>-<host>.zip with its .sha256 for windows-x64, linux-x64, macos-x64 and macos-arm64,
-# which the Rhipper Workbench downloads into its tools directory, and ras-signatures-<version>.zip,
-# the signature store of the MSVC runtime the Windows runner has, when that job succeeds. Nightly,
-# and on a dispatch, the smoke corpus instead: `ras smoke` over the runner's Windows system
-# directory.
+# ras-<version>-<host>.zip with its .sha256 for windows-x64 and linux-x64, and for macos-x64 and
+# macos-arm64 once a macOS runner has built them, which the Rhipper Workbench downloads into its
+# tools directory, and ras-signatures-<version>.zip, the signature store of the MSVC runtime the
+# Windows runner has, when that job succeeds. Nightly, and on a dispatch, the smoke corpus instead:
+# `ras smoke` over a seventh of the runner's Windows system directory, all of it in a week.
 name: release
 
 on:
@@ -50,12 +50,13 @@ jobs:
           fi
           echo "publish=$publish" | tee -a "$GITHUB_OUTPUT"
 
-  # every executable and library of the system directory through the analysis, the lift and the
-  # emit; the job fails on a panic or a crash, and the report is kept either way
+  # the executables and libraries of the system directory through the analysis, the lift and the
+  # emit, a seventh of them by the day of the week, for all of them take hours; the job fails on a
+  # panic or a crash, and the report is kept either way
   smoke:
     if: github.event_name != 'push'
     runs-on: windows-latest
-    timeout-minutes: 300
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -70,7 +71,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          & target/release/ras.exe smoke "$env:SystemRoot\System32" --depth 0 --timeout 120 --jobs 4 --quiet --out dist/smoke.json | Tee-Object dist/smoke.txt
+          $part = [int](Get-Date).ToUniversalTime().DayOfWeek + 1
+          & target/release/ras.exe smoke "$env:SystemRoot\System32" --part "$part/7" --depth 0 --timeout 120 --jobs 4 --quiet --out dist/smoke.json | Tee-Object dist/smoke.txt
           exit $LASTEXITCODE
       - name: Keep the report
         if: always()
@@ -149,19 +151,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
             exe: ras
             native: true
-          # the Intel build is cross-compiled on the ARM runner, which cannot run it
-          - host: macos-x64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            exe: ras
-            native: false
-          - host: macos-arm64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            exe: ras
-            native: true
     runs-on: ${{ matrix.runner }}
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@v4
         with:
           # the version counts the commits: the whole history, not a shallow one
@@ -208,10 +199,17 @@ jobs:
           $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Out-File -Encoding ascii "dist/$name.sha256"
           Remove-Item -Recurse dist/ras
+          "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - uses: actions/upload-artifact@v4
         with:
           name: ras-${{ matrix.host }}
           path: dist/
+      - name: Add to the release
+        # the other hosts' files are published with it
+        if: runner.os == 'macOS'
+        run: gh release upload "v$VERSION" dist/ras-* --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   # The signature store of the runner's MSVC static runtime (x86, x64, arm64, with the Windows
   # SDK's ucrt), for the people without that toolset: ras-signatures-<version>.zip holds
@@ -263,7 +261,7 @@ jobs:
           version="$base.$(git rev-list --count HEAD)"
           printf '%s' "$version" > dist/version.txt
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          for host in windows-x64 linux-x64 macos-x64 macos-arm64; do
+          for host in windows-x64 linux-x64; do
             for file in "dist/ras-$version-$host.zip" "dist/ras-$version-$host.zip.sha256"; do
               test -f "$file" || { echo "missing $file"; exit 1; }
             done
@@ -288,9 +286,29 @@ jobs:
             dist/ras-${{ env.VERSION }}-windows-x64.zip.sha256
             dist/ras-${{ env.VERSION }}-linux-x64.zip
             dist/ras-${{ env.VERSION }}-linux-x64.zip.sha256
-            dist/ras-${{ env.VERSION }}-macos-x64.zip
-            dist/ras-${{ env.VERSION }}-macos-x64.zip.sha256
-            dist/ras-${{ env.VERSION }}-macos-arm64.zip
-            dist/ras-${{ env.VERSION }}-macos-arm64.zip.sha256
             dist/ras-signatures-${{ env.VERSION }}.zip
             dist/ras-signatures-${{ env.VERSION }}.zip.sha256
+
+  # the macOS binaries join the published release when they are built: GitHub often has no macOS
+  # runner to give and drops the job, and the release does not wait for one. Running the failed jobs
+  # again adds what is missing.
+  build-macos:
+    needs: [publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the Intel build is cross-compiled on the ARM runner, which cannot run it
+          - host: macos-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            exe: ras
+            native: false
+          - host: macos-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            exe: ras
+            native: true
+    runs-on: ${{ matrix.runner }}
+    steps: *build-steps

@@ -163,8 +163,10 @@ casts per thousand lines of the C. `cargo run -p ras -- score --write testdata/b
 Merging a pull request labelled `milestone` or `release`, or a tag `v<version>` of its commit, runs
 `.github/workflows/release.yml`: the tests on Windows and Linux, a release build of `ras` for each
 host, and a GitHub release with `version.txt` and `ras-<version>-<host>.zip` (the binary with the
-runtime files) with its `.sha256` for `windows-x64`, `linux-x64`, `macos-x64` and `macos-arm64`.
-The Rhipper Workbench installs `ras` from those files.
+runtime files) with its `.sha256` for `windows-x64` and `linux-x64`. Those for `macos-x64` and
+`macos-arm64` are added to the published release when GitHub has a macOS runner to build them; when
+it had none, running the run's failed jobs again adds them. The Rhipper Workbench installs `ras`
+from those files.
 
 On Linux and macOS `ras` lifts and emits as on Windows. The interpreter needs memory below 4 GB,
 which Linux gives and macOS keeps for itself, and answers only the imports it runs itself, with no

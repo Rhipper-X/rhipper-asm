@@ -116,8 +116,36 @@ const BOUNDARY: [(&str, &str, &str); 3] = [
     ("interfaces", "The COM interfaces without a row", "COM interfaces without a row"),
 ];
 
+/// One share of the files, `<n>/<count>` with `n` from 1: every `count`th by size, so each share
+/// has as many of the large ones, and the shares together are all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Part {
+    n: usize,
+    count: usize,
+}
+
+impl Part {
+    fn of<T>(self, files: Vec<T>) -> Vec<T> {
+        files.into_iter().skip(self.n - 1).step_by(self.count).collect()
+    }
+}
+
+impl std::str::FromStr for Part {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let numbers = s.split_once('/').and_then(|(n, count)| Some((n.parse().ok()?, count.parse().ok()?)));
+        match numbers {
+            Some((n, count)) if (1..=count).contains(&n) => Ok(Self { n, count }),
+            _ => Err("a share is written <n>/<count>, as 2/7 is the second of seven".to_owned()),
+        }
+    }
+}
+
 /// What `ras smoke` was asked for.
 pub(crate) struct Options {
+    /// The share of the files to run; all of them without one.
+    pub part: Option<Part>,
     /// The time limit of one file.
     pub timeout: Duration,
     /// The files run at once.
@@ -170,6 +198,9 @@ pub(crate) fn smoke(dir: &Path, options: &Options) -> Result<()> {
     let mut files = files(dir, options.depth, &extensions);
     // The smallest first, so a budget that runs out leaves the fewest files unrun.
     files.sort_by_cached_key(|f| std::fs::metadata(f).map_or(u64::MAX, |m| m.len()));
+    if let Some(part) = options.part {
+        files = part.of(files);
+    }
     let exe = std::env::current_exe().context("cannot find the ras executable to run the files with")?;
     let started = Instant::now();
     let next = AtomicUsize::new(0);
@@ -826,4 +857,24 @@ fn table(out: &mut String, name: &str, rows: &[Value], row: impl Fn(&mut String,
 /// A string of the report as itself, anything else as its JSON.
 fn s(value: &Value) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Part;
+
+    #[test]
+    fn the_shares_together_are_every_file_once() {
+        let mut all = Vec::new();
+        for n in 1..=7 {
+            let share = format!("{n}/7").parse::<Part>().unwrap().of((0..30).collect());
+            assert!((4..=5).contains(&share.len()), "{share:?}");
+            all.extend(share);
+        }
+        all.sort_unstable();
+        assert_eq!(all, (0..30).collect::<Vec<_>>());
+        for wrong in ["0/7", "8/7", "0/0", "3", "a/7", "1/"] {
+            assert!(wrong.parse::<Part>().is_err(), "{wrong}");
+        }
+    }
 }

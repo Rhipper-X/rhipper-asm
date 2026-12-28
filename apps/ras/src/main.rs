@@ -759,6 +759,9 @@ enum Command {
         /// reported as skipped. No limit without it.
         #[arg(long)]
         budget: Option<u64>,
+        /// Run one share of the files, `<n>/<count>`: 1/7 to 7/7 are all of them in seven runs.
+        #[arg(long, value_name = "N/COUNT")]
+        part: Option<smoke::Part>,
         /// How many directory levels under `dir` to enter: 0 for its own files only; all without it.
         #[arg(long)]
         depth: Option<usize>,
@@ -1176,10 +1179,11 @@ fn command() -> anyhow::Result<()> {
         Command::Doctor { lang: _, host: Some(exe) } => doctor::host(&exe, json),
         Command::Doctor { lang, host: None } => doctor::doctor(doctor::Port::of(&lang), json),
         Command::Serve { project, exe } => serve::serve(&serve::Target::of(project.as_deref(), exe.as_deref())?),
-        Command::Smoke { dir, timeout, jobs, budget, depth, extensions, out, quiet, census } => {
+        Command::Smoke { dir, timeout, jobs, budget, part, depth, extensions, out, quiet, census } => {
             let timeout = std::time::Duration::from_secs(timeout);
             let budget = budget.map(std::time::Duration::from_secs);
-            let options = smoke::Options { timeout, jobs, budget, depth, extensions, signatures: sigs.clone(), out, quiet, json, census };
+            let options =
+                smoke::Options { timeout, jobs, budget, part, depth, extensions, signatures: sigs.clone(), out, quiet, json, census };
             smoke::smoke(&dir, &options)
         }
         Command::Cards { pending, paths, milestone } => {
