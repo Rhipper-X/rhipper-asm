@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Kind, Port, Title, boot_line, compiled_line, functions, region, serial, size};
+use super::{Kind, Port, Title, boot_line, compiled_line, disc_name, functions, region, serial, size};
 
 fn title(info: &Value) -> Title {
     Title::of(Path::new("/titles/a program.exe"), info, &Value::Null, &Value::Null, None)
@@ -54,6 +54,25 @@ fn a_disc_with_a_bios_is_the_rom_with_the_disc_beside_it() {
 }
 
 #[test]
+fn a_ps2_disc_starts_from_the_rom() {
+    let (ras, rom, port) = (Path::new("ras"), Some(Path::new("rom.bin")), Port { dir: "out".into(), name: "a".into() });
+    let mut disc = title(&json!({ "format": "elf32", "platform": "ps2" }));
+    disc.kind = Kind::Ps2Disc;
+    let path = "/titles/a program.exe";
+    assert_eq!(words(&disc.run(ras, rom).args), ["run", "--quiet", "--bios", "rom.bin", path]);
+    assert_eq!(
+        words(&disc.recompile(ras, rom, &port)[0].args),
+        ["port", "--quiet", "--out", "out", "--name", "a", "--with", path, "rom.bin"]
+    );
+    assert_eq!(words(&disc.run_port(ras, &port).args), [path]);
+
+    let bios = title(&json!({ "format": "ps2-bios", "platform": "ps2", "ps2_bios": { "version": "2.30" } }));
+    assert_eq!((bios.kind, bios.name.as_str()), (Kind::Ps2Bios, "PS2 BIOS 2.30"));
+    assert_eq!(words(&bios.recompile(ras, rom, &port)[0].args), ["port", "--quiet", "--out", "out", "--name", "a", path]);
+    assert!(words(&bios.run_port(ras, &port).args).is_empty());
+}
+
+#[test]
 fn an_export_takes_the_disc_and_the_source_with_it() {
     let mut disc = title(&json!({ "format": "psx-exe", "platform": "psx", "psx": {} }));
     let port = Port { dir: "ports/a-1".into(), name: "a".into() };
@@ -68,6 +87,8 @@ fn an_export_takes_the_disc_and_the_source_with_it() {
     let words = ["export", program.as_str(), "--out", out_word.as_str(), "--disc", title, "--source", title, "--source", "rom.bin"];
     assert_eq!(export(&disc), words);
     assert!(disc.exports());
+    disc.kind = Kind::Ps2Disc;
+    assert_eq!(export(&disc), words);
     disc.kind = Kind::Windows;
     assert!(!disc.exports());
 }
@@ -138,11 +159,26 @@ fn a_port_counts_once_its_recompile_finished() {
 
 #[test]
 fn a_disc_is_known_by_its_boot_line() {
-    let boot = boot_line("TCB = 4\r\nBOOT = cdrom:\\SLUS_123.45;1\r\nEVENT = 10\r\n").unwrap();
+    let cnf = "TCB = 4\r\nBOOT = cdrom:\\SLUS_123.45;1\r\nEVENT = 10\r\n";
+    let boot = boot_line(cnf, "BOOT").unwrap();
     assert_eq!(boot, "cdrom:\\SLUS_123.45;1");
+    assert_eq!(boot_line(cnf, "BOOT2"), None);
+    assert_eq!(boot_line("BOOT2 = cdrom0:\\SLUS_200.01;1\r\nVER = 1.00\r\n", "BOOT2").as_deref(), Some("cdrom0:\\SLUS_200.01;1"));
     assert_eq!(serial(&boot).as_deref(), Some("SLUS-12345"));
     assert_eq!(serial("cdrom:\\MAIN.EXE;1"), None);
     assert_eq!((region("SLUS-12345"), region("SCES-12345"), region("SLPS-12345")), (Some("North America"), Some("Europe"), Some("Japan")));
+}
+
+#[test]
+fn a_disc_is_called_by_its_files_name() {
+    for (stem, name) in [
+        ("A Game - Part Two (USA) (v1.1)", "A Game - Part Two"),
+        ("A Game (USA) (Disc 1)", "A Game, disc 1"),
+        ("a_game [SLUS-12345]", "a game"),
+        ("(USA)", "(USA)"),
+    ] {
+        assert_eq!(disc_name(stem), name);
+    }
 }
 
 #[test]

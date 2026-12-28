@@ -310,18 +310,34 @@ pub struct Psx {
     traced: std::collections::HashSet<(u64, u32)>,
 }
 
+/// The environment variable that says who draws: `vulkan` or `software`.
+pub const RENDERER: &str = "PSX_RENDERER";
+/// The one that says how many pixels a picture drawn by `vulkan` has for each of the console's
+/// across and down: 1, 2, 4, 6 or 8.
+pub const SCALE: &str = "PSX_SCALE";
+
 impl Psx {
     pub fn new(host: Host) -> Self {
         meter::console(meters::CONSOLE);
         let mut clock = Scheduler::default();
         clock.after(NTSC.0, Event::VBlank);
+        let mut gpu = gpu::Gpu::new();
+        // The host's graphics processor draws where `PSX_RENDERER` is `vulkan`, which a port with a
+        // window sets; the software renderer does otherwise, and where there is none that can.
+        if std::env::var_os(RENDERER).is_some_and(|name| name == "vulkan") {
+            let scale = std::env::var(SCALE).ok().and_then(|scale| scale.trim().parse().ok()).unwrap_or(1);
+            match gpu.accelerate(scale) {
+                Ok(name) => println!("drawn by {name}"),
+                Err(why) => eprintln!("drawn in software: {why}"),
+            }
+        }
         Self {
             host,
             clock,
             i_stat: 0,
             i_mask: 0,
             fresh: 0,
-            gpu: gpu::Gpu::new(),
+            gpu,
             spu: spu::Spu::new(),
             mdec: mdec::Mdec::default(),
             cdrom: cdrom::Cdrom::default(),
@@ -1310,14 +1326,18 @@ impl Platform for Psx {
                     // A person turns the lid between two frames.
                     let open = self.host.storage.shell_open();
                     self.cdrom.lid(open);
-                    let started = crate::profile::start();
+                    let (started, waits) = (crate::profile::start(), crate::profile::waits());
                     let samples = std::mem::take(&mut self.spu.out);
                     self.host.audio.play(&samples, spu::RATE);
-                    self.host.video.video_memory(&self.gpu.vram);
+                    if self.host.video.takes_video_memory() {
+                        self.host.video.video_memory(self.gpu.whole_memory());
+                    }
                     if !self.host.video.present(&self.gpu.frame()) {
                         self.closed = true;
                     }
-                    crate::profile::end(crate::profile::Part::Show, started);
+                    // The wait for the frame's time in it is no work.
+                    let waited = crate::profile::waits() - waits;
+                    crate::profile::end(crate::profile::Part::Show, started.map(|started| started + waited));
                     // With `RA_VRAM_DUMP` naming a directory, the video memory every hundredth frame.
                     if self.frames % 100 == 0
                         && let Some(dir) = std::env::var_os("RA_VRAM_DUMP")

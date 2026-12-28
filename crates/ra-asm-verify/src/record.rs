@@ -111,7 +111,9 @@ impl Shape {
             }
             Isa::Arm32 => (16, numbered("r", 16), "pc", owned(&ARM_FLAGS), numbered("q", 16)),
             // `hi` and `lo` are the general slots past `$31`.
-            Isa::Mips | Isa::MipsN32 => (34, owned(&ra_asm_lift::state::MIPS_GPR_NAMES), "pc", numbered("fcc", 8), numbered("f", 32)),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => {
+                (34, owned(&ra_asm_lift::state::MIPS_GPR_NAMES), "pc", numbered("fcc", 8), numbered("f", 32))
+            }
         };
         let counter_at = 8 * general_slots;
         let flags_at = counter_at + 8;
@@ -133,7 +135,7 @@ impl Shape {
         // `$f0` on MIPS.
         let (first, second) = match isa {
             Isa::X86 => (0, 2),
-            Isa::Mips | Isa::MipsN32 => (2, 3),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => (2, 3),
             Isa::Arm64 | Isa::Arm32 => (0, 1),
         };
         Self { slots, size, general: general_count, vectors: vectors_from, answers: vec![first, second, vectors_from] }

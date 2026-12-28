@@ -19,6 +19,9 @@ pub(crate) enum Kind {
     Ps1Disc,
     Ps1Program,
     Ps1Bios,
+    /// A PS2 disc image, which starts from the console's ROM.
+    Ps2Disc,
+    Ps2Bios,
     /// A program of another console whose machine the engine has.
     Console,
     /// A Windows program.
@@ -35,6 +38,8 @@ impl Kind {
             Self::Ps1Disc => "PS1 disc",
             Self::Ps1Program => "PS1 program",
             Self::Ps1Bios => "PS1 BIOS",
+            Self::Ps2Disc => "PS2 disc",
+            Self::Ps2Bios => "PS2 BIOS",
             Self::Console => "console program",
             Self::Windows => "Windows program",
             Self::Library => "Windows library",
@@ -44,22 +49,37 @@ impl Kind {
 
     /// Whether the title runs on a console's machine: it has a picture to show.
     pub(crate) fn is_console(self) -> bool {
-        matches!(self, Self::Ps1Disc | Self::Ps1Program | Self::Ps1Bios | Self::Console)
+        matches!(self, Self::Ps1Disc | Self::Ps1Program | Self::Ps1Bios | Self::Console) || self.is_ps2()
     }
 
-    /// Whether a BIOS ROM can boot the title.
+    pub(crate) fn is_ps1(self) -> bool {
+        matches!(self, Self::Ps1Disc | Self::Ps1Program | Self::Ps1Bios)
+    }
+
+    pub(crate) fn is_ps2(self) -> bool {
+        matches!(self, Self::Ps2Disc | Self::Ps2Bios)
+    }
+
+    /// Whether its picture can be drawn finer than the console's.
+    pub(crate) fn has_scale(self) -> bool {
+        self.is_ps1() || self.is_ps2()
+    }
+
+    /// Whether a BIOS ROM can boot the title. A PS2 disc has no other way to start.
     pub(crate) fn takes_bios(self) -> bool {
-        matches!(self, Self::Ps1Disc | Self::Ps1Program)
+        matches!(self, Self::Ps1Disc | Self::Ps1Program | Self::Ps2Disc)
     }
 
     pub(crate) fn runs(self) -> bool {
         self.is_console() || self == Self::Windows
     }
 
-    fn of(info: &Value, disc: bool) -> Self {
+    fn of(info: &Value, disc: Option<&DiscLabel>) -> Self {
         let platform = info["platform"].as_str();
-        if disc {
-            Self::Ps1Disc
+        if let Some(disc) = disc {
+            if disc.second { Self::Ps2Disc } else { Self::Ps1Disc }
+        } else if !info["ps2_bios"].is_null() {
+            Self::Ps2Bios
         } else if !info["psx_bios"].is_null() {
             Self::Ps1Bios
         } else if !info["psx"].is_null() {
@@ -99,8 +119,11 @@ pub(crate) struct Function {
 pub(crate) struct Title {
     pub path: PathBuf,
     pub kind: Kind,
-    /// What the title is called: a disc's serial or volume, a ROM's version, a file's name.
+    /// What the title is called: a disc's or a file's name, a ROM's version.
     pub name: String,
+    /// A disc's serial, which its cover is found by, and the region it is of.
+    pub serial: Option<String>,
+    pub region: Option<&'static str>,
     /// What it is, a name and a value a row, under a heading a group.
     pub facts: Vec<(&'static str, Vec<(&'static str, String)>)>,
     pub warnings: Vec<String>,
@@ -149,7 +172,7 @@ impl Title {
     }
 
     fn of(path: &Path, info: &Value, sections: &Value, imports: &Value, disc: Option<DiscLabel>) -> Self {
-        let kind = Kind::of(info, disc.is_some());
+        let kind = Kind::of(info, disc.as_ref());
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut facts = Vec::new();
         let mut group = |name: &'static str, rows: Vec<(&'static str, Option<String>)>| {
@@ -159,10 +182,10 @@ impl Title {
             }
         };
         let mut name = file.clone();
+        let (mut disc_serial, mut disc_region) = (None, None);
         if let Some(disc) = disc {
-            if let Some(serial) = &disc.serial {
-                name.clone_from(serial);
-            }
+            name = disc_name(&path.file_stem().unwrap_or_default().to_string_lossy());
+            (disc_serial, disc_region) = (disc.serial.clone(), disc.region);
             let tracks = format!("{} ({} audio)", disc.tracks, disc.audio);
             group(
                 "Disc",
@@ -171,8 +194,24 @@ impl Title {
                     ("region", disc.region.map(str::to_owned)),
                     ("volume", disc.volume),
                     ("boots", disc.boot),
-                    ("tracks", Some(tracks)),
-                    ("length", Some(disc.length)),
+                    // A DVD has neither.
+                    ("tracks", Some(tracks).filter(|_| !disc.second)),
+                    ("length", Some(disc.length).filter(|_| !disc.second)),
+                ],
+            );
+        }
+        let bios = &info["ps2_bios"];
+        if !bios.is_null() {
+            name = text(&bios["version"]).map_or(name, |version| format!("PS2 BIOS {version}"));
+            group(
+                "BIOS",
+                vec![
+                    ("version", text(&bios["version"])),
+                    ("region", text(&bios["region"])),
+                    ("made", text(&bios["date"])),
+                    ("files", text(&bios["files"])),
+                    ("programs", text(&bios["programs"])),
+                    ("modules", text(&bios["modules"])),
                 ],
             );
         }
@@ -236,6 +275,8 @@ impl Title {
             path: path.to_owned(),
             kind,
             name,
+            serial: disc_serial,
+            region: disc_region,
             facts,
             warnings: rows(&info["warnings"]).iter().filter_map(text).collect(),
             sections: rows(sections)
@@ -322,7 +363,7 @@ impl Title {
         if port.loaded().is_dir() {
             args.extend(["--loaded".into(), port.loaded().into()]);
         }
-        match bios.filter(|_| self.kind == Kind::Ps1Disc) {
+        match bios.filter(|_| matches!(self.kind, Kind::Ps1Disc | Kind::Ps2Disc)) {
             Some(bios) => args.extend(["--with".into(), self.path.clone().into(), bios.into()]),
             None => args.push(self.path.clone().into()),
         }
@@ -336,17 +377,22 @@ impl Title {
             let args = vec!["pipeline".into(), "--project".into(), port.dir.clone().into(), "--only".into(), "run".into()];
             return Step { program: ras.to_owned(), args, dir: None };
         }
+        let program = port.dir.join(format!("{}{}", port.name, std::env::consts::EXE_SUFFIX));
+        if self.kind.is_ps2() {
+            // It keeps what it compiles as it runs beside itself.
+            let args = if self.kind == Kind::Ps2Disc { vec![self.path.clone().into()] } else { Vec::new() };
+            return Step { program, args, dir: Some(port.dir.clone()) };
+        }
         let mut args: Vec<OsString> = vec!["--entries".into(), port.run_entries().into(), "--stats".into()];
         if self.kind == Kind::Ps1Disc {
             args.extend(["--disc".into(), self.path.clone().into()]);
         }
-        let program = port.dir.join(format!("{}{}", port.name, std::env::consts::EXE_SUFFIX));
         Step { program, args, dir: Some(port.dir.clone()) }
     }
 
     /// Whether the recompiled title can be written as a folder that runs by itself.
     pub(crate) fn exports(&self) -> bool {
-        matches!(self.kind, Kind::Ps1Disc | Kind::Ps1Program | Kind::Ps1Bios)
+        matches!(self.kind, Kind::Ps1Disc | Kind::Ps1Program | Kind::Ps1Bios) || self.kind.is_ps2()
     }
 
     /// The command that writes the recompiled title into the folder `out`, with the disc's data and
@@ -354,14 +400,14 @@ impl Title {
     pub(crate) fn export(&self, ras: &Path, bios: Option<&Path>, port: &Port, out: &Path) -> Step {
         let program = port.dir.join(format!("{}{}", port.name, std::env::consts::EXE_SUFFIX));
         let mut args: Vec<OsString> = vec!["export".into(), program.into(), "--out".into(), out.into()];
-        if self.kind == Kind::Ps1Disc {
+        if matches!(self.kind, Kind::Ps1Disc | Kind::Ps2Disc) {
             args.extend(["--disc".into(), self.path.clone().into()]);
         }
         args.extend(["--source".into(), self.path.clone().into()]);
-        if let Some(bios) = bios.filter(|_| self.kind == Kind::Ps1Disc) {
+        if let Some(bios) = bios.filter(|_| matches!(self.kind, Kind::Ps1Disc | Kind::Ps2Disc)) {
             args.extend(["--source".into(), bios.into()]);
         }
-        if port.entries().is_file() {
+        if !self.kind.is_ps2() && port.entries().is_file() {
             args.extend(["--entries".into(), port.entries().into()]);
         }
         Step { program: ras.to_owned(), args, dir: None }
@@ -418,6 +464,14 @@ impl Port {
 
     pub(crate) fn finish(&self) -> Result<()> {
         std::fs::write(self.mark(), "").with_context(|| format!("cannot write in {}", self.dir.display()))
+    }
+
+    /// Whether the engine the port was recompiled with knows the setting `name`: an older one does
+    /// as it did, whatever is chosen.
+    pub(crate) fn knows(&self, name: &str) -> bool {
+        let engine = format!("{}ra_asm_port{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+        let bytes = std::fs::read(self.dir.join(engine));
+        bytes.map_or(true, |bytes| bytes.windows(name.len()).any(|at| at == name.as_bytes()))
     }
 
     /// Whether a recompile finished since `title` last changed.
@@ -507,8 +561,10 @@ pub(crate) fn compiled_line(line: &str) -> Option<&str> {
     (line.starts_with("of ") && line.contains(" compiled and ")).then(|| line.split(';').next().unwrap_or(line).trim_end())
 }
 
-/// What a PS1 disc says of itself.
+/// What a PlayStation disc says of itself.
 struct DiscLabel {
+    /// It is one of the second console's.
+    second: bool,
     serial: Option<String>,
     region: Option<&'static str>,
     volume: Option<String>,
@@ -531,10 +587,13 @@ impl DiscLabel {
         let audio = disc.tracks().iter().filter(|t| t.audio).count();
         let mut iso = Iso::open(Cooked::new(disc)).ok()?;
         let volume = iso.sector(16).and_then(|s| Some(String::from_utf8_lossy(s.get(40..72)?).trim().to_owned()));
-        let boot = iso.file("\\SYSTEM.CNF;1").and_then(|cnf| boot_line(&String::from_utf8_lossy(&cnf)));
+        let cnf = iso.file("\\SYSTEM.CNF;1").map(|cnf| String::from_utf8_lossy(&cnf).into_owned()).unwrap_or_default();
+        let second = boot_line(&cnf, "BOOT2");
+        let (second, boot) = (second.is_some(), second.or_else(|| boot_line(&cnf, "BOOT")));
         let serial = boot.as_deref().and_then(serial);
         let seconds = sectors / 75;
         Some(Self {
+            second,
             region: serial.as_deref().and_then(region),
             serial,
             volume: volume.filter(|v| !v.is_empty()),
@@ -546,9 +605,19 @@ impl DiscLabel {
     }
 }
 
-/// The path the `BOOT` line of a `SYSTEM.CNF` names.
-fn boot_line(cnf: &str) -> Option<String> {
-    let (_, value) = cnf.lines().filter_map(|l| l.split_once('=')).find(|(key, _)| key.trim().eq_ignore_ascii_case("BOOT"))?;
+/// The game's name in a disc image's: `A Game (USA) (Disc 1)` is `A Game, disc 1`.
+fn disc_name(stem: &str) -> String {
+    let stem = stem.replace('_', " ");
+    let end = stem.find(['(', '[']).filter(|&at| at > 0).unwrap_or(stem.len());
+    let name = stem[..end].trim();
+    let lower = stem.to_ascii_lowercase();
+    let number = lower.split_once("(disc ").and_then(|(_, rest)| rest.split(')').next());
+    number.map_or_else(|| name.to_owned(), |number| format!("{name}, disc {}", number.trim()))
+}
+
+/// The path the line `named` of a `SYSTEM.CNF` boots: `BOOT`, or `BOOT2` on the second console's.
+fn boot_line(cnf: &str, named: &str) -> Option<String> {
+    let (_, value) = cnf.lines().filter_map(|l| l.split_once('=')).find(|(key, _)| key.trim().eq_ignore_ascii_case(named))?;
     value.split_whitespace().next().map(str::to_owned)
 }
 

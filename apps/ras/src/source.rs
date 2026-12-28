@@ -29,15 +29,20 @@ struct Title {
 }
 
 /// A function on the page: name, address, size, state, why, and the size of its C.
-type Row = (String, u64, u64, u8, &'static str, u64);
+pub(crate) type Row = (String, u64, u64, u8, &'static str, u64);
 
-const USED: u8 = 0;
-const UNUSED: u8 = 1;
-const KEPT: u8 = 2;
+pub(crate) const USED: u8 = 0;
+pub(crate) const UNUSED: u8 = 1;
+pub(crate) const KEPT: u8 = 2;
 
 /// Writes the source of `titles` (discs, programs, ROMs) and of the port's program into `out`, and
 /// the page. `entries` are the functions the port's runs found.
 pub(crate) fn write(titles: &[PathBuf], entries: &[u64], port: &Path, out: &Path) -> Result<()> {
+    let second = |path: &PathBuf| crate::ps2::rom(path).is_some() || crate::ps2::is_disc(path);
+    if titles.iter().any(second) {
+        ensure!(titles.iter().all(second), "an export has the source of one console's programs");
+        return crate::ps2_c::source(titles, port, out);
+    }
     let titles = titles.iter().map(|path| title(path)).collect::<Result<Vec<_>>>()?;
     for (n, title) in titles.iter().enumerate() {
         let twice = titles[..n].iter().any(|other| other.folder == title.folder);
@@ -57,7 +62,12 @@ pub(crate) fn write(titles: &[PathBuf], entries: &[u64], port: &Path, out: &Path
     program(port, &source.join("pc"))?;
     let name = port.file_stem().unwrap_or_default().to_string_lossy();
     std::fs::write(source.join("README.txt"), readme(&titles, &name).replace('\n', "\r\n"))?;
-    std::fs::write(out.join(REPORT), page(&name, &titles, &parts))?;
+    let parts: Vec<Part> = titles
+        .iter()
+        .zip(parts)
+        .map(|(title, (rows, built))| Part { name: title.name.clone(), rows, built, bios: title.folder == "bios" })
+        .collect();
+    std::fs::write(out.join(REPORT), page(&name, &parts))?;
     Ok(())
 }
 
@@ -214,11 +224,21 @@ fn readme(titles: &[Title], name: &str) -> String {
     out
 }
 
-fn page(name: &str, titles: &[Title], parts: &[(Vec<Row>, bool)]) -> String {
-    let built = parts.iter().all(|(_, built)| *built);
+/// A program on the page.
+pub(crate) struct Part {
+    pub name: String,
+    pub rows: Vec<Row>,
+    /// Whether it was built, which says what of the C is used.
+    pub built: bool,
+    /// Whether it is the first console's BIOS, whose three parts are shown too.
+    pub bios: bool,
+}
+
+pub(crate) fn page(name: &str, parts: &[Part]) -> String {
+    let built = parts.iter().all(|part| part.built);
     // With one not built, what is used is not told of the other either: C is C.
     let shown = |row: &Row| if built || row.3 != UNUSED { row.clone() } else { (row.0.clone(), row.1, row.2, USED, "", row.5) };
-    let parts: Vec<(Vec<Row>, bool)> = parts.iter().map(|(rows, built)| (rows.iter().map(shown).collect(), *built)).collect();
+    let parts: Vec<(&Part, Vec<Row>)> = parts.iter().map(|part| (part, part.rows.iter().map(shown).collect())).collect();
     let tally = |rows: &mut dyn Iterator<Item = &Row>| {
         let (mut functions, mut bytes) = ([0u64; 3], [0u64; 3]);
         for row in rows {
@@ -227,23 +247,22 @@ fn page(name: &str, titles: &[Title], parts: &[(Vec<Row>, bool)]) -> String {
         }
         serde_json::json!({ "n": functions, "b": bytes })
     };
-    let mut groups: Vec<_> = titles.iter().zip(&parts).map(|(title, (rows, _))| (title.name.clone(), tally(&mut rows.iter()))).collect();
-    for (title, (rows, _)) in titles.iter().zip(&parts).filter(|(title, _)| title.folder == "bios") {
+    let mut groups: Vec<_> = parts.iter().map(|(part, rows)| (part.name.clone(), tally(&mut rows.iter()))).collect();
+    for (whole, rows) in parts.iter().filter(|(part, _)| part.bios) {
         for (part, places) in [("kernel", 0..0x8001_0000), ("ROM", 0xa000_0000..u64::MAX), ("menu", 0x8001_0000..0xa000_0000)] {
-            groups.push((format!("{}: {part}", title.name), tally(&mut rows.iter().filter(|row| places.contains(&row.1)))));
+            groups.push((format!("{}: {part}", whole.name), tally(&mut rows.iter().filter(|row| places.contains(&row.1)))));
         }
     }
-    let rows: Vec<_> = titles
+    let rows: Vec<_> = parts
         .iter()
-        .zip(&parts)
-        .flat_map(|(title, (rows, _))| rows.iter().map(|(name, at, size, state, why, c)| (&title.name, name, at, size, state, why, c)))
+        .flat_map(|(part, rows)| rows.iter().map(|(name, at, size, state, why, c)| (&part.name, name, at, size, state, why, c)))
         .collect();
     let data = serde_json::json!({
         "name": name,
         "built": built,
-        "titles": titles.len(),
+        "titles": parts.len(),
         "groups": groups,
-        "all": tally(&mut parts.iter().flat_map(|(rows, _)| rows)),
+        "all": tally(&mut parts.iter().flat_map(|(_, rows)| rows)),
         "rows": rows,
     });
     PAGE.replace("/*DATA*/", &data.to_string().replace("</", "<\\/"))

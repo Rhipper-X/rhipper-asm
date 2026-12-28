@@ -349,7 +349,9 @@ impl Builder<'_> {
             self.warnings.push(format!("no instruction in the delay slot at {va:#x} in the function at {:#x}", self.entry));
             return None;
         };
-        if self.delay(&slot) != Delay::None || !matches!(slot.flow, Flow::Next | Flow::Interrupt) {
+        // A trap is no transfer: gcc keeps the `break` of a division by zero in the slot of the
+        // likely branch that asks for one (`beqzl v1, 1f; break 7; 1:`).
+        if self.delay(&slot) != Delay::None || !matches!(slot.flow, Flow::Next | Flow::Interrupt | Flow::Trap) {
             self.warnings.push(format!("the delay slot at {va:#x} in the function at {:#x} holds a transfer", self.entry));
             return None;
         }

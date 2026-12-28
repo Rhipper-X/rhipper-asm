@@ -659,7 +659,11 @@ impl Image {
         } else if self.dreamcast.is_some() {
             dreamcast::fold(va)
         } else if self.is_ps2() {
-            ra_asm_format::elf::ps2::fold(va)
+            let (region, folded) = ra_asm_format::elf::ps2::fold(va)?;
+            // The boot ROM's kernel is linked for `kseg0`, and names itself there. A low address
+            // is another place's in it: a user program's, or no address at all.
+            let own = region == psx::Region::Ram && self.image_base() >> 29 == 4 && va >> 29 == 4;
+            Some((region, if own { va } else { folded }))
         } else {
             None
         }

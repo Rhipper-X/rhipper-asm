@@ -44,14 +44,14 @@ input,select{font:inherit;color:inherit;background:var(--page);border:1px solid 
 <script>
 const D=/*DATA*/;
 const S=D.built?['Translated and used','Translated, not used','Kept as assembly']:['Translated',null,'Kept as assembly'];
-const names=D.groups.slice(0,D.titles).map(g=>g[0]),both='All of it';
+const names=D.groups.slice(0,D.titles).map(g=>g[0]),both='All of these';
 const $=id=>document.getElementById(id),sum=a=>a.reduce((x,y)=>x+y,0),num=n=>n.toLocaleString('en-US');
 const pc=(n,of)=>{const v=100*n/of;return(v>0&&v<.1?'<0.1':v.toFixed(1))+'%'};
 const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
 const dot=s=>`<span class="dot" style="background:var(--s${s})"></span>`;
 const size=b=>b>=1024?(b/1024).toFixed(1)+' KB':b+' bytes';
 document.title=D.name+' recompilation report';$('name').textContent=D.name.replaceAll('_',' ')+' recompilation report';
-$('about').textContent='How much of '+names.join(' and ')+' is C in the source folder. "Size" is the size of the original machine code. '+(D.built?'"Used" is what a build from the C runs as C.':'The C was not built when this was made, so what of it is used is not known.')+' '+D.name+'.exe itself is recompiled from the original code, C or not.';
+$('about').textContent='How much of '+names.join(', ').replace(/, ([^,]*)$/,' and $1')+' is C in the source folder. Programs that are not listed were not translated. "Size" is the size of the original machine code. '+(D.built?'"Used" is what a build from the C runs as C.':'The C was not built when this was made, so what of it is used is not known.')+' '+D.name+'.exe itself is recompiled from the original code, C or not.';
 $('of').innerHTML+=names.map(n=>`<option>${esc(n)}</option>`).join('');
 $('tiles').innerHTML=[...(D.titles>1?[[both,D.all]]:[]),...D.groups.slice(0,D.titles)].map(([name,t])=>
  `<section><div>${esc(name)}</div><div class="big">${pc(t.n[0]+t.n[1],sum(t.n))}</div><div class="small">of functions translated to C</div>

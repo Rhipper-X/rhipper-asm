@@ -154,8 +154,28 @@ struct Alias {
     target: u64,
 }
 
+/// A part of a region that no alias and no device lies in: an access there is the region's as it
+/// is. Whether a ROM lies in it is told apart, as only a write asks.
+#[derive(Clone, Copy, Default)]
+struct Plain {
+    start: u64,
+    end: u64,
+    region: usize,
+    rom: bool,
+}
+
+/// The parts remembered: one for each segment of a console's address space, and as many for the
+/// host's own addresses past it, where the machine state is.
+const PLAINS: usize = 16;
+
+fn segment(address: u64) -> usize {
+    let (console, host) = ((address >> 29) as usize, (address >> 20) as usize);
+    if address >> 32 == 0 { console } else { PLAINS / 2 + host % (PLAINS / 2) }
+}
+
 #[derive(Default)]
 pub struct Memory {
+    plains: [Plain; PLAINS],
     /// The ranges that are other ranges: an access to one is the access to the other.
     aliases: Vec<Alias>,
     regions: Vec<Region>,
@@ -277,12 +297,14 @@ impl Memory {
     /// Maps `device` at the `len` bytes from `start`: an access there is the device's, never
     /// the memory's, and is not logged.
     pub fn add_device(&mut self, start: u64, len: u64, device: Box<dyn Device>) {
+        self.plains = Default::default();
         self.devices.push(Mapped { start, len, device });
     }
 
     /// Makes the `len` bytes from `start` a ROM, as the address it stands for: a write there is
     /// dropped, as the chip ignores it, and the bytes stay what they were.
     pub fn protect(&mut self, start: u64, len: u64) {
+        self.plains = Default::default();
         self.roms.push((start, len));
     }
 
@@ -290,6 +312,7 @@ impl Memory {
     /// offset is the one at `target` plus the offset's bits in `mask`, so a range longer than
     /// what it repeats repeats it. An access there is the access at the place it stands for.
     pub fn add_alias(&mut self, start: u64, len: u64, mask: u64, target: u64) {
+        self.plains = Default::default();
         self.aliases.push(Alias { start, len, mask, target });
     }
 
@@ -302,6 +325,31 @@ impl Memory {
             }
         }
         address
+    }
+
+    /// The remembered part of a region the `len` bytes at `address` lie in.
+    fn plain(&self, address: u64, len: u64) -> Option<Plain> {
+        let plain = self.plains[segment(address)];
+        (address >= plain.start && address < plain.end && len <= plain.end - address).then_some(plain)
+    }
+
+    /// Remembers how far around `address`, which is in the region of the number and in no alias and
+    /// no device, that stays so.
+    fn remember(&mut self, address: u64, region: usize) {
+        let held = &self.regions[region];
+        let mut plain = Plain { start: held.start, end: held.start.saturating_add(held.len), region, rom: false };
+        let others = self.aliases.iter().map(|a| (a.start, a.len)).chain(self.devices.iter().map(|d| (d.start, d.len)));
+        for (start, len) in others {
+            let end = start.saturating_add(len);
+            if end <= address {
+                plain.start = plain.start.max(end);
+            } else {
+                // One that holds the address leaves nothing.
+                plain.end = plain.end.min(start);
+            }
+        }
+        plain.rom = self.roms.iter().any(|&(start, len)| start < plain.end && start.saturating_add(len) > plain.start);
+        self.plains[segment(address)] = plain;
     }
 
     /// Whether a device register was written since the last ask: a host whose devices take their
@@ -453,6 +501,7 @@ impl Memory {
     pub fn remove_region(&mut self, start: u64) {
         self.regions.retain(|r| r.start != start);
         self.last = 0;
+        self.plains = Default::default();
     }
 
     pub fn regions(&self) -> &[Region] {
@@ -527,9 +576,12 @@ impl Memory {
         if buf.is_empty() {
             return Ok(());
         }
+        let plain = self.plain(address, buf.len() as u64);
         let asked = address;
-        let address = self.place(address);
-        if let Some(at) = self.devices.iter().position(|d| d.holds(address, buf.len() as u64)) {
+        let address = if plain.is_some() { address } else { self.place(address) };
+        if plain.is_none()
+            && let Some(at) = self.devices.iter().position(|d| d.holds(address, buf.len() as u64))
+        {
             // A device's register is read past the cache as the RAM is, after the queue.
             if program {
                 self.drain();
@@ -578,7 +630,14 @@ impl Memory {
             self.timed_loads[width] += 1;
             self.hidden += self.overlap(site, found).min(self.load_cycles.1[width]);
         }
-        let region = self.locate(address, buf.len() as u64)?;
+        let region = match plain {
+            Some(plain) => plain.region,
+            None => {
+                let region = self.locate(address, buf.len() as u64)?;
+                self.remember(address, region);
+                region
+            }
+        };
         let region = &self.regions[region];
         match &region.bytes {
             Some(bytes) => {
@@ -606,9 +665,12 @@ impl Memory {
         if bytes.is_empty() {
             return Ok(());
         }
+        let plain = self.plain(address, bytes.len() as u64);
         let asked = address;
-        let address = self.place(address);
-        if let Some(mapped) = self.device(address, bytes.len() as u64) {
+        let address = if plain.is_some() { address } else { self.place(address) };
+        if plain.is_none()
+            && let Some(mapped) = self.device(address, bytes.len() as u64)
+        {
             mapped.device.write(address, bytes);
             self.device_written = true;
             if let Some(log) = &mut self.log {
@@ -616,7 +678,7 @@ impl Memory {
             }
             return Ok(());
         }
-        if self.roms.iter().any(|&(start, len)| address.wrapping_sub(start) < len) {
+        if plain.is_none_or(|plain| plain.rom) && self.roms.iter().any(|&(start, len)| address.wrapping_sub(start) < len) {
             return Ok(());
         }
         if address.wrapping_sub(self.counted.0) < self.counted.1 {
@@ -632,7 +694,14 @@ impl Memory {
                 watch.wrote(from, to);
             }
         }
-        let region = self.locate(address, bytes.len() as u64)?;
+        let region = match plain {
+            Some(plain) => plain.region,
+            None => {
+                let region = self.locate(address, bytes.len() as u64)?;
+                self.remember(address, region);
+                region
+            }
+        };
         let region = &mut self.regions[region];
         match &mut region.bytes {
             Some(held) => {
@@ -853,6 +922,40 @@ mod armed {
         let access = memory.disarm();
         assert!(access.reads.is_empty());
         assert_eq!(access.writes, [(base + 4, vec![0xaa, 0xbb, 0xcc, 0xdd])]);
+    }
+
+    #[test]
+    fn what_lies_in_a_region_is_found_past_a_plain_access() {
+        /// A register that reads as sevens.
+        struct Sevens;
+        impl super::Device for Sevens {
+            fn read(&mut self, _address: u64, buf: &mut [u8]) {
+                buf.fill(7);
+            }
+            fn write(&mut self, _address: u64, _bytes: &[u8]) {}
+        }
+        let mut memory = Memory::new();
+        memory.add_region(Region::owned(0x1000, 0x1000, "ram"));
+        // Each is asked right after a plain access beside it, and what was plain before a device,
+        // an alias or a ROM came is asked again.
+        for _ in 0..2 {
+            memory.write_u32(0x1100, 1).unwrap();
+            memory.write_u32(0x1200, 2).unwrap();
+        }
+        memory.add_device(0x1200, 4, Box::new(Sevens));
+        memory.add_alias(0x1300, 0x10, 0xf, 0x1100);
+        memory.protect(0x1400, 0x10);
+        for _ in 0..2 {
+            assert_eq!(memory.read_u32(0x11fc).unwrap(), 0);
+            assert_eq!(memory.read_u32(0x1200).unwrap(), 0x0707_0707);
+            assert_eq!(memory.read_u32(0x1204).unwrap(), 0);
+            memory.write_u32(0x1304, 9).unwrap();
+            assert_eq!(memory.read_u32(0x1104).unwrap(), 9);
+            memory.write_u32(0x13fc, 5).unwrap();
+            memory.write_u32(0x1400, 5).unwrap();
+            assert_eq!((memory.read_u32(0x13fc).unwrap(), memory.read_u32(0x1400).unwrap()), (5, 0));
+            assert!(memory.read_u32(0x1ffe).is_err());
+        }
     }
 
     #[test]

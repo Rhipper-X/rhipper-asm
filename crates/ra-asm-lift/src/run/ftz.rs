@@ -136,6 +136,12 @@ pub(super) fn rsqrt(a: u32, b: u32) -> u32 {
     sign | r
 }
 
+/// The place of `a` in the order of the FPU's numbers: both zeros and every denormal are one.
+pub(super) fn order(a: u32) -> i32 {
+    let magnitude = if a & 0x7f80_0000 == 0 { 0 } else { (a & FMAX) as i32 };
+    if a & SIGN == 0 { magnitude } else { -magnitude }
+}
+
 /// `cvt.s.w`: the word's value, exact in the double, rounded toward zero.
 pub(super) fn cvt_s_w(a: u32) -> u32 {
     bits(f64::from(a as i32))
@@ -177,6 +183,14 @@ mod tests {
         assert_eq!(sqrt(0x8000_0000), 0x8000_0000);
         assert_eq!(rsqrt(0x3f80_0000, 0x4080_0000), 0x3f00_0000, "1 / sqrt(4)");
         assert_eq!(rsqrt(0x3f80_0000, 0x4000_0000), 0x3f35_04f3, "1 / sqrt(2) truncated");
+    }
+
+    #[test]
+    fn numbers_have_one_order() {
+        assert_eq!(order(0x8000_0000), order(0x0000_0001), "a negative zero and a denormal");
+        assert!(order(0xffff_ffff) < order(0xbf80_0000), "exponent 255 is a number");
+        assert!(order(0xbf80_0000) < order(0) && order(0) < order(0x0080_0000));
+        assert!(order(0x7f7f_ffff) < order(0x7fff_ffff));
     }
 
     #[test]

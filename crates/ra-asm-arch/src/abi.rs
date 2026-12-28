@@ -29,8 +29,11 @@ pub enum ReturnAddress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Abi {
     pub name: &'static str,
-    /// The size of a pointer and of a stack slot, in bytes.
+    /// The size of a pointer, in bytes.
     pub ptr_bytes: u8,
+    /// How far apart the parameters on the stack are, in bytes: a register's size where the
+    /// convention passes all of them as it would in one, else a pointer's.
+    pub stack_slot: u8,
     /// The registers that carry integer and pointer parameters, by position.
     pub int_params: &'static [Reg],
     /// The registers that carry floating-point parameters, by position.
@@ -53,6 +56,16 @@ pub struct Abi {
     pub stack_pointer: Reg,
     /// The register that addresses the small-data area, on the conventions that have one.
     pub global_pointer: Option<Reg>,
+    /// Whether a float register holds a single and nothing wider.
+    pub single_floats: bool,
+    /// Whether any function may have callers the program does not show: a `PlayStation` 2 disc's
+    /// programs call each other by address. What is read off the callers is then not all there is.
+    pub open: bool,
+    /// Whether a result in two registers is all 64 bits of each, not the halves of 64.
+    pub whole_pairs: bool,
+    /// Whether the raised code runs on the stacks the program made for its threads, which have
+    /// room for the frames it had and not for wider ones.
+    pub own_stacks: bool,
 }
 
 impl Abi {
@@ -92,6 +105,7 @@ impl Abi {
 pub const WIN64: Abi = Abi {
     name: "win64",
     ptr_bytes: 8,
+    stack_slot: 8,
     int_params: &[Gpr(1), Gpr(2), Gpr(8), Gpr(9)],
     float_params: &[V(0), V(1), V(2), V(3)],
     shared_positions: true,
@@ -123,6 +137,10 @@ pub const WIN64: Abi = Abi {
     return_address: ReturnAddress::Stack,
     stack_pointer: Gpr(4),
     global_pointer: None,
+    single_floats: false,
+    open: false,
+    whole_pairs: false,
+    own_stacks: false,
 };
 
 /// The 32-bit x86 conventions as one: the stack carries the parameters (`cdecl`, `stdcall`),
@@ -132,6 +150,7 @@ pub const WIN64: Abi = Abi {
 pub const X86: Abi = Abi {
     name: "x86",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(1), Gpr(2)],
     float_params: &[V(0), V(1), V(2)],
     shared_positions: false,
@@ -143,6 +162,10 @@ pub const X86: Abi = Abi {
     return_address: ReturnAddress::Stack,
     stack_pointer: Gpr(4),
     global_pointer: None,
+    single_floats: false,
+    open: false,
+    whole_pairs: false,
+    own_stacks: false,
 };
 
 /// The Arm 64-bit procedure call standard: `x0` to `x7` and `v0` to `v7` by their place in each
@@ -151,6 +174,7 @@ pub const X86: Abi = Abi {
 pub const AAPCS64: Abi = Abi {
     name: "aapcs64",
     ptr_bytes: 8,
+    stack_slot: 8,
     int_params: &[Gpr(0), Gpr(1), Gpr(2), Gpr(3), Gpr(4), Gpr(5), Gpr(6), Gpr(7)],
     float_params: &[V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7)],
     shared_positions: false,
@@ -184,6 +208,10 @@ pub const AAPCS64: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(30)),
     stack_pointer: Gpr(31),
     global_pointer: None,
+    single_floats: false,
+    open: false,
+    whole_pairs: false,
+    own_stacks: false,
 };
 
 /// The Arm 32-bit procedure call standard, base variant: `r0` to `r3` carry every parameter,
@@ -191,6 +219,7 @@ pub const AAPCS64: Abi = Abi {
 pub const AAPCS32: Abi = Abi {
     name: "aapcs32",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(0), Gpr(1), Gpr(2), Gpr(3)],
     float_params: &[],
     shared_positions: false,
@@ -202,6 +231,10 @@ pub const AAPCS32: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(14)),
     stack_pointer: Gpr(13),
     global_pointer: None,
+    single_floats: false,
+    open: false,
+    whole_pairs: false,
+    own_stacks: false,
 };
 
 /// MIPS o32: `a0` to `a3` (`$4` to `$7`) by their place, `$f12` and `$f14` for the floats while
@@ -212,6 +245,7 @@ pub const AAPCS32: Abi = Abi {
 pub const O32: Abi = Abi {
     name: "o32",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(4), Gpr(5), Gpr(6), Gpr(7)],
     float_params: &[V(12), V(14)],
     shared_positions: false,
@@ -247,6 +281,10 @@ pub const O32: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(31)),
     stack_pointer: Gpr(29),
     global_pointer: Some(Gpr(28)),
+    single_floats: false,
+    open: false,
+    whole_pairs: false,
+    own_stacks: false,
 };
 
 /// MIPS n32: `a0` to `a7` (`$4` to `$11`) and `$f12` to `$f19`, no home space, the 64-bit FPU
@@ -254,6 +292,7 @@ pub const O32: Abi = Abi {
 pub const N32: Abi = Abi {
     name: "n32",
     ptr_bytes: 4,
+    stack_slot: 4,
     int_params: &[Gpr(4), Gpr(5), Gpr(6), Gpr(7), Gpr(8), Gpr(9), Gpr(10), Gpr(11)],
     float_params: &[V(12), V(13), V(14), V(15), V(16), V(17), V(18), V(19)],
     shared_positions: false,
@@ -284,7 +323,59 @@ pub const N32: Abi = Abi {
     return_address: ReturnAddress::Link(Gpr(31)),
     stack_pointer: Gpr(29),
     global_pointer: Some(Gpr(28)),
+    single_floats: false,
+    open: false,
+    whole_pairs: false,
+    own_stacks: false,
+};
+
+/// MIPS EABI as the programs of the `PlayStation` 2's main processor keep it: the registers of
+/// [`N32`], each class counted on its own, and an FPU of single registers, `$f20` to `$f31` kept.
+pub const EABI64: Abi = Abi {
+    name: "eabi64",
+    ptr_bytes: 4,
+    stack_slot: 8,
+    int_params: N32.int_params,
+    float_params: N32.float_params,
+    shared_positions: false,
+    int_results: N32.int_results,
+    float_results: N32.float_results,
+    callee_saved: &[
+        Gpr(0),
+        Gpr(16),
+        Gpr(17),
+        Gpr(18),
+        Gpr(19),
+        Gpr(20),
+        Gpr(21),
+        Gpr(22),
+        Gpr(23),
+        Gpr(28),
+        Gpr(29),
+        Gpr(30),
+        V(20),
+        V(21),
+        V(22),
+        V(23),
+        V(24),
+        V(25),
+        V(26),
+        V(27),
+        V(28),
+        V(29),
+        V(30),
+        V(31),
+    ],
+    stack_align: 16,
+    home_space: 0,
+    return_address: ReturnAddress::Link(Gpr(31)),
+    stack_pointer: Gpr(29),
+    global_pointer: Some(Gpr(28)),
+    single_floats: true,
+    open: true,
+    whole_pairs: true,
+    own_stacks: true,
 };
 
 /// Every convention the lift knows.
-pub const ALL: [Abi; 6] = [WIN64, X86, AAPCS64, AAPCS32, O32, N32];
+pub const ALL: [Abi; 7] = [WIN64, X86, AAPCS64, AAPCS32, O32, N32, EABI64];

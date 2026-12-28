@@ -39,8 +39,9 @@ pub(crate) fn export(options: &Options<'_>) -> Result<PathBuf> {
     ensure!(out.canonicalize()? != from.canonicalize()?, "{} is the port's own directory", out.display());
 
     // Its library is one of the port's build; the import library is for the code it compiles.
-    let library = port.with_extension("lib");
-    for file in [from.join(crate::port::LIBRARY), library] {
+    // A PlayStation 2's port has none: the code it compiles is given what it calls.
+    let library = Some(port.with_extension("lib")).filter(|library| library.is_file());
+    for file in [Some(from.join(crate::port::LIBRARY)), library].into_iter().flatten() {
         let to = out.join(file.file_name().unwrap_or_default());
         std::fs::copy(&file, &to).with_context(|| format!("cannot copy {} to {}", file.display(), to.display()))?;
     }

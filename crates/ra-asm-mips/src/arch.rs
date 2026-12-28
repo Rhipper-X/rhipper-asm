@@ -352,6 +352,12 @@ const R5900_FORMS: &[Form] = &[
     mmi("paddub", 0x28, 24),
     mmi("psubub", 0x28, 25),
     mmi("pextub", 0x28, 26),
+    // The funnel shift and its amount, a register of its own.
+    mmi("qfsrv", 0x28, 27),
+    plain("mfsa", 0xffff_07ff, 0x28, &[RD]),
+    plain("mtsa", 0xfc1f_ffff, 0x29, &[RS]),
+    plain("mtsab", OP_RT, regimm(0x18), &[RS, IMM]),
+    plain("mtsah", OP_RT, regimm(0x19), &[RS, IMM]),
     // MMI2.
     mmi("psllvw", 0x09, 2),
     mmi("psrlvw", 0x09, 3),
@@ -411,6 +417,26 @@ const R5900_FORMS: &[Form] = &[
     plain("cvt.s.w", 0xffff_003f, op(0x11) | (20 << 21) | 0x20, &[FD, FS]),
     plain("lwc1", OP, op(0x31), &[FT, RS, D32]),
     plain("swc1", OP, op(0x39), &[FT, RS, D32]),
+    // Coprocessor 0 and the cache: a game's library masks interrupts and flushes its own code.
+    plain("mfc0", 0xffe0_07ff, op(0x10), &[RT, RD]),
+    plain("mtc0", 0xffe0_07ff, op(0x10) | (4 << 21), &[RT, RD]),
+    plain("tlbr", u32::MAX, op(0x10) | (16 << 21) | 0x01, &[]),
+    plain("tlbwi", u32::MAX, op(0x10) | (16 << 21) | 0x02, &[]),
+    plain("tlbwr", u32::MAX, op(0x10) | (16 << 21) | 0x06, &[]),
+    plain("tlbp", u32::MAX, op(0x10) | (16 << 21) | 0x08, &[]),
+    transfer("eret", u32::MAX, op(0x10) | (16 << 21) | 0x18, &[], Flow::Return, Delay::None),
+    plain("ei", u32::MAX, op(0x10) | (16 << 21) | 0x38, &[]),
+    plain("di", u32::MAX, op(0x10) | (16 << 21) | 0x39, &[]),
+    plain("cache", OP, op(0x2f), &[RS, D32]),
+    // Coprocessor 2, the first vector unit: the moves of its registers, its operations and the
+    // load and store of a vector.
+    plain("qmfc2", 0xffe0_07fe, op(0x12) | (1 << 21), &[RT, RD]),
+    plain("cfc2", 0xffe0_07fe, op(0x12) | (2 << 21), &[RT, RD]),
+    plain("qmtc2", 0xffe0_07fe, op(0x12) | (5 << 21), &[RT, RD]),
+    plain("ctc2", 0xffe0_07fe, op(0x12) | (6 << 21), &[RT, RD]),
+    plain("cop2", 0xfe00_0000, op(0x12) | (1 << 25), &[]),
+    plain("lqc2", OP, op(0x36), &[FT, RS, D128]),
+    plain("sqc2", OP, op(0x3e), &[FT, RS, D128]),
 ];
 
 /// The rows of [`R5900_FORMS`] that are MIPS III's doubleword forms, which the VR4300 shares: the

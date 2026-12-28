@@ -19,7 +19,7 @@ anyhow.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37"
 egui_extras = { version = "0.37", features = ["svg"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ra-asm-platform.workspace = true
 rfd = "0.17"
 serde.workspace = true

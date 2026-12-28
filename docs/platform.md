@@ -87,6 +87,20 @@ name (the TTY and `printf`, files through the host's storage, the string and mem
 heap, events, the pad driver, the root counters, the handler chains, the exit hook) and the two
 critical-section system calls.
 
+A port in a window has the host's graphics processor do the GPU's drawing, and the software renderer
+where there is no Vulkan 1.1 or no window; `PSX_RENDERER` picks `vulkan` or `software` for either.
+The Vulkan renderer (`psx/gpu/renderer.rs`) is a compute shader over a copy of the video memory with
+the GPU's own integer arithmetic, so its pixels are the software renderer's, bit for bit: texels,
+dithering, the four blends and the mask bit. The rows a shape covers, which its time is counted by,
+are still found on the processor, and a shape that reads what it draws over is drawn there.
+
+`PSX_SCALE` (2, 4, 6 or 8; 4 in a window, and 1 for the console's own) has it draw every shape once
+more into a copy of the video memory that many times as large, which is what is shown
+(`psx/gpu/detail.wgsl`): a triangle's edges, colours and texels are worked out for each of the finer
+pixels, and what was drawn and is then copied or used as a sixteen-bit texture keeps its detail.
+Lines, rectangles and loaded images are the console's pixels, larger, and a 24-bit picture is shown
+as it is. The console only ever reads its own video memory, which the scale does not change.
+
 **PlayStation 2 (`ps2`).** The EE's side: the interrupt controller, the timers, the serial port,
 the GIF with its DMA channel (normal and chained), the graphics synthesizer (the GIF's three packet
 forms, the general registers, points, lines, strips, fans and sprites, shading, texturing with the
@@ -94,6 +108,38 @@ texture functions and the two indexed formats, the scissor, the alpha, destinati
 tests, the blend, host-to-local and local-to-local transfers; its privileged registers and the
 picture they select) and the EE kernel's functions by name (the start routine's stack and heap,
 threads, semaphores, interrupt and DMA handlers, alarms, the GS's mask and mode).
+
+That is the EE alone, for a program run from `main`. **The whole console**
+(`crates/ra-asm-platform/src/ps2`) starts at its reset with a boot ROM (`ras run ROM`, or `ras run
+DISC --bios ROM`): the EE with its coprocessor 0 and its caches' instructions, the two vector units
+with their VIFs, the GIF's three paths, the GS with its memory in the hardware's pages and blocks,
+the IPU, the DMA controller and the SIF; the I/O processor with its own DMA channels and timers,
+the disc drive, the two controller ports with their memory cards (8 MB, kept as the PS1's are) and
+the SPU2's two cores. No call of either kernel is answered: the ROM's own run.
+
+The GS is drawn by the host's graphics processor in a window, and in software without one or where
+there is no Vulkan 1.1; `PS2_RENDERER` picks `vulkan` or `software` for either. The Vulkan renderer
+(`ps2/gpu.rs`) is a compute shader over a copy of the local memory that does the GS's own integer
+arithmetic, tile by tile in the primitives' order, so every blend equation, destination alpha and
+a buffer read as another format's texture are as they are in software, and not what the host's
+blending units make of them. Colours and textures in perspective are of 32-bit floats there, so a
+pixel may be a level off.
+
+`PS2_SCALE` (2, 4 or 8; 2 in a window, and 1 for the console's own) has it draw everything once more
+into a copy of the local memory that many times as large, which is what is shown
+(`ps2/gpu/fine.wgsl`): edges, depths, colours and texels are worked out for each of the finer
+pixels, and a texture that was itself drawn is read as fine as it is there. What the console writes
+or copies within the memory has its own pixels, larger, and a film is shown as it is; the two fields
+of an interlaced picture are each shown whole. The console only ever reads its own local memory,
+which the scale does not change.
+
+Its code is compiled. `ras port ROM --with DISC` runs both once, takes every function that ran on
+either processor and every vector program, and links them into one program; what a later run finds
+new is compiled as it runs, and only the instructions a compiled function cannot do are
+interpreted. The way back is `ras decompile` and `ras rebuild`: the C of the ROM's programs and
+modules and of the disc's executables, compiled by ps2dev's and PSn00bSDK's compilers into a copy
+of the original. A function that does not become C, or whose C has no room, stays the original's.
+A disc's programs that are no ELF, in a format of the game's own, are left as they are.
 
 **Nintendo 64 (`n64`).** The RCP behind its registers, in the words' big-endian order: the MIPS
 interface's interrupt register and its mask; the video interface, which shows the 16- or 32-bit
@@ -345,7 +391,10 @@ without its link-time optimization, for an interpreter at speed that links in se
   overflow of lifted code still stops the run (the lift makes them exceptions over a kernel
   alone). The devices answer at once: the reference tests of the bus's, the GPU's and the
   CD-ROM's timing fail on it. The MDEC takes a command's data whole before it decodes it.
-- PlayStation 2: ps2sdk's start routine stops at its first `mfc0`/`di` (the R5900's rows have no
+- PlayStation 2, the whole console: games run below full speed in play. The GS copies nothing back
+  to memory, a disc of two layers is not read, and the ROM's start-up code, its PS1 mode and its
+  logo program stay original in a rebuilt ROM.
+- PlayStation 2, a program from `main`: ps2sdk's start routine stops at its first `mfc0`/`di` (the R5900's rows have no
   coprocessor 0), so a program runs from `main`, as the fixture does. The IOP and its modules,
   and so the pads, SPU2 and files, which go through the SIF; the VIFs and the vector units'
   microprograms; the IPU. The GS's local memory is laid out a row after a row, not in the
@@ -394,7 +443,8 @@ without its link-time optimization, for an interpreter at speed that links in se
   out of the repository.
 - `ras disc DISC --program EXE --out IMAGE.bin` writes a copy of a disc with another executable of
   the same size in the place of the one it boots, with its checksums and error correction.
-- A port (`ras port`) is a PlayStation ROM's: the other consoles run in the interpreter alone.
+- A port (`ras port`) is a PlayStation's or a PlayStation 2's: the other consoles run in the
+  interpreter alone.
 - Threads run nested in the thread that started them: a thread that waits for the one below it
   never wakes.
 - A function only an address reaches (a handler, a callback) is found on a PS-X EXE by the

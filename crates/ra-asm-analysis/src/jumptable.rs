@@ -396,11 +396,21 @@ pub fn resolve_mips(image: &Image, block: &[Instr], predecessors: &[&[Instr]], f
     let mut context: Vec<&[Instr]> = vec![block];
     context.extend_from_slice(predecessors);
     // One addend is the table's address, or its high half, the other the index times four.
-    let (base, (index, shifted)) = [(x, y), (y, x)].into_iter().find_map(|(high, scaled)| {
+    let near = [(x, y), (y, x)].into_iter().find_map(|(high, scaled)| {
         Some((mips_constant(image, function, &context, add_at, high)?, mips_scaled_index(&context, add_at, scaled)?))
-    })?;
+    });
+    let (base, index, bound) = match near {
+        Some((base, (index, shifted))) => {
+            (base, index, mips_bound(&context, shifted, index).or_else(|| mips_bound_above(predecessors, function, index)))
+        }
+        None => [(x, y), (y, x)].into_iter().find_map(|(high, scaled)| {
+            let base = mips_constant(image, function, &context, add_at, high)?;
+            let (index, bound) = mips_scaled_ahead(&context, add_at, function, jump.address, scaled)?;
+            Some((base, index, Some(bound)))
+        })?,
+    };
     let address = base.wrapping_add(entry.disp as u64) & 0xffff_ffff;
-    let (count, bound) = mips_bound(&context, shifted, index).unzip();
+    let (count, bound) = bound.unzip();
     let table = read_table(image, address, 4, count, Relative::Absolute, index, load.address)?;
     Some(Table { bound, ..table })
 }
@@ -419,10 +429,16 @@ pub fn mips_jump_constant(image: &Image, block: &[Instr], predecessors: &[&[Inst
 }
 
 /// Whether a MIPS instruction writes the register it names first, as every form that writes a
-/// general register does: not a store, a branch, a multiply or divide into `hi` and `lo`, or a trap.
+/// general register does: not a store, a branch, a multiply or divide into `hi` and `lo`, a move to
+/// a coprocessor, or a trap.
 fn writes_first(i: &Instr) -> bool {
-    const READS_FIRST: &[&str] =
-        &["sb", "sh", "sw", "swl", "swr", "mult", "multu", "div", "divu", "mthi", "mtlo", "tge", "tgeu", "tlt", "tltu", "teq", "tne"];
+    #[rustfmt::skip]
+    const READS_FIRST: &[&str] = &[
+        "sb", "sh", "sw", "swl", "swr", "sd", "sdl", "sdr", "sq", "swc1", "sdc1", "swc2", "sqc2",
+        "mult", "multu", "div", "divu", "mthi", "mtlo", "mtsa", "mtsab", "mtsah",
+        "mtc0", "mtc1", "ctc1", "mtc2", "ctc2", "qmtc2",
+        "tge", "tgeu", "tlt", "tltu", "teq", "tne",
+    ];
     i.flow == Flow::Next && !READS_FIRST.contains(&i.mnemonic.as_str())
 }
 
@@ -511,7 +527,15 @@ fn mips_constant(image: &Image, function: &[&[Instr]], blocks: &[&[Instr]], unti
 /// address the compiler formed once ahead of a loop (`vsnprintf` keeps it in `$t9` across the
 /// format loop), which the blocks that lead into the jump, the loop's own, never write.
 fn mips_hoisted(image: &Image, function: &[&[Instr]], reg: Register) -> Option<u64> {
-    let writes = |i: &Instr| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, reg));
+    // A PlayStation 2 program's `$s0` to `$s7` and `$s8` keep what they hold across a call, and a
+    // load of one from the frame is the function's end putting its caller's value back.
+    let saved = image.platform() == Some("ps2") && matches!(reg.full, 16..=23 | 30);
+    let restores = |i: &Instr| {
+        saved
+            && matches!(i.mnemonic.as_str(), "ld" | "lq" | "lw")
+            && matches!(i.operands.get(1), Some(Operand::Mem(m)) if m.base.is_some_and(|b| b.full == SP))
+    };
+    let writes = |i: &Instr| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, reg)) && !restores(i);
     let mut held: Option<(u64, u64)> = None;
     for block in function {
         let Some(at) = block.iter().rposition(writes) else { continue };
@@ -523,7 +547,8 @@ fn mips_hoisted(image: &Image, function: &[&[Instr]], reg: Register) -> Option<u
         }
     }
     let (value, last) = held?;
-    let clobbered = function.iter().flat_map(|b| b.iter()).any(|i| i.address > last && matches!(i.flow, Flow::Call(_) | Flow::Interrupt));
+    let clobbered =
+        !saved && function.iter().flat_map(|b| b.iter()).any(|i| i.address > last && matches!(i.flow, Flow::Call(_) | Flow::Interrupt));
     (!clobbered).then_some(value)
 }
 
@@ -585,22 +610,94 @@ fn mips_scaled_index(blocks: &[&[Instr]], until: usize, reg: Register) -> Option
     }
 }
 
+/// The index and the bound of a table whose scaled index `reg` was formed further ahead than the
+/// block before, where the compiler had another use for it, over the index itself: a copy taken
+/// before the shift is what the block before compares, and what still holds the index at the jump
+/// (`move x, idx; sll idx, idx, 2; ...; sltiu c, x, n; beqz c`). Each of the two registers has one
+/// write above the jump, both in one block, and no call comes after them.
+fn mips_scaled_ahead(
+    blocks: &[&[Instr]],
+    until: usize,
+    function: &[&[Instr]],
+    jump: u64,
+    reg: Register,
+) -> Option<(Register, (usize, u64))> {
+    let [block, before] = blocks else { return None };
+    if !matches!(mips_write(block, until, reg), Write::Unwritten) {
+        return None;
+    }
+    let n = before.iter().rposition(|i| i.mnemonic == "sltiu")?;
+    let (Some(c), Some(Operand::Reg(index)), Some(Operand::Imm { value, .. })) =
+        (before[n].operands.first().and_then(reg_of), before[n].operands.get(1), before[n].operands.get(2))
+    else {
+        return None;
+    };
+    let branches =
+        |b: &Instr| matches!(b.mnemonic.as_str(), "beqz" | "bnez") && b.operands.first().and_then(reg_of).is_some_and(|t| same(t, c));
+    if !before[n + 1..].iter().any(branches) {
+        return None;
+    }
+    let only_write = |reg: Register| {
+        let mut writes = function
+            .iter()
+            .flat_map(|b| b.iter().enumerate().map(move |(n, i)| (*b, n, i)))
+            .filter(|(_, _, i)| i.address < jump && writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, reg)));
+        writes.next().filter(|_| writes.next().is_none())
+    };
+    let ((home, shift_at, shift), (other, copy_at, copy)) = (only_write(reg)?, only_write(*index)?);
+    let from = match (shift.mnemonic.as_str(), shift.operands.get(1), shift.operands.get(2)) {
+        ("sll", Some(Operand::Reg(from)), Some(Operand::Imm { value: 2, .. })) => *from,
+        _ => return None,
+    };
+    let copies = matches!(copy.mnemonic.as_str(), "daddu" | "addu" | "or" | "move")
+        && copy.operands.get(1).and_then(reg_of).is_some_and(|s| same(s, from))
+        && copy.operands.get(2).is_none_or(|zero| reg_of(zero).is_some_and(|z| z.full == 0));
+    let together = std::ptr::eq(home, other)
+        && copy_at < shift_at
+        && matches!(mips_write(&home[copy_at + 1..], shift_at - copy_at - 1, from), Write::Unwritten);
+    let called = function
+        .iter()
+        .flat_map(|b| b.iter())
+        .any(|i| (copy.address..jump).contains(&i.address) && matches!(i.flow, Flow::Call(_) | Flow::Interrupt));
+    if !copies || !together || called {
+        return None;
+    }
+    Some((*index, (usize::try_from(*value).ok()?, before[n].address)))
+}
+
 /// The number of entries `sltiu c, idx, n` bounds a MIPS index to, with the compare's address,
 /// when a `beqz c` or `bnez c` after it in its block branches on the result and nothing writes the
-/// index between the compare and its shift at `shifted`, from where the search goes back.
+/// index between the compare and its shift at `shifted`, from where the search goes on to the end
+/// of the block and then back.
 fn mips_bound(blocks: &[&[Instr]], shifted: (usize, usize), index: Register) -> Option<(usize, u64)> {
+    let compares = |block: &[Instr], n: usize| {
+        let i = &block[n];
+        let (Some(c), Some(Operand::Reg(r)), Some(Operand::Imm { value, .. })) =
+            (i.operands.first().and_then(reg_of), i.operands.get(1), i.operands.get(2))
+        else {
+            return None;
+        };
+        let branches =
+            |b: &Instr| matches!(b.mnemonic.as_str(), "beqz" | "bnez") && b.operands.first().and_then(reg_of).is_some_and(|t| same(t, c));
+        (i.mnemonic == "sltiu" && same(*r, index) && block[n + 1..].iter().any(branches))
+            .then(|| usize::try_from(*value).ok().map(|entries| (entries, i.address)))
+            .flatten()
+    };
+    let block = blocks.get(shifted.0)?;
+    for (n, i) in block.iter().enumerate().skip(shifted.1) {
+        if let Some(bound) = compares(block, n) {
+            return Some(bound);
+        }
+        if writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, index)) {
+            break;
+        }
+    }
     for (place, block) in blocks.iter().enumerate().skip(shifted.0) {
         let until = if place == shifted.0 { shifted.1 } else { block.len() };
         for (n, i) in block[..until].iter().enumerate().rev() {
             let dst = i.operands.first().and_then(reg_of);
-            if i.mnemonic == "sltiu"
-                && let (Some(c), Some(Operand::Reg(r)), Some(Operand::Imm { value, .. })) = (dst, i.operands.get(1), i.operands.get(2))
-                && same(*r, index)
-                && block[n + 1..].iter().any(|b| {
-                    matches!(b.mnemonic.as_str(), "beqz" | "bnez") && b.operands.first().and_then(reg_of).is_some_and(|t| same(t, c))
-                })
-            {
-                return usize::try_from(*value).ok().map(|entries| (entries, i.address));
+            if let Some(bound) = compares(block, n) {
+                return Some(bound);
             }
             // An index masked to its low bits needs no compare: `andi idx, x, 3` is four entries.
             if i.mnemonic == "andi"
@@ -617,6 +714,24 @@ fn mips_bound(blocks: &[&[Instr]], shifted: (usize, usize), index: Register) -> 
         }
     }
     None
+}
+
+/// The bound of a MIPS index whose compare is not in the block that branches on it, as where
+/// several paths that each compare meet at the branch: the nearest `sltiu c, idx, n` above that
+/// branch in the `function`.
+fn mips_bound_above(predecessors: &[&[Instr]], function: &[&[Instr]], index: Register) -> Option<(usize, u64)> {
+    let [before] = predecessors else { return None };
+    let branch = before.iter().find(|i| matches!(i.mnemonic.as_str(), "beqz" | "bnez"))?;
+    let c = branch.operands.first().and_then(reg_of)?;
+    let above = function.iter().flat_map(|block| block.iter()).filter(|i| i.address < branch.address);
+    let i =
+        above.filter(|i| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| same(d, c))).max_by_key(|i| i.address)?;
+    match (i.mnemonic.as_str(), i.operands.get(1), i.operands.get(2)) {
+        ("sltiu", Some(Operand::Reg(r)), Some(Operand::Imm { value, .. })) if same(*r, index) => {
+            usize::try_from(*value).ok().map(|entries| (entries, i.address))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]

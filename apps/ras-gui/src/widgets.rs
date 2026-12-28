@@ -103,6 +103,49 @@ pub(crate) fn tab(ui: &mut Ui, text: &str, on: bool) -> bool {
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// A setting, as the overlay over a game has a part of the console: its name over its value, large,
+/// and at the right what can be chosen, with a line under it. Says what was clicked.
+pub(crate) fn setting(ui: &mut Ui, name: &str, choices: &[String], on: usize, note: &str) -> Option<usize> {
+    let mut chosen = None;
+    let frame = Frame::new()
+        .fill(theme::panel())
+        .stroke(Stroke::new(1.0, theme::rule()))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(74.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(name).size(11.0).color(theme::dim()));
+                ui.label(RichText::new(choices.get(on).map_or("", String::as_str)).size(17.0).color(theme::text()));
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.horizontal(|ui| {
+                    for (n, choice) in choices.iter().enumerate() {
+                        let (fill, edge, color) = if n == on {
+                            (alpha(theme::accent(), 80), theme::accent(), theme::text())
+                        } else {
+                            (theme::bg(), theme::rule(), theme::dim())
+                        };
+                        let button = egui::Button::new(RichText::new(choice).size(12.0).color(color))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, edge))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(egui::vec2(38.0, 20.0));
+                        if ui.add(button).on_hover_cursor(CursorIcon::PointingHand).clicked() && n != on {
+                            chosen = Some(n);
+                        }
+                    }
+                });
+                ui.label(RichText::new(note).size(10.5).color(theme::dim()));
+            });
+        });
+    });
+    chosen
+}
+
 /// A field for a filter, dark, with a `hint`.
 pub(crate) fn filter(ui: &mut Ui, text: &mut String, hint: &str) {
     ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(260.0));

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use ra_asm_ir::{BinOp, Cast, Function, Inst, Instruction, Operand, Type, ValueId};
+use ra_asm_ir::{BinOp, Callee, Cast, Function, Inst, Instruction, Operand, Type, ValueId};
 
 use super::assume::{self, Assumption, Kind, Step};
 
@@ -28,6 +28,27 @@ struct Use {
 
 pub fn run(f: &mut Function) -> bool {
     run_assuming(f).0
+}
+
+/// The quadwords made of the upper half a register came with (a `state.v` of the entry, 64 bits up)
+/// and a lower half that is one of `undefs`: a register a function saves whole for its caller, of
+/// which it only knows the half the C does not keep.
+fn saved_whole(f: &Function, undefs: &HashSet<ValueId>) -> HashSet<ValueId> {
+    let defs: HashMap<ValueId, &Inst> = f.blocks.iter().flat_map(|b| &b.instrs).filter_map(|i| i.result.map(|v| (v, &i.inst))).collect();
+    let def = |o: &Operand| o.local().and_then(|v| defs.get(&v).map(|i| (v, *i)));
+    let upper = |o: &Operand| {
+        let Some((_, Inst::Bin { op: BinOp::Shl, ty: Type::I128, lhs, rhs: Operand::Int(64) })) = def(o) else { return false };
+        let Some((_, Inst::Cast { cast: Cast::ZExt, value, .. })) = def(lhs) else { return false };
+        matches!(def(value), Some((v, Inst::Load { .. })) if f.value_name(v).starts_with("state.v"))
+    };
+    let unknown = |o: &Operand| matches!(o, Operand::Undef) || o.local().is_some_and(|v| undefs.contains(&v));
+    defs.iter()
+        .filter(|(_, i)| {
+            matches!(i, Inst::Bin { op: BinOp::Or, ty: Type::I128, lhs, rhs }
+                if upper(lhs) && unknown(rhs) || unknown(lhs) && upper(rhs))
+        })
+        .map(|(v, _)| *v)
+        .collect()
 }
 
 /// The bytes a slot's access covers: its widest type, 8 when it has none.
@@ -133,6 +154,8 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
         used.extend(b.terminator.uses());
     }
     let is_undef = |o: &Operand| matches!(o, Operand::Undef) || o.local().is_some_and(|l| undefs.contains(&l));
+    let saved = saved_whole(f, &undefs);
+    let is_saved = |o: &Operand| o.local().is_some_and(|l| saved.contains(&l));
     let mut dynamic = false;
     for b in &f.blocks {
         for i in &b.instrs {
@@ -147,6 +170,8 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
                         dynamic = true;
                     }
                 }
+                // A mask that leaves an aligned slot's address as it is.
+                Inst::Bin { op: BinOp::And, .. } if tracked => {}
                 Inst::Bin { lhs, rhs, .. } if consumes_address(lhs).is_some() || consumes_address(rhs).is_some() => dynamic = true,
                 Inst::ICmp { lhs, rhs, .. } if consumes_address(lhs).is_some() || consumes_address(rhs).is_some() => dynamic = true,
                 Inst::Select { then, els, .. } if consumes_address(then).is_some() || consumes_address(els).is_some() => dynamic = true,
@@ -168,7 +193,7 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
                     if let Some(k) = ptr.local().and_then(|p| pointer_offsets.get(&p).copied()) {
                         let slot = slots.entry(k).or_default();
                         slot.types.push(ty.clone());
-                        slot.held |= !is_undef(value);
+                        slot.held |= !is_undef(value) && !is_saved(value);
                     }
                     if let Some(k) = consumes_address(value) {
                         let slot = slots.entry(k).or_default();
@@ -210,6 +235,13 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
         sizes.push((*k, size));
     }
     let overlaps = |k: i64, size: i64| sizes.iter().any(|&(o, s)| o != k && k < o + s && o < k + size);
+    // The slots of saved registers nothing here reads, even in part: the save goes. Its address may
+    // have gone somewhere with the frame's, but what a function saved is nobody else's to read.
+    let unread: HashSet<i64> = slots
+        .iter()
+        .filter(|(k, u)| !u.read && !slots.iter().any(|(o, other)| other.read && *o < **k + size_of(u) && **k < o + size_of(other)))
+        .map(|(k, _)| *k)
+        .collect();
     let single_typed = |u: &Use| u.types.first().is_some_and(|t| u.types.iter().all(|x| x == t));
     let size_of = |u: &Use| u.types.iter().filter_map(|t| t.size(8)).max().unwrap_or(8) as i64;
 
@@ -363,6 +395,11 @@ fn rewrite(f: &mut Function, assumptions: &mut Vec<Assumption>) -> bool {
                     }
                 }
                 (Inst::Store { value, .. }, _) if is_undef(value) => changed = true,
+                (Inst::Store { value, ptr, .. }, _)
+                    if is_saved(value) && ptr.local().and_then(|p| pointer_offsets.get(&p)).is_some_and(|k| unread.contains(k)) =>
+                {
+                    changed = true;
+                }
                 _ => out.push(i),
             }
         }
@@ -473,9 +510,30 @@ fn track(f: &Function, rsp0: ValueId) -> HashMap<ValueId, i64> {
     }
 }
 
+/// Where the frame's top lies in the frame's `alloca`, and what that is aligned to.
+fn aligned_base(f: &Function, rsp0: ValueId) -> Option<(i64, i64)> {
+    let entry = &f.blocks.first()?.instrs;
+    let def = |v: ValueId| entry.iter().find(|i| i.result == Some(v)).map(|i| &i.inst);
+    let Inst::Cast { cast: Cast::PtrToInt, value: Operand::Local(top), .. } = def(rsp0)? else { return None };
+    let Inst::Gep { base_ty: Type::I8, ptr: Operand::Local(frame), indices, .. } = def(*top)? else { return None };
+    let [(_, Operand::Int(at))] = indices.as_slice() else { return None };
+    let Inst::Alloca { align, .. } = def(*frame)? else { return None };
+    Some((i64::try_from(*at).ok()?, i64::from(*align)))
+}
+
+/// Whether `f` asks which floating-point exceptions were raised. Arithmetic is then done for its
+/// flags too, and a result that nothing reads stays only as long as it is stored in the frame.
+fn reads_float_flags(f: &Function) -> bool {
+    f.blocks.iter().flat_map(|b| &b.instrs).any(|i| {
+        let Inst::Call { callee: Callee::Direct(name), .. } = &i.inst else { return false };
+        matches!(name.trim_start_matches("ra_x86_").trim_start_matches('_'), "statusfp" | "clearfp" | "fetestexcept")
+    })
+}
+
 fn track_with(f: &Function, rsp0: ValueId, dropped: &HashSet<ValueId>) -> HashMap<ValueId, i64> {
     let mut offsets: HashMap<ValueId, i64> = HashMap::new();
     offsets.insert(rsp0, 0);
+    let base = aligned_base(f, rsp0).filter(|_| !reads_float_flags(f));
     loop {
         let mut changed = false;
         for b in &f.blocks {
@@ -493,6 +551,14 @@ fn track_with(f: &Function, rsp0: ValueId, dropped: &HashSet<ValueId>) -> HashMa
                     }
                     Inst::Bin { op: BinOp::Add, ty: Type::Int(bits), lhs: Operand::Int(c), rhs: Operand::Local(r) } => {
                         offsets.get(r).map(|k| k + signed(*c, *bits))
+                    }
+                    // The mask a quadword's access puts on its address (`lq`, `sq`) is nothing to
+                    // one that is aligned already.
+                    Inst::Bin { op: BinOp::And, ty: Type::Int(bits), lhs: Operand::Local(l), rhs: Operand::Int(c) } => {
+                        let unit = signed(*c, *bits).wrapping_neg();
+                        offsets.get(l).copied().filter(|k| {
+                            base.is_some_and(|(at, align)| unit > 0 && unit <= align && unit & (unit - 1) == 0 && (at + k) % unit == 0)
+                        })
                     }
                     // The 32-bit model narrows the address to a dword and widens it back.
                     Inst::Cast { cast: Cast::IntToPtr | Cast::Trunc | Cast::ZExt | Cast::SExt, value: Operand::Local(p), .. } => {
@@ -595,6 +661,33 @@ mod tests {
 
     fn held(types: Vec<Type>, escapes: bool) -> Use {
         Use { types, escapes, held: true, read: false, escapes_otherwise: false }
+    }
+
+    #[test]
+    fn an_aligned_frame_is_followed_unless_the_float_flags_are_read() {
+        let tracked = |callee: &str| {
+            let text = format!(
+                "define void @f() {{
+entry:
+  %frame = alloca [64 x i8], align 16
+  %top = getelementptr i8, ptr %frame, i64 48
+  %sp = ptrtoint ptr %top to i64
+  %low = add i64 %sp, -8
+  %aligned = and i64 %low, -8
+  %flags = call i64 @{callee}()
+  ret void
+}}
+declare i64 @{callee}()
+"
+            );
+            let module = ra_asm_ir::parse::parse(&text).unwrap();
+            let f = &module.functions[0];
+            let named = |name: &str| f.blocks[0].instrs.iter().filter_map(|i| i.result).find(|v| f.value_name(*v) == name).unwrap();
+            track_with(f, named("sp"), &HashSet::new()).get(&named("aligned")).copied()
+        };
+        assert_eq!(tracked("next"), Some(-8));
+        assert_eq!(tracked("ra_x86_statusfp"), None);
+        assert_eq!(tracked("ra_x86_fetestexcept"), None);
     }
 
     /// `Con_Printf(fmt, frames, time, fps)` at -28 with `printf(fmt2, frames)` at -12 through the

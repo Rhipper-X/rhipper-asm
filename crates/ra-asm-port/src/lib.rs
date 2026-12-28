@@ -20,6 +20,8 @@ use ra_asm_lift::run::{Capture, Console, Native, Options};
 use crate::options::arguments;
 
 #[cfg(windows)]
+pub mod ee;
+#[cfg(windows)]
 mod late;
 mod options;
 #[cfg(windows)]
@@ -203,7 +205,7 @@ fn loaded_dir(entries: &std::path::Path) -> PathBuf {
 }
 
 /// The sound a headless run kept as a WAV file's bytes: sixteen bits, two channels, at `rate`.
-fn wav(samples: &[[i16; 2]], rate: u32) -> Vec<u8> {
+pub fn wav(samples: &[[i16; 2]], rate: u32) -> Vec<u8> {
     let rate = if rate == 0 { 44_100 } else { rate };
     let data = (samples.len() * 4) as u32;
     let mut out = Vec::with_capacity(44 + data as usize);
@@ -321,6 +323,14 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
         overlay::start(news)?;
     }
     shared::add_imports(imports);
+    if !headless && std::env::var_os(ra_asm_platform::psx::RENDERER).is_none() {
+        // SAFETY: the run's thread is not started yet: no other thread reads the environment.
+        unsafe { std::env::set_var(ra_asm_platform::psx::RENDERER, "vulkan") };
+    }
+    if !headless && std::env::var_os(ra_asm_platform::psx::SCALE).is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(ra_asm_platform::psx::SCALE, "4") };
+    }
     if arguments.entries.is_some() || arguments.stats {
         // SAFETY: the run's thread is not started yet: no other thread reads the environment.
         unsafe { std::env::set_var("RA_RUN_STATS", "1") };

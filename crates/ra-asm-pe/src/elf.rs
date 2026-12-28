@@ -46,6 +46,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(Headers, Vec<Section>, ElfFile)> {
             characteristics: characteristics(s.flags & format::SHF_EXECINSTR != 0, s.flags & format::SHF_WRITE != 0, zeros),
         });
     }
+    for s in &loads {
+        // A damaged header's sums end past every address, which is in no image.
+        let past = |len: u64| rva_of(s.vaddr.saturating_add(len));
+        if let (Some(start), Some(bytes), Some(end)) = (rva_of(s.vaddr), past(s.filesz), past(s.memsz - 1)) {
+            let missing = unnamed(&sections, start, bytes, end + 1, s.flags & format::PF_W != 0);
+            sections.extend(missing);
+        }
+    }
     // A file stripped of its section headers still maps: each loaded segment is a section.
     if sections.is_empty() {
         for (i, s) in loads.iter().enumerate() {
@@ -138,6 +146,22 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(Headers, Vec<Section>, ElfFile)> {
         rich: None,
     };
     Ok((headers, sections, elf))
+}
+
+/// The memory of a segment from `start` to `end` past its `bytes` where the section table leaves it
+/// out, as some linkers do: a `.bss` of its own. Less than a page only aligns the segment's end.
+fn unnamed(sections: &[Section], start: u32, bytes: u32, end: u32, write: bool) -> Option<Section> {
+    let within = || sections.iter().filter(|s| s.virtual_size != 0 && (start..end).contains(&s.virtual_address));
+    let named = within().map(|s| s.virtual_address.saturating_add(s.virtual_size)).max()?;
+    let left = end.saturating_sub(bytes);
+    (named <= bytes && u64::from(left) >= PAGE).then(|| Section {
+        name: ".bss".to_owned(),
+        virtual_size: left,
+        virtual_address: bytes,
+        raw_size: 0,
+        raw_offset: 0,
+        characteristics: characteristics(false, write, true),
+    })
 }
 
 /// The PE characteristics of a section or a segment of these permissions.
@@ -510,4 +534,27 @@ fn symbols(elf: &ElfFile) -> Vec<Symbol> {
 /// one instruction set the lift reads), not where the code is.
 fn code_address(machine: u16, va: u64) -> u64 {
     if machine == format::EM_ARM { va & !1 } else { va }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(virtual_address: u32, virtual_size: u32) -> Section {
+        let characteristics = characteristics(true, true, false);
+        Section { name: String::new(), virtual_size, virtual_address, raw_size: virtual_size, raw_offset: 0, characteristics }
+    }
+
+    /// Memory a segment has and no section names is a section of its own, without code; what only
+    /// aligns the segment's end is none, nor what a section has already.
+    #[test]
+    fn memory_the_section_table_leaves_out_is_a_section() {
+        let sections = [section(0, 0x100), section(0x100, 0x2000), section(0x9000, 0), section(0x9000, 0x2000)];
+        let made = unnamed(&sections, 0, 0x2100, 0x9000, true).unwrap();
+        assert_eq!((made.virtual_address, made.virtual_size, made.raw_size), (0x2100, 0x6f00, 0));
+        assert!(!made.is_code());
+        assert!(unnamed(&sections, 0, 0x2100, 0x2180, true).is_none());
+        assert!(unnamed(&sections, 0x9000, 0x9100, 0xb000, true).is_none());
+        assert!(unnamed(&[], 0, 0x100, 0x9000, true).is_none());
+    }
 }

@@ -348,6 +348,7 @@ pub fn start(tables: &[u8]) -> anyhow::Result<Lifted> {
         2 => crate::Isa::Arm32,
         3 => crate::Isa::Mips,
         4 => crate::Isa::MipsN32,
+        5 => crate::Isa::MipsEabi,
         other => anyhow::bail!("the port's tables name an instruction set {other} the run does not know"),
     };
     let standalone = r.word()? != 0;
@@ -421,6 +422,7 @@ fn isa_code(isa: crate::Isa) -> u64 {
         crate::Isa::Arm32 => 2,
         crate::Isa::Mips => 3,
         crate::Isa::MipsN32 => 4,
+        crate::Isa::MipsEabi => 5,
     }
 }
 

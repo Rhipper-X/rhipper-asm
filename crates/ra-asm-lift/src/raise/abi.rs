@@ -75,6 +75,10 @@ pub struct Signature {
     /// calls writes them. MSVC's `__security_check_cookie` keeps `eax`, and a function sets its
     /// result before calling it; the convention alone would have the call clobber it.
     pub preserves: SlotSet,
+    /// Those of them [`Self::preserves`] leaves out, for a function whose callers are not all seen.
+    /// A compiler that knew the callee keeps a value in an argument register over the call, which
+    /// a caller's body has to say; what the caller takes itself is still inferred without them.
+    pub leaves: SlotSet,
     /// An x86 function that reads its stack arguments through their address (a `va_list`): in
     /// place of stack parameters it takes the address of its caller's argument block, as the
     /// trailing parameter `varargs`, and reads every stack argument through it.
@@ -110,6 +114,7 @@ impl Default for Signature {
             dynamic_unmeasured: false,
             pops: 0,
             preserves: NO_SLOTS,
+            leaves: NO_SLOTS,
             variadic: false,
             forwards: false,
             plain_pops: false,
@@ -164,14 +169,14 @@ impl Signature {
         let mut at = 0;
         for kind in &self.stack_params {
             offsets.push(at);
-            at += kind.stack_width(target.ptr());
+            at += kind.stack_width(target.stack_slot());
         }
         offsets
     }
 
     /// The bytes the stack parameters take.
     pub fn stack_bytes(&self, target: Target) -> i64 {
-        self.stack_params.iter().map(|k| k.stack_width(target.ptr())).sum()
+        self.stack_params.iter().map(|k| k.stack_width(target.stack_slot())).sum()
     }
 }
 
@@ -242,6 +247,9 @@ struct Facts {
     writes_rax: bool,
     /// The float kind the function writes to `xmm0`, when it does.
     writes_xmm0: Option<Kind>,
+    /// Whether what it leaves in the integer result register and in the float one at a return is
+    /// a value nothing else in it uses: that one is the result of a function that writes both.
+    leaves: (bool, bool),
     /// The slots the function writes, itself or through what it calls, as far as the signatures
     /// of the callees say so far.
     writes: SlotSet,
@@ -722,6 +730,14 @@ fn infer_from(
     traced: &BTreeMap<u64, Vec<u64>>,
 ) -> HashMap<String, Signature> {
     let names = source.names();
+    // Another program of a PlayStation 2 disc may call any function of this one by its address.
+    let all: BTreeSet<String>;
+    let roots = if target.open() {
+        all = names.iter().cloned().collect();
+        &all
+    } else {
+        roots
+    };
     let mut signatures: HashMap<String, Signature> = names.iter().map(|n| (n.clone(), Signature::default())).collect();
     let lifted_names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
     let lifted = |name: &str| lifted_names.contains(name);
@@ -818,7 +834,7 @@ fn infer_from(
                     continue;
                 }
                 if let Some(r) = returns.get_mut(callee) {
-                    *r = Some(wrote.unwrap_or(Kind::Double));
+                    *r = Some(wrote.unwrap_or(target.unknown_float()));
                 }
             }
             if !target.is_64() {
@@ -833,8 +849,14 @@ fn infer_from(
                     }
                 }
             }
-            if roots.contains(&fact.name) {
-                if let (true, Some(kind)) = (target.register_arguments(), fact.writes_xmm0) {
+            if let (true, Some(kind)) = (fact.leaves == (false, true), fact.writes_xmm0) {
+                // What it leaves in the integer register is a step of its own work, whatever a
+                // caller that only hands the result on seems to read.
+                returns.insert(fact.name.clone(), Some(kind));
+            } else if target.open() && returns.get(&fact.name).is_some_and(Option::is_some) {
+                // Every function of such a program is a root, and a caller that is seen knows best.
+            } else if roots.contains(&fact.name) {
+                if let (true, Some(kind), false) = (target.register_arguments(), fact.writes_xmm0, fact.leaves == (true, false)) {
                     returns.insert(fact.name.clone(), Some(kind));
                 } else if fact.writes_rax {
                     returns.insert(fact.name.clone(), Some(Kind::Int));
@@ -910,7 +932,7 @@ fn infer_from(
         }
         let mut next: HashMap<String, Signature> = HashMap::new();
         for fact in facts {
-            let params: Vec<Kind> = if target.shares_positions() {
+            let mut params: Vec<Kind> = if target.shares_positions() {
                 // A position is one register of either class.
                 let positions = (0..ints.max(floats))
                     .rev()
@@ -940,21 +962,24 @@ fn infer_from(
                 let read = |p: usize| fact.int_positions[p] && ((p < ints && (root || !checks_callers)) || confirmed & (1 << p) != 0);
                 let int_count = (0..private_ints).rev().find(|&p| read(p)).map_or(0, |p| p + 1);
                 let float_count = (0..floats).rev().find(|&p| fact.float_positions[p].is_some()).map_or(0, |p| p + 1);
-                (0..int_count).map(|_| Kind::Int).chain((0..float_count).map(|p| fact.float_positions[p].unwrap_or(Kind::Double))).collect()
+                (0..int_count)
+                    .map(|_| Kind::Int)
+                    .chain((0..float_count).map(|p| fact.float_positions[p].unwrap_or(target.unknown_float())))
+                    .collect()
             };
             // The stack parameters: one per slot from the first stack argument to the end of the
             // widest read; on x86 a slot read as 64 bits is one wide parameter over two slots,
             // and a 16-byte copy of the arguments (clang moves two 64-bit ones at once) covers
             // one slot per dword.
             let first = target.first_stack_arg();
-            let slot = Kind::Int.stack_width(target.ptr());
+            let slot = Kind::Int.stack_width(target.stack_slot());
             let mut stack_params = Vec::new();
             if let Some(end) = fact.stack.argument_reads.iter().map(|(&at, &bits)| at + i64::from(bits / 8).max(slot)).max() {
                 let mut at = first;
                 while at < end {
                     let bits = fact.stack.argument_reads.get(&at).copied().unwrap_or(0);
                     let kind = if !target.is_64() && bits == 64 { Kind::Wide } else { Kind::Int };
-                    at += kind.stack_width(target.ptr());
+                    at += kind.stack_width(target.stack_slot());
                     stack_params.push(kind);
                 }
             }
@@ -963,12 +988,13 @@ fn infer_from(
             // reads its later arguments from it, which no read at a known place shows; with four
             // parameters of its six, the last two were words of its frame nothing wrote.
             if !target.is_64() {
-                let mut width: i64 = stack_params.iter().map(|k| k.stack_width(target.ptr())).sum();
+                let mut width: i64 = stack_params.iter().map(|k| k.stack_width(target.stack_slot())).sum();
                 while width < fact.stack.pops {
                     stack_params.push(Kind::Int);
                     width += slot;
                 }
             }
+            fill_registers(&mut params, &mut stack_params, fact, target);
             let returns = if fact.noreturn { None } else { returns.get(&fact.name).copied().flatten() };
             // A function the lift sees every caller of hands back, besides what the convention
             // says, each callee-saved register it leaves changed that a caller reads after the
@@ -994,9 +1020,23 @@ fn infer_from(
                 (returns, _) => (returns, Vec::new()),
             };
             let frame_below = (-fact.stack.min_offset).max(0) as u64;
+            // Among functions with callers that are not seen, an argument register a callee happens
+            // not to write is not kept: taken as kept, it came through the callee from the
+            // function's own caller, and so did fifteen parameters it does not take. The
+            // temporaries are: a boot ROM's kernel counts in `$t9` over calls that leave it alone.
             let mut preserves = caller_saved(target);
-            for (kept, written) in preserves.iter_mut().zip(fact.writes) {
-                *kept &= !written;
+            if target.open() {
+                let results = [target.int_return(), target.high_return()];
+                for slot in target.slots() {
+                    if slot.is_xmm() || results.contains(&slot) || target.int_param_slots().contains(&slot) {
+                        preserves[slot.index()] = false;
+                    }
+                }
+            }
+            let mut leaves = caller_saved(target);
+            for (n, written) in fact.writes.iter().enumerate() {
+                preserves[n] &= !written;
+                leaves[n] &= !written && !preserves[n];
             }
             // A function that hands the address of its arguments on reads them where its caller
             // wrote them, through that address. One that also writes into their slots does too:
@@ -1036,6 +1076,7 @@ fn infer_from(
                     dynamic_unmeasured: fact.stack.dynamic_unmeasured,
                     pops: if target.is_64() { 0 } else { fact.stack.pops.max(0) as u64 },
                     preserves,
+                    leaves,
                     variadic,
                     forwards: !target.is_64() && fact.stack.forwards,
                     plain_pops: fact.stack.plain,
@@ -1073,6 +1114,31 @@ fn infer_from(
         }
     }
     signatures
+}
+
+/// Makes the C of a function with arguments on the stack take them there: an argument goes on the
+/// stack only once the registers of its class are full, and C compiled for the console puts it in
+/// a register that is free. Code that was never lifted, an overlay the program loads, calls the
+/// function by the convention, and found its arguments a register off.
+///
+/// With the float registers full and an integer one free, what is on the stack is floats. With a
+/// register of either class free it is taken for integers, after registers the code does not read.
+fn fill_registers(params: &mut Vec<Kind>, stack_params: &mut [Kind], fact: &Facts, target: Target) {
+    if stack_params.is_empty() || !target.single_floats() {
+        return;
+    }
+    let floats = params.iter().filter(|k| matches!(k, Kind::Float | Kind::Double)).count();
+    let ints = params.len() - floats;
+    let registers = target.int_param_slots().len();
+    if ints >= registers {
+        return;
+    }
+    let words = fact.stack.argument_reads.values().all(|&bits| bits <= 32);
+    if floats == target.float_params() && words {
+        stack_params.fill(Kind::Float);
+    } else {
+        params.splice(ints..ints, std::iter::repeat_n(Kind::Int, registers - ints));
+    }
 }
 
 /// What the ABI step assumes of the `F_` functions of `module` under `signatures`, in a stable
@@ -1121,7 +1187,8 @@ fn assumed(f: &Function, signatures: &HashMap<String, Signature>, target: Target
 /// and handed on none: the callee wrote through zero. Only there, not in the inference: a
 /// function that makes such a call does not take `edx` as a parameter for it, or every caller
 /// up the chain hands on an `edx` it never set, and the address that happens to lie in it
-/// counts as an escape of its frame.
+/// counts as an escape of its frame. What the callee leaves alone ([`Signature::leaves`]) is
+/// likewise kept here alone.
 pub fn call_model_public(
     inst: &Inst,
     virtual_calls: &HashMap<ValueId, Candidates>,
@@ -1129,7 +1196,14 @@ pub fn call_model_public(
     target: Target,
     summaries: Option<&SummaryCache<'_>>,
 ) -> (SlotSet, SlotSet) {
-    let (mut reads, writes) = call_model(inst, virtual_calls, signatures, target, summaries);
+    let (mut reads, mut writes) = call_model(inst, virtual_calls, signatures, target, summaries);
+    if let Inst::Call { callee: Callee::Direct(name), .. } = inst
+        && let Some(s) = signatures.get(name)
+    {
+        for (w, left) in writes.iter_mut().zip(s.leaves) {
+            *w &= !left;
+        }
+    }
     let through_pointer = matches!(inst, Inst::Call { callee: Callee::Direct(name), .. } if name == "ra_call");
     if through_pointer && !target.register_arguments() && virtual_candidates(inst, virtual_calls).is_none() {
         for slot in target.int_param_slots() {
@@ -1292,7 +1366,7 @@ fn gather(
     }
     let xmm_kind = |n: usize| -> Option<Kind> {
         let slot = target.float_param_slot(n);
-        (n < target.float_params() && live_in[slot.index()]).then(|| xmm_kind(f, &pointers, slot))
+        (n < target.float_params() && live_in[slot.index()]).then(|| xmm_kind(f, &pointers, slot, target))
     };
     let float_positions: [Option<Kind>; ARGUMENT_REGISTERS] = std::array::from_fn(xmm_kind);
     // What a lifted callee may pop and read: a call through a vtable slot does what one of its
@@ -1592,6 +1666,33 @@ fn gather(
         let entry = flows.live_in.first().copied().unwrap_or([false; SLOTS]);
         changed.into_iter().map(|slot| (slot, entry[slot.index()])).collect()
     };
+    // A float put together from its bits (`mtc1 $a2, $f0`) is stored as an integer: it is a result
+    // where the function hands it back, and a step of its work elsewhere.
+    let moved = |inst: &Inst| matches!(inst, Inst::Store { ty: Type::Int(32), ptr: Operand::Local(p), .. } if pointers.get(p) == Some(&Slot::Xmm(0)));
+    if target.open()
+        && writes_xmm0.is_none()
+        && f.blocks.iter().any(|b| b.instrs.iter().any(|i| moved(&i.inst)))
+        && leaves(f, &pointers, Slot::Xmm(0))
+    {
+        writes_xmm0 = Some(Kind::Float);
+    }
+    // A function that ends in a call of one with a float result hands that on, as one that ends in
+    // a call of any other does the integer.
+    let handed = if target.open() {
+        f.blocks.iter().enumerate().filter(|&(bi, _)| returns_from[bi] && hands_back[bi]).find_map(|(_, b)| {
+            b.instrs.iter().rev().find_map(|i| match &i.inst {
+                Inst::Store { ptr: Operand::Local(p), .. } if matches!(pointers.get(p), Some(s) if *s == low || *s == Slot::Xmm(0)) => {
+                    Some(None)
+                }
+                Inst::Call { callee: Callee::Direct(name), .. } if signatures.contains_key(name) => {
+                    Some(signatures[name].returns.filter(|kind| matches!(kind, Kind::Float | Kind::Double)))
+                }
+                inst => super::liveness::call_kind(inst).is_some().then_some(None),
+            })?
+        })
+    } else {
+        None
+    };
     Facts {
         name: f.name.clone(),
         changes,
@@ -1600,7 +1701,14 @@ fn gather(
         room_only,
         float_positions,
         stack,
-        writes_xmm0,
+        writes_xmm0: handed.or(writes_xmm0),
+        leaves: if handed.is_some() {
+            (false, true)
+        } else if target.open() && writes_rax && writes_xmm0.is_some() {
+            (leaves(f, &pointers, low), leaves(f, &pointers, Slot::Xmm(0)))
+        } else {
+            (false, false)
+        },
         uses_xmm0_of,
         writes_rax,
         writes,
@@ -1609,6 +1717,41 @@ fn gather(
         sets_before_calls,
         noreturn: f.attrs.iter().any(|a| a == "noreturn"),
     }
+}
+
+/// Whether a value `f` writes to the register `slot`, last before a return or a jump to one, is
+/// used by nothing but that write: it was computed to be handed back. A constant is one when it is
+/// small, as an answer is and an address is not.
+fn leaves(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot) -> bool {
+    // A write to another register is no use: the value was worked out there and then moved.
+    let written = |inst: &Inst| matches!(inst, Inst::Store { ptr: Operand::Local(p), .. } if pointers.contains_key(p));
+    let mut uses: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+    for b in &f.blocks {
+        let operands = b.instrs.iter().filter(|i| !written(&i.inst)).flat_map(|i| i.inst.operands());
+        uses.extend(operands.chain(b.terminator.operands()).filter_map(|o| match o {
+            Operand::Local(v) => Some(*v),
+            _ => None,
+        }));
+    }
+    // Whether the last thing a block leaves in the register is an answer; `None` where it leaves
+    // the register as it came in.
+    let last = |b: &ra_asm_ir::Block| {
+        b.instrs.iter().rev().find_map(|i| match &i.inst {
+            Inst::Store { value, ptr: Operand::Local(p), .. } if pointers.get(p) == Some(&slot) => Some(match value {
+                Operand::Local(v) => !uses.contains(v),
+                Operand::Int(n) => (-0x8000..0x8000).contains(n),
+                _ => true,
+            }),
+            // Read again after it was written: a step of the function's own work.
+            Inst::Load { ptr: Operand::Local(p), .. } if pointers.get(p) == Some(&slot) => Some(false),
+            inst => super::liveness::call_kind(inst).is_some().then_some(false),
+        })
+    };
+    let returning = || f.blocks.iter().filter(|b| matches!(b.terminator, ra_asm_ir::Terminator::Ret(_)));
+    // The blocks before a return count where the one that returns does not write it itself.
+    let open: std::collections::HashSet<_> = returning().filter(|b| last(b).is_none()).map(|b| b.id).collect();
+    returning().any(|b| last(b) == Some(true))
+        || f.blocks.iter().any(|b| b.terminator.successors().iter().any(|s| open.contains(s)) && last(b) == Some(true))
 }
 
 /// The loads of `f` that save a callee-saved register of `slots` for its caller: the register is
@@ -1772,8 +1915,9 @@ fn pushed_only(f: &Function, pointers: &HashMap<ValueId, Slot>, target: Target, 
 }
 
 /// The kind of a float parameter in vector slot `slot`: `float` when the function reads it as a
-/// float and never as a double, else `double`. A read at a vector type says nothing either way.
-fn xmm_kind(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot) -> Kind {
+/// float and never as a double, else what the target's registers hold ([`Target::unknown_float`]).
+/// A read at a vector type says nothing either way.
+fn xmm_kind(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot, target: Target) -> Kind {
     let mut saw_float = false;
     for b in &f.blocks {
         for i in &b.instrs {
@@ -1788,5 +1932,5 @@ fn xmm_kind(f: &Function, pointers: &HashMap<ValueId, Slot>, slot: Slot) -> Kind
             }
         }
     }
-    if saw_float { Kind::Float } else { Kind::Double }
+    if saw_float { Kind::Float } else { target.unknown_float() }
 }

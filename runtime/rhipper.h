@@ -41,7 +41,9 @@
 #define RA_PACKED_END __attribute__((packed))
 #define RA_UNREACHABLE() __builtin_unreachable()
 #define RA_CONSTRUCTOR(name) __attribute__((constructor)) static void name(void)
-#define RA_UNALIGNED(type, name) typedef type __attribute__((aligned(1))) name;
+// Reading a field's address back by such a type is the field to GCC, which is aligned: `may_alias`
+// keeps the two apart.
+#define RA_UNALIGNED(type, name) typedef type __attribute__((aligned(1), may_alias)) name;
 #endif
 
 typedef unsigned __int128 ra_u128;
@@ -129,6 +131,13 @@ struct ra_assumption { const char *function; const char *kind; uint64_t site; };
 #define RA_ENTER(name) do { } while (0)
 #endif
 
+// The value of a register nothing set, which a call or a join passes on all the same. A build for
+// the program's own machine leaves the register as it is.
+#ifndef RA_ANY
+#define RA_ANY(type) ((type)0)
+#define RA_ANYF(type) ((type)0)
+#endif
+
 // The runtime functions the driver provides. The driver is C: a C++ port names them with C linkage.
 #ifdef __cplusplus
 extern "C" {
@@ -202,6 +211,9 @@ uint32_t ra_f32_ftz_sub(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_mul(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_div(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_rsqrt(uint32_t a, uint32_t b);
+uint32_t ra_f32_ftz_eq(uint32_t a, uint32_t b); // The compares: one when it holds, else zero.
+uint32_t ra_f32_ftz_lt(uint32_t a, uint32_t b);
+uint32_t ra_f32_ftz_le(uint32_t a, uint32_t b);
 uint32_t ra_f32_ftz_sqrt(uint32_t a);
 uint32_t ra_f32_ftz_cvt_s_w(uint32_t a);
 uint32_t ra_f32_ftz_cvt_w_s(uint32_t a);

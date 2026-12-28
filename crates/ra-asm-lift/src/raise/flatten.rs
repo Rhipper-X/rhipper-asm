@@ -205,17 +205,26 @@ fn dispatcher_at(f: &Function, header: BlockId, state: ValueId, bits: u32, preds
         state_from.entry(*b).or_insert_with(|| o.clone());
     }
 
-    // Where each value is used: by a block's instructions or terminator, or as the state.
-    let mut uses: HashMap<ValueId, Vec<(BlockId, bool)>> = HashMap::new();
+    // Where each value is used: by a block's instructions or terminator, or, for a phi of the
+    // header, by the block that brings it. A case that brings back what the header made of the
+    // state (a loop's count less one) has it from the header's last run, which a predecessor
+    // sent straight to a case passes by.
+    let mut uses: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
     for b in &f.blocks {
         for i in &b.instrs {
-            let as_state = i.result == Some(state);
-            for v in i.inst.uses() {
-                uses.entry(v).or_default().push((b.id, as_state));
+            match &i.inst {
+                Inst::Phi { incoming, .. } if b.id == header => {
+                    for (o, from) in incoming {
+                        if let Operand::Local(v) = o {
+                            uses.entry(*v).or_default().push(*from);
+                        }
+                    }
+                }
+                inst => inst.uses().into_iter().for_each(|v| uses.entry(v).or_default().push(b.id)),
             }
         }
         for v in b.terminator.uses() {
-            uses.entry(v).or_default().push((b.id, false));
+            uses.entry(v).or_default().push(b.id);
         }
     }
     // The header's tests serve the header and its tree alone; a test the function keeps for
@@ -249,7 +258,7 @@ fn dispatcher_at(f: &Function, header: BlockId, state: ValueId, bits: u32, preds
                 .instrs
                 .iter()
                 .filter_map(|i| i.result)
-                .all(|v| uses.get(&v).is_none_or(|us| us.iter().all(|(at, as_state)| *as_state || candidates.contains(at))));
+                .all(|v| uses.get(&v).is_none_or(|us| us.iter().all(|at| candidates.contains(at))));
             let passes_variables = phis
                 .iter()
                 .filter(|(v, ..)| *v != state)
@@ -265,8 +274,7 @@ fn dispatcher_at(f: &Function, header: BlockId, state: ValueId, bits: u32, preds
             candidates.remove(&b);
         }
     }
-    let header_tests_stay =
-        tests.iter().all(|v| uses.get(v).is_none_or(|us| us.iter().all(|(at, as_state)| *as_state || candidates.contains(at))));
+    let header_tests_stay = tests.iter().all(|v| uses.get(v).is_none_or(|us| us.iter().all(|at| candidates.contains(at))));
     if !header_tests_stay {
         return None;
     }
@@ -697,14 +705,22 @@ fn rebuild(f: &mut Function, d: &Dispatcher) -> bool {
     }
     f.blocks.append(&mut m.blocks);
     // A case block's own phis take on each new edge what they took from the tree block it
-    // replaces; the renaming below gives a variable there the value that reaches the new edge.
+    // replaces: for a variable of the header, what the origin brought there, since the edge goes
+    // past the header. The renaming below gives any other value the one that reaches the edge.
     for (jumper, leaf, via) in &m.edges {
+        let origin = m.arrivals.iter().find(|(j, l, ..)| j == jumper && l == leaf);
         let Some(block) = f.block_mut(*leaf) else { continue };
         for i in &mut block.instrs {
             if let Inst::Phi { incoming, .. } = &mut i.inst
                 && !incoming.iter().any(|(_, from)| from == jumper)
-                && let Some((o, _)) = incoming.iter().find(|(_, from)| from == via).cloned()
+                && let Some((mut o, _)) = incoming.iter().find(|(_, from)| from == via).cloned()
             {
+                if let Some((_, _, origin, subst)) = origin
+                    && let Some((_, _, brought)) = d.phis.iter().find(|(v, ..)| o == Operand::Local(*v))
+                {
+                    o = brought.iter().find(|(_, from)| from == origin).map_or(Operand::Undef, |(o, _)| o.clone());
+                    substitute(&mut o, &substs[*subst]);
+                }
                 incoming.push((o, *jumper));
             }
         }
@@ -922,4 +938,79 @@ fn dominance_frontier(
         }
     }
     df
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Inst, Operand};
+
+    /// A loop that counts down from one of two constants looks like a dispatcher over its count,
+    /// but the body brings back the count less one, which the header works out: sent straight to
+    /// the body, the first pass had no such value, and the phi in its place was its own input.
+    #[test]
+    fn a_loop_over_a_count_is_no_dispatcher() {
+        let text = "define i32 @sums(i32 %x) {
+entry:
+  %which = icmp eq i32 %x, 0
+  br i1 %which, label %two, label %one
+two:
+  br label %head
+one:
+  br label %head
+head:
+  %n = phi i32 [ 2, %two ], [ 1, %one ], [ %less, %body ]
+  %sum = phi i32 [ 0, %two ], [ 0, %one ], [ %more, %body ]
+  %done = icmp eq i32 %n, 0
+  %less = add i32 %n, -1
+  br i1 %done, label %out, label %body
+body:
+  %more = add i32 %sum, 5
+  br label %head
+out:
+  ret i32 %sum
+}
+";
+        let mut module = ra_asm_ir::parse::parse(text).unwrap();
+        let before = module.functions[0].clone();
+        super::run(&mut module.functions[0]);
+        assert_eq!(module.functions[0].blocks, before.blocks);
+    }
+
+    /// The latch joins "go on" and "stop" as constants and goes back to a loop whose own phi
+    /// carries the sum. The next pass takes the sum as it is now, not as it was a pass ago.
+    #[test]
+    fn a_loop_entered_past_the_latch_takes_the_sum_as_it_is() {
+        let text = "define i32 @total(i32 %x) {
+entry:
+  br label %head
+head:
+  %sum = phi i32 [ 0, %entry ], [ %sum.next, %latch ]
+  %got = call i32 @next(i32 %x)
+  %more = icmp eq i32 %got, 33
+  br i1 %more, label %on, label %stop
+on:
+  %sum.on = add i32 %sum, 33
+  br label %latch
+stop:
+  %sum.stop = add i32 %sum, %got
+  br label %latch
+latch:
+  %again = phi i32 [ 1, %on ], [ 0, %stop ]
+  %sum.next = phi i32 [ %sum.on, %on ], [ %sum.stop, %stop ]
+  %c = icmp ne i32 %again, 0
+  br i1 %c, label %head, label %out
+out:
+  ret i32 %sum.next
+}
+declare i32 @next(i32)
+";
+        let mut module = ra_asm_ir::parse::parse(text).unwrap();
+        let f = &mut module.functions[0];
+        super::run(f);
+        let named = |name: &str| f.blocks.iter().flat_map(|b| &b.instrs).find(|i| i.result.is_some_and(|v| f.value_name(v) == name));
+        let (sum, on) = (named("sum").unwrap(), named("sum.on").unwrap().result.unwrap());
+        let Inst::Phi { incoming, .. } = &sum.inst else { panic!("{sum:?}") };
+        assert!(incoming.iter().any(|(o, _)| *o == Operand::Local(on)), "{incoming:?}");
+        assert_eq!(incoming.len(), 2, "{incoming:?}");
+    }
 }

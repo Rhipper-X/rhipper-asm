@@ -4,6 +4,7 @@
 //! Rhipper Agent's.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cover;
 mod engine;
 mod fonts;
 mod log;
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui};
 
 use crate::engine::{From, Job, State};
-use crate::settings::Settings;
+use crate::settings::{PS2_SCALES, SCALES, Settings};
 use crate::title::{Function, Kind, Port, Title};
 
 /// The frames a preview runs: enough for a program to draw its first picture.
@@ -55,6 +56,7 @@ enum Answer {
     Title(Result<Title, String>),
     Functions(Result<Vec<Function>, String>),
     Code(String, Result<String, String>),
+    Cover(Option<egui::ColorImage>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +96,8 @@ struct App {
     title: Late<Title>,
     functions: Late<Vec<Function>>,
     picture: Option<egui::TextureHandle>,
+    /// The cover of a disc's box.
+    cover: Late<egui::TextureHandle>,
     preview: Option<Preview>,
     /// The function shown at the right, by address, and its code.
     code: Option<(String, Late<String>)>,
@@ -106,6 +110,8 @@ struct App {
     engine_lines: bool,
     /// Whether the open title has a recompiled program that is current.
     built: bool,
+    /// Whether that program was made before there was a resolution to choose.
+    fixed_scale: bool,
     /// What the page says of the open title's runs of its port: how much of the last was compiled.
     runs: Option<String>,
     /// What went wrong outside a job, shown until the next thing done.
@@ -117,7 +123,8 @@ fn kind_color(kind: Kind) -> Color32 {
     theme::lane(match kind {
         Kind::Ps1Disc => 0,
         Kind::Ps1Program => 1,
-        Kind::Ps1Bios => 2,
+        Kind::Ps1Bios | Kind::Ps2Bios => 2,
+        Kind::Ps2Disc => 3,
         Kind::Console => 4,
         Kind::Windows => 6,
         Kind::Library => 7,
@@ -208,6 +215,7 @@ impl App {
             title: Late::Unasked,
             functions: Late::Unasked,
             picture: None,
+            cover: Late::Unasked,
             preview: None,
             code: None,
             tab: Tab::Overview,
@@ -216,6 +224,7 @@ impl App {
             ended: true,
             engine_lines: false,
             built: false,
+            fixed_scale: false,
             runs: None,
             fault: None,
         };
@@ -257,10 +266,12 @@ impl App {
         self.title = Late::Asked;
         self.functions = Late::Unasked;
         self.picture = None;
+        self.cover = Late::Unasked;
         self.preview = None;
         self.code = None;
         self.job = None;
         self.built = false;
+        self.fixed_scale = false;
         self.runs = None;
         self.fault = None;
         self.filter.clear();
@@ -276,22 +287,37 @@ impl App {
         }
     }
 
+    /// Whether the title open is a PS2's, whose BIOS is another.
+    fn is_ps2(&self) -> bool {
+        matches!(&self.title, Late::Here(title) if title.kind.is_ps2())
+    }
+
     fn pick_bios(&mut self) {
-        let dialog = rfd::FileDialog::new().set_title("The PS1 BIOS ROM").add_filter("BIOS ROMs", &["bin", "rom"]);
+        let title = if self.is_ps2() { "The PS2 BIOS ROM" } else { "The PS1 BIOS ROM" };
+        let dialog = rfd::FileDialog::new().set_title(title).add_filter("BIOS ROMs", &["bin", "rom"]);
         if let Some(path) = dialog.pick_file() {
             self.set_bios(path);
         }
     }
 
+    /// Has the titles of the open one's console boot through the ROM at `path`.
     fn set_bios(&mut self, path: PathBuf) {
-        self.settings.bios = Some(path);
-        self.settings.use_bios = true;
+        if self.is_ps2() {
+            self.settings.ps2_bios = Some(path);
+        } else {
+            self.settings.bios = Some(path);
+            self.settings.use_bios = true;
+        }
         self.preview = None;
         self.save();
     }
 
-    /// The BIOS the PS1 titles boot through, when one is chosen and on.
+    /// The BIOS the open title boots through: the PS1's when one is chosen and on, the PS2's when
+    /// one is chosen.
     fn bios(&self) -> Option<PathBuf> {
+        if self.is_ps2() {
+            return self.settings.ps2_bios.clone();
+        }
         self.settings.bios.clone().filter(|_| self.settings.use_bios)
     }
 
@@ -306,9 +332,20 @@ impl App {
                     self.save();
                     let port = title.port(&self.ports);
                     self.built = port.is_built(&title);
+                    let name = if title.kind.is_ps2() { ra_asm_platform::ps2::SCALE } else { ra_asm_platform::psx::SCALE };
+                    self.fixed_scale = self.built && title.kind.has_scale() && !port.knows(name);
                     self.runs = port.runs();
+                    if let Some(serial) = title.serial.clone() {
+                        let second = title.kind.is_ps2();
+                        self.cover = Late::Asked;
+                        self.ask(ctx, move || Answer::Cover(cover::of(&serial, second)));
+                    }
                     self.title = Late::Here(title);
                 }
+                Answer::Cover(Some(cover)) => {
+                    self.cover = Late::Here(ctx.load_texture("cover", cover, egui::TextureOptions::LINEAR));
+                }
+                Answer::Cover(None) => self.cover = Late::Failed("No cover found".to_owned()),
                 Answer::Title(Err(e)) => self.title = Late::Failed(e),
                 Answer::Functions(found) => self.functions = found.map_or_else(Late::Failed, Late::Here),
                 Answer::Code(address, found) => {
@@ -331,7 +368,7 @@ impl App {
             self.ended = true;
             if *work == Work::Recompile && job.state() == State::Done {
                 match port.finish() {
-                    Ok(()) => self.built = true,
+                    Ok(()) => (self.built, self.fixed_scale) = (true, false),
                     Err(e) => self.fault = Some(format!("{e:#}")),
                 }
             }
@@ -370,15 +407,18 @@ impl App {
             Work::RunPort => ("Run recompiled", vec![title.run_port(ras, &port)]),
             Work::Export => ("Export", vec![title.export(ras, bios.as_deref(), &port, &port.exported(&self.ports))]),
         };
+        let runs = matches!(work, Work::Run | Work::RunPort) && title.kind.has_scale();
+        let environment = if runs { self.settings.options(&title.path).environment(title.kind.is_ps2()) } else { Vec::new() };
         self.fault = None;
         self.ended = false;
-        self.job = Some((work, port, Job::start(name, steps)));
+        self.job = Some((work, port, Job::start_in(name, steps, environment)));
     }
 
     fn start_preview(&mut self) {
         let (Some(ras), Late::Here(title)) = (&self.ras, &self.title) else { return };
         let bios = self.bios().filter(|_| title.kind.takes_bios());
-        let frames = if bios.is_some() || title.kind == Kind::Ps1Bios { PREVIEW_BIOS_FRAMES } else { PREVIEW_FRAMES };
+        let frames =
+            if bios.is_some() || title.kind == Kind::Ps1Bios || title.kind.is_ps2() { PREVIEW_BIOS_FRAMES } else { PREVIEW_FRAMES };
         // the last preview ends, and its directory goes, before this one's is made
         self.preview = None;
         let dir = std::env::temp_dir().join(format!("rhipper-asm-preview-{}", std::process::id()));
@@ -420,6 +460,14 @@ impl App {
     }
 
     fn bios_choice(&mut self, ui: &mut Ui) {
+        if self.is_ps2() {
+            let label =
+                self.settings.ps2_bios.as_ref().map_or("Choose a PS2 BIOS…".to_owned(), |bios| format!("PS2 BIOS: {}", file_name(bios)));
+            if ui.button(label).on_hover_text("PS2 discs start from this ROM").clicked() {
+                self.pick_bios();
+            }
+            return;
+        }
         let Some(bios) = self.settings.bios.clone() else {
             if ui.button("Choose a PS1 BIOS…").on_hover_text("PS1 titles run without one, on the engine's own BIOS calls").clicked() {
                 self.pick_bios();
@@ -534,18 +582,31 @@ impl App {
     }
 
     fn title_view(&mut self, ui: &mut Ui) {
-        let Late::Here(title) = &self.title else { return };
-        let color = kind_color(title.kind);
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new(&title.name).strong());
-            widgets::badge(ui, title.kind.name(), color);
-            if self.built {
-                widgets::badge(ui, "recompiled", theme::online());
-            }
+        ui.horizontal_top(|ui| {
+            self.cover_view(ui);
+            ui.vertical(|ui| {
+                let Late::Here(title) = &self.title else { return };
+                let color = kind_color(title.kind);
+                ui.add(egui::Label::new(RichText::new(&title.name).heading().strong()).truncate());
+                ui.horizontal(|ui| {
+                    widgets::badge(ui, title.kind.name(), color);
+                    if let Some(region) = title.region {
+                        widgets::badge(ui, region, theme::trace());
+                    }
+                    if let Some(serial) = &title.serial {
+                        widgets::badge(ui, serial, theme::dim());
+                    }
+                    if self.built {
+                        widgets::badge(ui, "recompiled", theme::online());
+                    }
+                });
+                ui.add(egui::Label::new(RichText::new(title.path.display().to_string()).small().color(theme::dim())).truncate());
+                ui.add_space(6.0);
+                self.actions(ui);
+                ui.add_space(4.0);
+                self.options(ui);
+            });
         });
-        ui.label(RichText::new(title.path.display().to_string()).small().color(theme::dim()));
-        ui.add_space(6.0);
-        self.actions(ui);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let Late::Here(title) = &self.title else { return };
@@ -571,6 +632,61 @@ impl App {
         }
     }
 
+    /// The cover of a disc's box, or a box its size while there is none.
+    fn cover_view(&self, ui: &mut Ui) {
+        const HEIGHT: f32 = 196.0;
+        let none = match &self.cover {
+            Late::Unasked => return,
+            Late::Here(cover) => {
+                let image = egui::Image::new(cover).max_size(egui::vec2(HEIGHT * 1.2, HEIGHT)).corner_radius(6);
+                let rect = ui.add(image).rect;
+                ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, theme::rule()), egui::StrokeKind::Inside);
+                ui.add_space(8.0);
+                return;
+            }
+            Late::Asked => None,
+            Late::Failed(why) => Some(why),
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(HEIGHT, HEIGHT), Sense::hover());
+        ui.painter().rect(rect, 6, theme::panel(), Stroke::new(1.0, theme::rule()), egui::StrokeKind::Inside);
+        if let Some(why) = none {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, why, FontId::proportional(12.0), theme::dim());
+        } else {
+            ui.put(rect, egui::Spinner::new());
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The bubble of what can be chosen for the title: a row a setting.
+    fn options(&mut self, ui: &mut Ui) {
+        let Late::Here(title) = &self.title else { return };
+        if !title.kind.has_scale() {
+            return;
+        }
+        let path = title.path.clone();
+        let ps2 = title.kind.is_ps2();
+        let scales: &[u8] = if ps2 { &PS2_SCALES } else { &SCALES };
+        let mut options = self.settings.options(&path);
+        let chosen = options.scale(ps2);
+        let on = scales.iter().position(|&scale| scale == chosen).unwrap_or(0);
+        let note = if self.fixed_scale {
+            "Recompile again first: this copy was made before it could change"
+        } else {
+            match chosen {
+                1 => "As the console draws it. Used from the next start",
+                4.. if ps2 => "Needs a fast graphics card. Used from the next start",
+                6.. => "Needs a fast graphics card. Used from the next start",
+                _ => "Sharper 3D. Used from the next start",
+            }
+        };
+        let names: Vec<String> = scales.iter().map(|scale| format!("{scale}×")).collect();
+        if let Some(n) = widgets::setting(ui, "Resolution", &names, on, note) {
+            options.scale = Some(scales[n]);
+            self.settings.choose(&path, options);
+            self.save();
+        }
+    }
+
     /// The buttons that run and recompile the title.
     fn actions(&mut self, ui: &mut Ui) {
         let Late::Here(title) = &self.title else { return };
@@ -582,6 +698,12 @@ impl App {
                 "This window has no way to run or recompile this kind of file yet."
             };
             ui.label(RichText::new(why).color(theme::warn_text()));
+            return;
+        }
+        if title.kind == Kind::Ps2Disc && self.settings.ps2_bios.is_none() {
+            ui.label(
+                RichText::new("A PS2 disc starts from the console's BIOS: choose its ROM at the top right.").color(theme::warn_text()),
+            );
             return;
         }
         let mut work = None;
@@ -602,7 +724,11 @@ impl App {
             }
             if title.exports() {
                 let out = title.port(&self.ports).exported(&self.ports);
-                let hover = format!("A folder that runs by itself, with the game's data in it: no disc needed.\nThe C of the game and the BIOS, and a report of how much is C, go along. In\n{}", out.display());
+                let hover = format!(
+                    "A folder that runs by itself, with the game's data in it: no disc needed.\n\
+                     The C of the game and the BIOS, and a report of how much is C, go along. In\n{}",
+                    out.display()
+                );
                 if widgets::action(ui, "Export", theme::accent(), !busy && self.built).on_hover_text(hover).clicked() {
                     work = Some(Work::Export);
                 }
@@ -661,6 +787,12 @@ impl App {
                         if ui.button("Use this BIOS for PS1 titles").on_hover_text(hover).clicked() {
                             bios = Some(title.path.clone());
                         }
+                    }
+                    if title.kind == Kind::Ps2Bios
+                        && self.settings.ps2_bios.as_ref() != Some(&title.path)
+                        && ui.button("Use this BIOS for PS2 discs").on_hover_text("PS2 discs then start from this ROM").clicked()
+                    {
+                        bios = Some(title.path.clone());
                     }
                 });
                 if console {

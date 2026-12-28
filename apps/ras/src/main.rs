@@ -24,6 +24,8 @@ mod plugins;
 mod port;
 mod preflight;
 mod project;
+mod ps2;
+mod ps2_c;
 mod real_c;
 mod refine;
 mod report;
@@ -335,6 +337,12 @@ enum Command {
         /// a debugger stops in its exception handler and steps through its source while the console runs.
         #[arg(long)]
         kernel_c: bool,
+        /// A PlayStation 2 ROM: run it this many frames, with the disc of `--with` in the tray, to find its code.
+        #[arg(long, default_value_t = 1700)]
+        frames: u64,
+        /// A PlayStation 2 ROM: hold buttons in that run, from a frame on, as `ras run --pad` does. Repeatable.
+        #[arg(long)]
+        pad: Vec<String>,
         #[arg(long)]
         quiet: bool,
     },
@@ -489,6 +497,8 @@ enum Command {
     /// Writes the C of a PlayStation program (its executable, its disc or a BIOS ROM) for the
     /// console's own compiler: ordinary functions, which built again take the old ones' places.
     /// `functions.txt` beside it lists every function, with why it is kept if it is.
+    ///
+    /// Of a PlayStation 2 disc or boot ROM, the C of every program it has, for `rebuild`.
     Decompile {
         pe: PathBuf,
         #[arg(long)]
@@ -497,6 +507,16 @@ enum Command {
         /// program names.
         #[arg(long)]
         entries: Option<PathBuf>,
+    },
+    /// Compiles the C that `decompile` wrote of a PlayStation 2 disc or boot ROM with the console's
+    /// own compilers, and writes a copy of the disc (an ISO) or the ROM that runs it.
+    Rebuild {
+        /// The directory of the C.
+        from: PathBuf,
+        /// The disc or the ROM it was made from.
+        original: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Makes the C of a program's functions into what somebody would write: values where they are
     /// used, the structures of a file of what is known, a source for each part.
@@ -878,6 +898,32 @@ fn deadline_passed(function: &str, pass: &str) {
     std::process::exit(1)
 }
 
+/// Counts, in the environment, the processes a command has started again in.
+const STARTS: &str = "RAS_STARTS";
+
+/// Which start the next one is, when `error` is one that a new process may not meet.
+fn next_start(error: &anyhow::Error, starts: u32) -> Option<u32> {
+    (error.is::<ra_asm_lift::run::AddressTaken>() && starts < 4).then_some(starts + 1)
+}
+
+/// The result of a command that runs the program. Where this process has something at the image's
+/// address, nothing has run yet: the same command line does the work in a new process, and its
+/// exit code is this one's.
+fn or_afresh<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    let error = match result {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let starts = std::env::var(STARTS).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let Some(start) = next_start(&error, starts) else { return Err(error) };
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env(STARTS, start.to_string())
+        .status()
+        .context("cannot start the command again")?;
+    std::process::exit(status.code().unwrap_or(1))
+}
+
 /// The command line runs on a thread of its own stack: the derived parser of every subcommand and
 /// the frame of the dispatch outgrow the main thread's megabyte in a debug build.
 fn main() -> anyhow::Result<()> {
@@ -905,6 +951,7 @@ fn command() -> anyhow::Result<()> {
     let json = options.json;
     let sigs = &options.signatures;
     match options.command {
+        Command::Info { pe } if ps2::rom(&pe).is_some() => ps2::info(&pe, ps2::rom(&pe).unwrap_or_default(), json),
         Command::Info { pe } => report::info(&load(&pe, sigs)?, json),
         Command::Sections { pe } => report::sections(&load(&pe, sigs)?, json),
         Command::Imports { pe } => report::imports(&load(&pe, sigs)?, json),
@@ -969,8 +1016,18 @@ fn command() -> anyhow::Result<()> {
         Command::Riscv { program, ll, port, no_build, run, limit } => {
             machines::machine(&program, &machines::Options { ll, port, no_build, run, limit })
         }
-        Command::Port { pe, out, name, no_build, quiet, with, entries, loaded, kernel_c } => {
+        Command::Port { pe, out, name, with, frames, pad, .. } if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) => {
+            anyhow::ensure!(with.len() <= 1, "a PlayStation 2 has one disc in its tray: --with names {}", with.len());
+            ps2::port(&pe, with.into_iter().next(), &out, name.as_deref(), frames, &pad)
+        }
+        Command::Port { pe, out, name, no_build, quiet, with, entries, loaded, kernel_c, frames: _, pad: _ } => {
             port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded, kernel_c })
+        }
+        Command::Decompile { pe, out, .. } if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) => ps2_c::decompile(&pe, &out),
+        Command::Rebuild { from, original, out } => {
+            ps2_c::rebuild(&from, &original, &out)?;
+            println!("{}", out.display());
+            Ok(())
         }
         Command::Decompile { pe, out, entries } => {
             let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
@@ -1054,6 +1111,11 @@ fn command() -> anyhow::Result<()> {
             facts,
             record,
         } => {
+            if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) {
+                // Without a window there is nobody to end the run.
+                let frames = frames.or_else(|| (headless || frame_dir.is_some()).then_some(600));
+                return ps2::run(&pe, ps2::Run { disc, bios, frames, frame_dir, pads: pad });
+            }
             let mut image = load(&pe, sigs)?;
             if let Some(bios) = bios {
                 anyhow::ensure!(image.psx.is_some(), "--bios is the ROM beside a PlayStation program: {} is none", pe.display());
@@ -1067,7 +1129,7 @@ fn command() -> anyhow::Result<()> {
             let disc = disc.or_else(|| disc_boot::is_disc(&pe).then(|| pe.clone()));
             let console = run::console(&image, headless, frames, frame_dir, &pad, disc, files)?;
             let limit = limit.unwrap_or(if console.is_some() { 0 } else { 2_000_000_000 });
-            let code = run::run(&image, &run::Options { level, x87, trace, limit, args, quiet, facts, record, console, wav })?;
+            let code = or_afresh(run::run(&image, &run::Options { level, x87, trace, limit, args, quiet, facts, record, console, wav }))?;
             std::process::exit(code)
         }
         Command::Disasm { pe, address, length, at, cut } if !at.is_empty() => {
@@ -1135,7 +1197,7 @@ fn command() -> anyhow::Result<()> {
                 generate,
                 built: out.as_deref().filter(|_| built),
             };
-            if !verify::verify(&load(&pe, sigs)?, &options)? {
+            if !or_afresh(verify::verify(&load(&pe, sigs)?, &options))? {
                 std::process::exit(1)
             }
             Ok(())
@@ -1143,7 +1205,7 @@ fn command() -> anyhow::Result<()> {
         Command::Bisect { pe, vectors, function, write } => {
             let options =
                 bisect::Options { program: &pe, vectors: vectors.as_deref(), function: function.as_deref(), write: write.as_deref() };
-            if !bisect::bisect(&load(&pe, sigs)?, &options)? {
+            if !or_afresh(bisect::bisect(&load(&pe, sigs)?, &options))? {
                 std::process::exit(1)
             }
             Ok(())
@@ -1156,5 +1218,22 @@ fn command() -> anyhow::Result<()> {
             score::program(&pe, sigs);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::{Context, anyhow};
+
+    use super::next_start;
+
+    #[test]
+    fn a_run_starts_again_only_for_a_taken_address_and_a_few_times() {
+        let taken = || anyhow::Error::from(ra_asm_lift::run::AddressTaken { base: 0x1_4000_0000 });
+        assert_eq!(next_start(&taken(), 0), Some(1));
+        let told = Err::<(), _>(taken()).context("the reference run").unwrap_err();
+        assert_eq!(next_start(&told, 3), Some(4));
+        assert_eq!(next_start(&taken(), 4), None);
+        assert_eq!(next_start(&anyhow!("the address is taken"), 0), None);
     }
 }

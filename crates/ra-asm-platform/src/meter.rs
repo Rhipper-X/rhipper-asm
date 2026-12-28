@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::profile;
 
 /// The counts a console has room for.
-pub const COUNTS: usize = 12;
+pub const COUNTS: usize = 17;
 /// The frames kept: ten seconds of them.
 const KEPT: usize = 600;
 
@@ -27,13 +27,11 @@ static WATCHED: AtomicBool = AtomicBool::new(false);
 static MODE: AtomicU8 = AtomicU8::new(Mode::Detailed as u8);
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static FLIPPED: AtomicBool = AtomicBool::new(false);
-static FRAMES: Mutex<Frames> = Mutex::new(Frames { ended: None, waited: 0, nanos: [0; profile::PARTS], kept: VecDeque::new() });
+static FRAMES: Mutex<Frames> = Mutex::new(Frames { ended: None, nanos: [0; profile::PARTS], kept: VecDeque::new() });
 static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
 
 struct Frames {
     ended: Option<Instant>,
-    /// The nanoseconds the frame before waited for its time, which its showing took and no work.
-    waited: u64,
     nanos: [u64; profile::PARTS],
     kept: VecDeque<Reading>,
 }
@@ -144,10 +142,7 @@ pub fn frame(had: Duration, waited: Duration) {
             every: millis(every),
             took: millis(every.saturating_sub(waited)),
             had: millis(had),
-            parts: std::array::from_fn(|n| {
-                let wait = if n == profile::Part::Show as usize { frames.waited } else { 0 };
-                nanos[n].saturating_sub(frames.nanos[n] + wait) as f32 / 1e6
-            }),
+            parts: std::array::from_fn(|n| nanos[n].saturating_sub(frames.nanos[n]) as f32 / 1e6),
             counts,
             flipped,
         };
@@ -156,7 +151,7 @@ pub fn frame(had: Duration, waited: Duration) {
         }
         frames.kept.push_back(reading);
     }
-    (frames.ended, frames.nanos, frames.waited) = (Some(now), nanos, waited.as_nanos() as u64);
+    (frames.ended, frames.nanos) = (Some(now), nanos);
 }
 
 /// The last frames, the newest last.

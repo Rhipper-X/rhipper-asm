@@ -33,7 +33,7 @@ pub(crate) fn find() -> Option<PathBuf> {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A command that opens no console window of its own.
-fn quiet(program: &Path) -> Command {
+pub(crate) fn quiet(program: &Path) -> Command {
     #[allow(unused_mut)]
     let mut command = Command::new(program);
     // A port says of the frames that ran late, and what of, as they happen.
@@ -101,8 +101,9 @@ impl Shared {
     }
 
     /// Runs `step` to its end.
-    fn run(self: &Arc<Self>, step: &Step) -> State {
+    fn run(self: &Arc<Self>, step: &Step, environment: &[(&'static str, String)]) -> State {
         let mut command = quiet(&step.program);
+        command.envs(environment.iter().map(|(name, value)| (name, value)));
         command.args(&step.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(dir) = &step.dir {
             command.current_dir(dir);
@@ -181,6 +182,11 @@ pub(crate) struct Job {
 impl Job {
     /// Starts `steps`, one after another; the first that fails ends the job.
     pub(crate) fn start(name: &str, steps: Vec<Step>) -> Self {
+        Self::start_in(name, steps, Vec::new())
+    }
+
+    /// As [`Self::start`], with `environment` added to the window's own.
+    pub(crate) fn start_in(name: &str, steps: Vec<Step>, environment: Vec<(&'static str, String)>) -> Self {
         let shared = Arc::new(Shared {
             lines: Mutex::default(),
             state: Mutex::new((State::Running, None)),
@@ -195,7 +201,7 @@ impl Job {
                 let words: Vec<_> = step.args.iter().map(|a| a.to_string_lossy()).collect();
                 let program = step.program.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 work.say(From::Job, format!("{program} {}", words.join(" ")));
-                state = work.run(step);
+                state = work.run(step, &environment);
                 if state != State::Done {
                     break;
                 }

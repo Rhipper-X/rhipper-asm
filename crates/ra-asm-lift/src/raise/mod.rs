@@ -20,6 +20,7 @@ pub mod locals;
 pub mod outline;
 pub mod promote;
 pub mod prototypes;
+pub mod scalars;
 pub mod simplify;
 pub mod stack;
 pub mod steps;
@@ -248,14 +249,18 @@ const N32_MACHINE: Machine = Machine {
     high_result: Some(MIPS_V1),
 };
 
+const EABI64_MACHINE: Machine = Machine { abi: &convention::EABI64, ..N32_MACHINE };
+
 /// The one place a target's instruction set and width pick its convention: Win64 for 64-bit
-/// x86, the x86 conventions for 32-bit, AAPCS64 and AAPCS32 for the ARMs, o32 and n32 for MIPS.
+/// x86, the x86 conventions for 32-bit, AAPCS64 and AAPCS32 for the ARMs, o32, n32 and the
+/// `PlayStation` 2's EABI for MIPS.
 fn machine(target: Target) -> &'static Machine {
     match (target.isa, target.bits) {
         (Isa::Arm64, _) => &ARM64_MACHINE,
         (Isa::Arm32, _) => &ARM32_MACHINE,
         (Isa::Mips, _) => &O32_MACHINE,
         (Isa::MipsN32, _) => &N32_MACHINE,
+        (Isa::MipsEabi, _) => &EABI64_MACHINE,
         (Isa::X86, 64) => &WIN64_MACHINE,
         (Isa::X86, _) => &X86_MACHINE,
     }
@@ -316,9 +321,14 @@ impl Target {
         self.abi().shared_positions
     }
 
-    /// The size of a pointer and of a stack slot, in bytes.
+    /// The size of a pointer, in bytes.
     pub fn ptr(self) -> i64 {
         i64::from(self.bits / 8)
+    }
+
+    /// The size of a parameter's slot on the stack, in bytes.
+    pub fn stack_slot(self) -> i64 {
+        i64::from(self.abi().stack_slot)
     }
 
     /// The integer type of the address width.
@@ -400,7 +410,42 @@ impl Target {
         self.abi().float_params.len()
     }
 
-    /// The vector slot of float parameter `place`: `xmm<place>` or `v<place>`; `$f12` and `$f14`
+    /// What a float register holds where the code does not say: a double, or a single on the
+    /// `PlayStation` 2, whose FPU has no other.
+    pub(crate) fn unknown_float(self) -> abi::Kind {
+        if self.single_floats() { abi::Kind::Float } else { abi::Kind::Double }
+    }
+
+    /// Whether a float register holds a single and nothing wider.
+    pub fn single_floats(self) -> bool {
+        self.abi().single_floats
+    }
+
+    /// The IR type of a result of `kind`: that in two registers is as wide as both.
+    pub(crate) fn result_type(self, kind: Option<abi::Kind>) -> Type {
+        match kind {
+            None => Type::Void,
+            Some(abi::Kind::Wide) if self.whole_pairs() => Type::I128,
+            Some(kind) => abi::KindType::ty(kind),
+        }
+    }
+
+    /// Whether a result in two registers is all 64 bits of each, not the halves of 64.
+    pub fn whole_pairs(self) -> bool {
+        self.abi().whole_pairs
+    }
+
+    /// Whether the raised code runs on the program's own stacks.
+    pub fn own_stacks(self) -> bool {
+        self.abi().own_stacks
+    }
+
+    /// Whether any function may have callers the program does not show.
+    pub fn open(self) -> bool {
+        self.abi().open
+    }
+
+    /// The vector slot of float parameter `place`:`xmm<place>` or `v<place>`; `$f12` and `$f14`
     /// under o32, where a double takes an even register and the odd one after it; `$f12` on under
     /// n32. A place past the convention's registers is its own vector slot, which no parameter
     /// reaches.
@@ -518,9 +563,9 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             level: Level::Abi,
-            bits: 64,
+            bits: Target::WIN64.bits,
             x87: crate::x87::X87Unit::Double,
-            isa: Isa::X86,
+            isa: Target::WIN64.isa,
             vtables: Vec::new(),
             host_objects: false,
             traced_calls: BTreeMap::new(),

@@ -687,7 +687,7 @@ impl<'a> Runtime<'a> {
         let size = match self.lifted.isa {
             crate::state::Isa::X86 | crate::state::Isa::Arm32 => STATE_SIZE,
             crate::state::Isa::Arm64 => ARM64_STATE_SIZE,
-            crate::state::Isa::Mips | crate::state::Isa::MipsN32 => MIPS_STATE_SIZE,
+            crate::state::Isa::Mips | crate::state::Isa::MipsN32 | crate::state::Isa::MipsEabi => MIPS_STATE_SIZE,
         };
         self.allocate(vm, size, 16)
     }

@@ -259,6 +259,12 @@ fn registers(f: &mut Function, cx: &Context<'_>) {
         host_objects: cx.options.host_objects,
     };
     super::promote::promote_abi(f, &abi);
+    if target.single_floats() {
+        // Before the cleanup, which would hand on over a call what a register held ahead of it.
+        let arguments: Vec<_> = (0..target.float_params()).map(|n| target.float_param_slot(n)).collect();
+        super::scalars::vectors(f, &arguments);
+        super::scalars::values(f);
+    }
     // The double unit's stack, which the promotion leaves in its globals, into locals where the
     // slots are counted; the exact unit's slots go through the runtime by their addresses.
     if cx.options.x87 == crate::x87::X87Unit::Double {
@@ -276,9 +282,18 @@ fn conditions(f: &mut Function, _: &Context<'_>, _: &[Global]) {
     broken("conditions", f);
 }
 
-fn frame(f: &mut Function, _: &Context<'_>, _: &[Global]) {
+fn frame(f: &mut Function, cx: &Context<'_>, _: &[Global]) {
+    // Ahead of the frame's own locals, which become values with these.
+    let fields = cx.options.level == Level::Abi && cx.options.target().single_floats();
+    if fields {
+        super::scalars::fields(f);
+    }
     super::frame::run(f);
     clean(f);
+    // Now that the fields are values, the saves of whole registers nothing reads show.
+    if fields && super::frame::run(f) {
+        clean(f);
+    }
     broken("frame", f);
 }
 
@@ -315,6 +330,10 @@ fn flatten(f: &mut Function, cx: &Context<'_>, globals: &[Global]) {
             break;
         }
         known(f, cx, globals);
+    }
+    if cx.options.level == Level::Abi && cx.options.target().single_floats() {
+        super::scalars::floats(f);
+        clean(f);
     }
     broken("flatten", f);
 }
@@ -372,8 +391,9 @@ fn stubs(module: &mut Module, cx: &Context<'_>) {
 fn widths(module: &mut Module, cx: &Context<'_>) {
     super::held::step(module, |module| {
         let mut rows = cx.rows();
+        let open = cx.options.target().open();
         for _ in 0..4 {
-            if !super::widths::run(module, &mut rows, cx.roots) {
+            if !super::widths::run(module, &mut rows, cx.roots, open) {
                 break;
             }
             clean_all(module, &mut rows);

@@ -102,8 +102,29 @@ fn allegrex_rows_decode() {
 fn every_transfer_is_delayed_and_nothing_else_is() {
     for form in FORMS.iter().chain(R5900_FORMS).chain(ALLEGREX) {
         let transfers = matches!(form.row.flow, Flow::Jump | Flow::Branch | Flow::Call | Flow::Return);
-        assert_eq!(form.delay != Delay::None, transfers, "{}", form.row.name);
+        // The return from an exception is the one transfer without a slot.
+        assert_eq!(form.delay != Delay::None, transfers && form.row.name != "eret", "{}", form.row.name);
         assert_eq!(form.reach == Reach::Region, matches!(form.row.name, "j" | "jal"), "{}", form.row.name);
+    }
+}
+
+/// The instructions of a console's own library, which no compiler writes: code goes on after them.
+#[test]
+fn the_r5900_has_its_coprocessors() {
+    let name = |word: u32| Mips::r5900_machine().table.decode(word).map(|decoded| decoded.row.name);
+    for (word, expected) in [
+        (0x0419_0000, "mtsah"),
+        (0x4002_6000, "mfc0"),
+        (0x4082_6000, "mtc0"),
+        (0x4200_0038, "ei"),
+        (0x4200_0039, "di"),
+        (0x4200_0018, "eret"),
+        (0x4828_0800, "qmfc2"),
+        (0x4bc0_02ff, "cop2"),
+        (0xd881_0000, "lqc2"),
+        (0xf881_0000, "sqc2"),
+    ] {
+        assert_eq!(name(word), Some(expected), "{word:#010x}");
     }
 }
 

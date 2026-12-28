@@ -350,7 +350,7 @@ fn run(f: &mut Function, abi: Option<&Abi<'_>>, target: Target) {
             (true, true) => abi.own.block_bytes,
             (true, false) => abi.own.pops.max(64),
         };
-        let ret = abi.own.returns.map_or(Type::Void, Kind::ty);
+        let ret = target.result_type(abi.own.returns);
         f.ty = FnType::new(ret, types);
 
         let xmm = f.new_value("xmm", Type::Ptr);
@@ -370,12 +370,14 @@ fn run(f: &mut Function, abi: Option<&Abi<'_>>, target: Target) {
             (true, false) => abi.own.dynamic_below,
             (true, true) => abi.own.dynamic_below.max(4096),
         };
-        let below = abi.own.frame_below.max(16) + 16 + slack;
+        // On the program's own stacks a frame is as large as it was.
+        let own = target.own_stacks();
+        let below = if own { abi.own.frame_below } else { abi.own.frame_below.max(16) + 16 } + slack;
         let entry = target.entry_misalignment();
         let above = target.first_stack_arg() as u64 + (abi.own.stack_bytes(target) as u64).max(copied);
         // A call through a pointer reads the universal dwords above its stack pointer, whatever
         // lies there: the room above covers them.
-        let size = below + entry + above + 64 + 4 * abi.extra_dwords as u64;
+        let size = below + entry + above + if own { 0 } else { 64 + 4 * abi.extra_dwords as u64 };
         let frame = f.new_value("frame", Type::Ptr);
         prologue.push(Instruction {
             result: Some(frame),
@@ -416,9 +418,9 @@ fn run(f: &mut Function, abi: Option<&Abi<'_>>, target: Target) {
                 },
                 address: None,
             });
-            let width = kind.stack_width(target.ptr());
+            let width = kind.stack_width(target.stack_slot());
             let (ty, value) = if width == 8 {
-                (Type::I64, Operand::Local(v))
+                (kind.ty(), Operand::Local(v))
             } else {
                 let low = f.new_value(&format!("stack.arg{k}.lo"), Type::I32);
                 prologue.push(Instruction {
@@ -647,6 +649,28 @@ fn run(f: &mut Function, abi: Option<&Abi<'_>>, target: Target) {
                     terminator = match abi.own.returns {
                         None => Terminator::Ret(None),
                         Some(Kind::Int) => Terminator::Ret(Some((Type::I64, current.get(&low_slot).cloned().unwrap_or(Operand::Undef)))),
+                        Some(Kind::Wide) if target.whole_pairs() => {
+                            let mut widened = |slot, name: &str, instrs: &mut Vec<Instruction>| {
+                                let value = current.get(&slot).cloned().unwrap_or(Operand::Undef);
+                                let v = f.new_value(name, Type::I128);
+                                let inst = Inst::Cast { cast: Cast::ZExt, from: Type::I64, value, to: Type::I128 };
+                                instrs.push(Instruction { result: Some(v), inst, address: None });
+                                Operand::Local(v)
+                            };
+                            let low = widened(low_slot, "ret.lo", &mut instrs);
+                            let high = widened(high_slot, "ret.hi", &mut instrs);
+                            let mut joined = |op, lhs, rhs| {
+                                let v = f.new_value("ret.pair", Type::I128);
+                                instrs.push(Instruction {
+                                    result: Some(v),
+                                    inst: Inst::Bin { op, ty: Type::I128, lhs, rhs },
+                                    address: None,
+                                });
+                                Operand::Local(v)
+                            };
+                            let high = joined(BinOp::Shl, high, Operand::Int(64));
+                            Terminator::Ret(Some((Type::I128, joined(BinOp::Or, high, low))))
+                        }
                         Some(Kind::Wide) => {
                             // edx:eax, or the registers the signature names, as one 64-bit value.
                             let low = f.new_value("ret.lo", Type::I64);
@@ -866,7 +890,7 @@ impl Rewriter<'_> {
         for (k, (kind, offset)) in sig.stack_params.iter().zip(sig.stack_offsets(target)).enumerate() {
             let v = match kind {
                 Kind::Int | Kind::Wide => {
-                    self.stack_word(f, &rsp, stack_base + offset, kind.stack_width(target.ptr()), &format!("sarg{k}"), out)
+                    self.stack_word(f, &rsp, stack_base + offset, kind.stack_width(target.stack_slot()), &format!("sarg{k}"), out)
                 }
                 // A float on the stack (an x86 `cdecl` double) is read as one.
                 Kind::Float | Kind::Double => {
@@ -960,6 +984,20 @@ impl Rewriter<'_> {
             (Some(Kind::Int), Some(v)) => {
                 current.insert(low_slot, Operand::Local(v));
             }
+            (Some(Kind::Wide), Some(v)) if target.whole_pairs() => {
+                let above = f.new_value("ret.up", Type::I128);
+                out.push(Instruction {
+                    result: Some(above),
+                    inst: Inst::Bin { op: BinOp::LShr, ty: Type::I128, lhs: Operand::Local(v), rhs: Operand::Int(64) },
+                    address: None,
+                });
+                for (slot, name, pair) in [(low_slot, "ret.lo", v), (high_slot, "ret.hi", above)] {
+                    let half = f.new_value(name, Type::I64);
+                    let inst = Inst::Cast { cast: Cast::Trunc, from: Type::I128, value: Operand::Local(pair), to: Type::I64 };
+                    out.push(Instruction { result: Some(half), inst, address: None });
+                    current.insert(slot, Operand::Local(half));
+                }
+            }
             (Some(Kind::Wide), Some(v)) => {
                 // The 64-bit result lands in edx:eax, or the registers the signature names.
                 let low = f.new_value("ret.lo", Type::I64);
@@ -1012,7 +1050,7 @@ impl Rewriter<'_> {
         let target = abi.target;
         let sig = abi.all.get(name).cloned().unwrap_or_default();
         let args = self.arguments(f, &sig, current, target.first_stack_arg(), out);
-        let ret = sig.returns.map_or(Type::Void, Kind::ty);
+        let ret = target.result_type(sig.returns);
         let result = if ret == Type::Void { None } else { Some(f.new_value("ret", ret.clone())) };
         out.push(Instruction {
             result,
@@ -1052,7 +1090,8 @@ impl Rewriter<'_> {
         } else {
             pop.then(|| self.pop_after_call(f, current, sig.pops as i64, address, out))
         };
-        self.after_call(f, current, sig.returns, result, &sig.preserves, &sig.results, out);
+        let preserves = std::array::from_fn(|n| sig.preserves[n] || sig.leaves[n]);
+        self.after_call(f, current, sig.returns, result, &preserves, &sig.results, out);
         if let Some(popped) = popped {
             current.insert(self.target.sp(), Operand::Local(popped));
         }

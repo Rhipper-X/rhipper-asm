@@ -15,3 +15,9 @@ workspace = true
 claxon = "0.4"
 flate2 = "1.1"
 lzma-rs = { version = "0.3", features = ["raw_decoder"] }
+# Vulkan, whose loader is looked for when a program asks for it.
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+
+[build-dependencies]
+# Makes SPIR-V of the shaders.
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }

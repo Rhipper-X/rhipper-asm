@@ -37,6 +37,11 @@ impl<E: Ord> Scheduler<E> {
         self.events.push(Reverse((self.now + after, self.order, event)));
     }
 
+    /// Whether an event `is` names is scheduled.
+    pub fn any(&self, is: impl Fn(&E) -> bool) -> bool {
+        self.events.iter().any(|Reverse((.., event))| is(event))
+    }
+
     /// Drops every scheduled event `drop` names.
     pub fn cancel(&mut self, drop: impl Fn(&E) -> bool) {
         let kept: Vec<_> = std::mem::take(&mut self.events).into_iter().filter(|Reverse((.., e))| !drop(e)).collect();

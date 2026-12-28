@@ -58,5 +58,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
+# The machine of a PlayStation 2 with the compiler beside it: `ras run` and `ras port` of its ROMs.
+[target.'cfg(windows)'.dependencies]
+ra-asm-port = { path = "../../crates/ra-asm-port" }
+
 [dev-dependencies]
 ra-asm-testing.workspace = true

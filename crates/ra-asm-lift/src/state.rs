@@ -32,11 +32,14 @@ pub enum Isa {
     Mips,
     /// MIPS under n32: the state of [`Isa::Mips`] with the 64-bit FPU registers of `Status.FR = 1`.
     MipsN32,
+    /// MIPS under the EABI of the `PlayStation` 2: the state of [`Isa::Mips`], an FPU of single
+    /// registers, eight integers and eight floats in registers.
+    MipsEabi,
 }
 
 impl Isa {
     pub fn is_mips(self) -> bool {
-        matches!(self, Self::Mips | Self::MipsN32)
+        matches!(self, Self::Mips | Self::MipsN32 | Self::MipsEabi)
     }
 }
 
@@ -243,8 +246,20 @@ pub fn declare_n64(module: &mut ra_asm_ir::Module) {
 /// The arithmetic of the R5900's FPU, `ra_f32_ftz_<name>`, by its operand count: on the bits of
 /// its single registers, denormals as zeros, exponent 255 as a number, each result rounded toward
 /// zero, clamped to the largest magnitude and flushed below the smallest normal, as IEEE's is not.
-const EE_FPU: [(&str, usize); 8] =
-    [("add", 2), ("sub", 2), ("mul", 2), ("div", 2), ("rsqrt", 2), ("sqrt", 1), ("cvt_s_w", 1), ("cvt_w_s", 1)];
+/// The compares `eq`, `lt` and `le` give one or zero.
+const EE_FPU: [(&str, usize); 11] = [
+    ("add", 2),
+    ("sub", 2),
+    ("mul", 2),
+    ("div", 2),
+    ("rsqrt", 2),
+    ("eq", 2),
+    ("lt", 2),
+    ("le", 2),
+    ("sqrt", 1),
+    ("cvt_s_w", 1),
+    ("cvt_w_s", 1),
+];
 
 /// The type of an R5900 FPU function of `operands` singles: `i32 (i32, ...)`.
 pub fn ee_fpu_type(operands: usize) -> FnType {
@@ -258,11 +273,36 @@ pub fn declare_ee_fpu(module: &mut ra_asm_ir::Module) {
     }
 }
 
+/// The prefix of the functions that stand for one R5900 instruction on the system registers, the
+/// caches or the first vector unit.
+pub const R5900_WORD: &str = "ra_r5900_";
+
+/// The type of the function `ra_r5900_<name>`, whose first argument is the instruction's word:
+/// one that reads no general register (`run`), reads the 64 or the 128 bits of one (`in`,
+/// `in_quad`), writes one (`out`, and `out_high` for its upper half) or takes an address (`at`);
+/// and `syscall`, a kernel call the table does not name, on its number and its arguments.
+pub fn r5900_word_type(name: &str) -> Option<FnType> {
+    let (ret, more): (_, &[Type]) = match name {
+        "run" => (Type::Void, &[]),
+        "in" => (Type::Void, &[Type::I64]),
+        "in_quad" => (Type::Void, &[Type::I64, Type::I64]),
+        "out" | "out_high" => (Type::I64, &[]),
+        "at" => (Type::Void, &[Type::I32]),
+        "syscall" => (Type::I64, &[Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64]),
+        _ => return None,
+    };
+    Some(FnType::new(ret, std::iter::once(Type::I32).chain(more.iter().cloned()).collect()))
+}
+
 /// The runtime of a `PlayStation 2` program: the R5900 FPU's functions, and each EE kernel
 /// function by its name in the kernel's table, `ra_ee_<name>` with the prototype
 /// [`crate::raise::prototypes::ee_syscall`] gives it.
 pub fn declare_ps2(module: &mut ra_asm_ir::Module) {
     declare_ee_fpu(module);
+    for name in ["run", "in", "in_quad", "out", "out_high", "at", "syscall"] {
+        let ty = r5900_word_type(name).expect("a word's function");
+        module.declare(Declaration { name: format!("{R5900_WORD}{name}"), ty, conv: CallConv::C, attrs: vec![] });
+    }
     for call in crate::raise::prototypes::ee_syscalls() {
         module.declare(Declaration { name: call.symbol(), ty: call.fn_type(), conv: CallConv::C, attrs: vec![] });
     }
@@ -281,7 +321,7 @@ impl Isa {
             Self::X86 => &layout::X86,
             Self::Arm64 => &layout::ARM64,
             Self::Arm32 => &layout::ARM32,
-            Self::Mips | Self::MipsN32 => &layout::MIPS,
+            Self::Mips | Self::MipsN32 | Self::MipsEabi => &layout::MIPS,
         }
     }
 }
@@ -894,7 +934,7 @@ impl Machine<'_> {
             Isa::X86 => GPR_NAMES[number as usize],
             Isa::Arm64 => ra_asm_arm64::registers::full_of(number as u16).name,
             Isa::Arm32 => ra_asm_arm64::thumb::register(number as u8).name,
-            Isa::Mips | Isa::MipsN32 => MIPS_GPR_NAMES[number as usize],
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => MIPS_GPR_NAMES[number as usize],
         }
     }
 
@@ -968,7 +1008,7 @@ impl Machine<'_> {
             Isa::X86 => format!("p.xmm{number}"),
             Isa::Arm64 => format!("p.v{number}"),
             Isa::Arm32 => format!("p.q{number}"),
-            Isa::Mips | Isa::MipsN32 => format!("p.f{number}"),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => format!("p.f{number}"),
         };
         self.b.gep(
             block,
@@ -1048,7 +1088,7 @@ impl Machine<'_> {
             Isa::X86 => format!("xmm{number}"),
             Isa::Arm64 => format!("v{number}"),
             Isa::Arm32 => format!("q{number}"),
-            Isa::Mips | Isa::MipsN32 => format!("f{number}"),
+            Isa::Mips | Isa::MipsN32 | Isa::MipsEabi => format!("f{number}"),
         };
         self.b.load(block, ty, p, &hint)
     }
@@ -1143,6 +1183,13 @@ impl Machine<'_> {
     pub fn store(&mut self, block: BlockId, ty: Type, value: impl Into<Operand>, address: impl Into<Operand>) {
         let p = self.ptr(block, address, "st.p");
         self.b.push(block, ra_asm_ir::Inst::Store { ty, value: value.into(), ptr: p.into(), align: 1, volatile: false }, "");
+    }
+
+    /// A store like [`Self::store`], marked as [`Self::load_part`] is: of the R5900's pairs of
+    /// merging stores, to an address that need not be aligned.
+    pub fn store_part(&mut self, block: BlockId, ty: Type, value: impl Into<Operand>, address: impl Into<Operand>) {
+        let p = self.ptr(block, address, "st.p");
+        self.b.push(block, ra_asm_ir::Inst::Store { ty, value: value.into(), ptr: p.into(), align: 1, volatile: true }, "");
     }
 
     /// An atomic read-modify-write of the integer at a machine address: a locked instruction, or

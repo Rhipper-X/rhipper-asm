@@ -3,19 +3,48 @@
 //! graphics synthesizer with its privileged registers) and the EE kernel's functions, over the
 //! host.
 //!
-//! What is not here yet is the other processor: the IOP and its modules, which the pads, the
-//! sound and the files of a program go through, by the SIF. The SIF's kernel calls answer that
-//! nothing is in flight and its registers keep what is written, so a program that waits for the
-//! IOP waits for ever; the vector units' memories and the VIFs keep what is written too.
+//! That is the console a lifted program runs on by itself, its kernel's calls answered here. The
+//! other processor is no part of it: the SIF's kernel calls answer that nothing is in flight and
+//! its registers keep what is written, so a program that waits for the IOP waits for ever; the
+//! vector units' memories and the VIFs keep what is written too.
+//!
+//! [`machine`] is the whole console, both processors with their devices, started at its boot ROM.
 
+mod beside;
+pub mod card;
+pub mod cdvd;
+mod draw;
+pub mod drivers;
+pub mod ee;
+mod float;
+pub mod front;
+pub mod gif;
+mod gpu;
 pub mod gs;
+pub mod iop;
+mod ipu;
 mod kernel;
+mod lanes;
+mod layout;
+pub mod machine;
+pub mod meters;
+pub mod native;
+pub mod sio2;
+pub mod spu2;
+mod television;
+mod usb;
+pub mod vif;
+pub mod vu;
 
 use std::collections::BTreeMap;
 
 use crate::clock::Scheduler;
 use crate::host::Host;
 use crate::{Answer, Block, Delivery, Memory, MemoryExt, Platform, Stop};
+
+/// The environment's variable that says how many pixels a picture drawn by the host's graphics
+/// processor has for each of the console's across and down: 1, 2, 4 or 8.
+pub const SCALE: &str = "PS2_SCALE";
 
 /// Main RAM: 32 MiB from address zero, mirrored uncached at `0x20000000` and `0x30000000`.
 pub const RAM_SIZE: u64 = 32 << 20;
@@ -33,8 +62,11 @@ const PAL: u64 = CLOCK / 50;
 /// The interrupt controller's lines.
 pub mod intc {
     pub const GS: u32 = 1 << 0;
+    pub const SBUS: u32 = 1 << 1;
     pub const VBLANK_START: u32 = 1 << 2;
+    pub const VIF0: u32 = 1 << 4;
     pub const VBLANK_END: u32 = 1 << 3;
+    pub const IPU: u32 = 1 << 8;
     pub const TIMER0: u32 = 1 << 9;
 }
 
@@ -86,10 +118,53 @@ struct Timer {
     fraction: u64,
 }
 
+impl Timer {
+    /// Lets `cycles` of the processor's clock pass; whether the timer interrupts.
+    fn advance(&mut self, cycles: u64) -> bool {
+        if self.mode & 0x80 == 0 {
+            return false;
+        }
+        // The bus clock is half the processor's; then as it is, a 16th, a 256th or a scanline.
+        let divisor = 2 * match self.mode & 3 {
+            0 => 1,
+            1 => 16,
+            2 => 256,
+            _ => 9_370,
+        };
+        self.fraction += cycles;
+        let mut ticks = self.fraction / divisor;
+        self.fraction %= divisor;
+        let mut interrupt = false;
+        while ticks > 0 {
+            let to_compare = if self.count < self.compare { u64::from(self.compare - self.count) } else { u64::MAX };
+            let step = ticks.min(to_compare).min(u64::from(0x1_0000 - self.count));
+            self.count += step as u32;
+            ticks -= step;
+            if self.count == self.compare {
+                if self.mode & 0x100 != 0 {
+                    self.mode |= 0x400;
+                    interrupt = true;
+                }
+                if self.mode & 0x40 != 0 {
+                    self.count = 0;
+                }
+            }
+            if self.count == 0x1_0000 {
+                self.count = 0;
+                if self.mode & 0x200 != 0 {
+                    self.mode |= 0x800;
+                    interrupt = true;
+                }
+            }
+        }
+        interrupt
+    }
+}
+
 pub struct Ps2 {
     host: Host,
     clock: Scheduler<Event>,
-    pub gs: gs::Gs,
+    pub gs: front::Gs,
     i_stat: u32,
     i_mask: u32,
     d_stat: u32,
@@ -110,7 +185,7 @@ impl Ps2 {
         Self {
             host,
             clock,
-            gs: gs::Gs::new(),
+            gs: front::Gs::new(),
             i_stat: 0,
             i_mask: 0,
             d_stat: 0,
@@ -199,44 +274,7 @@ impl Ps2 {
 
     fn timers(&mut self, cycles: u64) {
         for n in 0..4 {
-            let timer = &mut self.timers[n];
-            if timer.mode & 0x80 == 0 {
-                continue;
-            }
-            // The bus clock is half the processor's; then as it is, a 16th, a 256th or a scanline.
-            let divisor = 2 * match timer.mode & 3 {
-                0 => 1,
-                1 => 16,
-                2 => 256,
-                _ => 9_370,
-            };
-            timer.fraction += cycles;
-            let mut ticks = timer.fraction / divisor;
-            timer.fraction %= divisor;
-            let mut interrupt = false;
-            while ticks > 0 {
-                let to_compare = if timer.count < timer.compare { u64::from(timer.compare - timer.count) } else { u64::MAX };
-                let step = ticks.min(to_compare).min(u64::from(0x1_0000 - timer.count));
-                timer.count += step as u32;
-                ticks -= step;
-                if timer.count == timer.compare {
-                    if timer.mode & 0x100 != 0 {
-                        timer.mode |= 0x400;
-                        interrupt = true;
-                    }
-                    if timer.mode & 0x40 != 0 {
-                        timer.count = 0;
-                    }
-                }
-                if timer.count == 0x1_0000 {
-                    timer.count = 0;
-                    if timer.mode & 0x200 != 0 {
-                        timer.mode |= 0x800;
-                        interrupt = true;
-                    }
-                }
-            }
-            if interrupt {
+            if self.timers[n].advance(cycles) {
                 self.raise(intc::TIMER0 << n);
             }
         }
@@ -373,7 +411,7 @@ impl Platform for Ps2 {
                         self.raise(intc::GS);
                     }
                     self.kernel_vblank(memory);
-                    if !self.host.video.present(&self.gs.frame()) {
+                    if !self.host.video.present(&self.gs.screen()) {
                         self.closed = true;
                     }
                     // The blank lasts the lines the picture does not use, a twelfth of the frame.
