@@ -6,8 +6,8 @@
 # ras-<version>-<host>.zip with its .sha256 for windows-x64, linux-x64, macos-x64 and macos-arm64,
 # which the Rhipper Workbench downloads into its tools directory, and ras-signatures-<version>.zip,
 # the signature store of the MSVC runtime the Windows runner has, when that job succeeds. Nightly,
-# and on a dispatch, the smoke corpus instead: `ras smoke` over the runner's Windows system
-# directory.
+# and on a dispatch, the smoke corpus instead: `ras smoke` over a seventh of the runner's Windows
+# system directory, all of it in a week.
 name: release
 
 on:
@@ -50,12 +50,13 @@ jobs:
           fi
           echo "publish=$publish" | tee -a "$GITHUB_OUTPUT"
 
-  # every executable and library of the system directory through the analysis, the lift and the
-  # emit; the job fails on a panic or a crash, and the report is kept either way
+  # the executables and libraries of the system directory through the analysis, the lift and the
+  # emit, a seventh of them by the day of the week, for all of them take hours; the job fails on a
+  # panic or a crash, and the report is kept either way
   smoke:
     if: github.event_name != 'push'
     runs-on: windows-latest
-    timeout-minutes: 300
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -70,7 +71,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          & target/release/ras.exe smoke "$env:SystemRoot\System32" --depth 0 --timeout 120 --jobs 4 --quiet --out dist/smoke.json | Tee-Object dist/smoke.txt
+          $part = [int](Get-Date).ToUniversalTime().DayOfWeek + 1
+          & target/release/ras.exe smoke "$env:SystemRoot\System32" --part "$part/7" --depth 0 --timeout 120 --jobs 4 --quiet --out dist/smoke.json | Tee-Object dist/smoke.txt
           exit $LASTEXITCODE
       - name: Keep the report
         if: always()

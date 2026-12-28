@@ -179,7 +179,8 @@ fn masked_extent(defs: &Defs<'_>, index: &Operand) -> Option<u64> {
                 (_, Operand::Int(k)) | (Operand::Int(k), _) => u64::try_from(*k).ok()?,
                 _ => return None,
             };
-            (k + 1).is_power_of_two().then_some(k + 1)
+            // a mask of every bit bounds nothing
+            k.checked_add(1).filter(|n| n.is_power_of_two())
         }
         _ => None,
     }
@@ -463,7 +464,8 @@ fn array_end(layout: &Layout, uses: &Uses, start: u64, starts: &BTreeSet<u64>) -
         return next_start;
     };
     let Some(stride) = value_size(&cell.ty) else { return next_start };
-    let end = (start + extent * stride).min(size);
+    // a mask that only clears the top bits is an extent whose bytes pass the end of any section
+    let end = extent.saturating_mul(stride).saturating_add(start).min(size);
     for &next in starts.range(start + 1..end) {
         let element = (next - start) % stride == 0
             && !layout.words.contains_key(&next)
@@ -563,4 +565,21 @@ pub(crate) fn string_literal(bytes: &[u8]) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_extent_past_every_address_ends_at_the_section() {
+        let layout = Layout { fields: Vec::new(), bytes: vec![0; 16], words: BTreeMap::new(), constant: false };
+        let mut uses = Uses::default();
+        // `table[i & 0x3fff_ffff_ffff_ffff]`: the bytes of so many elements wrap to none
+        uses.cells.insert(4, Cell { ty: Type::I32, indexed: true, extent: Some(1 << 62) });
+        let fields = fields_of(&layout, &uses);
+        let array = fields.iter().find(|f| f.offset == 4).unwrap();
+        assert!(array.array);
+        assert_eq!((array.count, array.end()), (3, 16));
+    }
 }
