@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use ra_asm_ir::{BinOp, Cast, Function, Inst, Instruction, Operand, Type, ValueId};
+use ra_asm_ir::{BinOp, Callee, Cast, Function, Inst, Instruction, Operand, Type, ValueId};
 
 use super::assume::{self, Assumption, Kind, Step};
 
@@ -521,10 +521,19 @@ fn aligned_base(f: &Function, rsp0: ValueId) -> Option<(i64, i64)> {
     Some((i64::try_from(*at).ok()?, i64::from(*align)))
 }
 
+/// Whether `f` asks which floating-point exceptions were raised. Arithmetic is then done for its
+/// flags too, and a result that nothing reads stays only as long as it is stored in the frame.
+fn reads_float_flags(f: &Function) -> bool {
+    f.blocks.iter().flat_map(|b| &b.instrs).any(|i| {
+        let Inst::Call { callee: Callee::Direct(name), .. } = &i.inst else { return false };
+        matches!(name.trim_start_matches("ra_x86_").trim_start_matches('_'), "statusfp" | "clearfp" | "fetestexcept")
+    })
+}
+
 fn track_with(f: &Function, rsp0: ValueId, dropped: &HashSet<ValueId>) -> HashMap<ValueId, i64> {
     let mut offsets: HashMap<ValueId, i64> = HashMap::new();
     offsets.insert(rsp0, 0);
-    let base = aligned_base(f, rsp0);
+    let base = aligned_base(f, rsp0).filter(|_| !reads_float_flags(f));
     loop {
         let mut changed = false;
         for b in &f.blocks {
@@ -652,6 +661,33 @@ mod tests {
 
     fn held(types: Vec<Type>, escapes: bool) -> Use {
         Use { types, escapes, held: true, read: false, escapes_otherwise: false }
+    }
+
+    #[test]
+    fn an_aligned_frame_is_followed_unless_the_float_flags_are_read() {
+        let tracked = |callee: &str| {
+            let text = format!(
+                "define void @f() {{
+entry:
+  %frame = alloca [64 x i8], align 16
+  %top = getelementptr i8, ptr %frame, i64 48
+  %sp = ptrtoint ptr %top to i64
+  %low = add i64 %sp, -8
+  %aligned = and i64 %low, -8
+  %flags = call i64 @{callee}()
+  ret void
+}}
+declare i64 @{callee}()
+"
+            );
+            let module = ra_asm_ir::parse::parse(&text).unwrap();
+            let f = &module.functions[0];
+            let named = |name: &str| f.blocks[0].instrs.iter().filter_map(|i| i.result).find(|v| f.value_name(*v) == name).unwrap();
+            track_with(f, named("sp"), &HashSet::new()).get(&named("aligned")).copied()
+        };
+        assert_eq!(tracked("next"), Some(-8));
+        assert_eq!(tracked("ra_x86_statusfp"), None);
+        assert_eq!(tracked("ra_x86_fetestexcept"), None);
     }
 
     /// `Con_Printf(fmt, frames, time, fps)` at -28 with `printf(fmt2, frames)` at -12 through the
