@@ -270,6 +270,21 @@ impl std::fmt::Debug for Pause {
     }
 }
 
+/// The process has something of its own where the image has to lie, so nothing of the program ran.
+/// The system lays every process out anew: the next one may have the address free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressTaken {
+    pub base: u64,
+}
+
+impl std::fmt::Display for AddressTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot map the image at {:#x}: the address is taken in this process", self.base)
+    }
+}
+
+impl std::error::Error for AddressTaken {}
+
 /// How a run ended.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -433,8 +448,7 @@ fn run_here(
         Some("n64") => (N64_RDRAM, N64_RDRAM_SIZE.max(size)),
         _ => (granule, size),
     };
-    let image_region = patiently(|| os::allocate_at(start, len))
-        .ok_or_else(|| anyhow!("cannot map the image at {base:#x}: the address is taken in this process"))?;
+    let image_region = patiently(|| os::allocate_at(start, len)).ok_or(AddressTaken { base })?;
     // A PlayStation 2's hardware registers from 256 MB, which its device answers ahead of the
     // memory: the run's own regions lie above them.
     let floor = if image.platform() == Some("ps2") { host::PS2_HARDWARE_END } else { 0x1000_0000 };

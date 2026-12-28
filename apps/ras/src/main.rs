@@ -898,6 +898,32 @@ fn deadline_passed(function: &str, pass: &str) {
     std::process::exit(1)
 }
 
+/// Counts, in the environment, the processes a command has started again in.
+const STARTS: &str = "RAS_STARTS";
+
+/// Which start the next one is, when `error` is one that a new process may not meet.
+fn next_start(error: &anyhow::Error, starts: u32) -> Option<u32> {
+    (error.is::<ra_asm_lift::run::AddressTaken>() && starts < 4).then_some(starts + 1)
+}
+
+/// The result of a command that runs the program. Where this process has something at the image's
+/// address, nothing has run yet: the same command line does the work in a new process, and its
+/// exit code is this one's.
+fn or_afresh<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    let error = match result {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let starts = std::env::var(STARTS).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let Some(start) = next_start(&error, starts) else { return Err(error) };
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env(STARTS, start.to_string())
+        .status()
+        .context("cannot start the command again")?;
+    std::process::exit(status.code().unwrap_or(1))
+}
+
 /// The command line runs on a thread of its own stack: the derived parser of every subcommand and
 /// the frame of the dispatch outgrow the main thread's megabyte in a debug build.
 fn main() -> anyhow::Result<()> {
@@ -1103,7 +1129,7 @@ fn command() -> anyhow::Result<()> {
             let disc = disc.or_else(|| disc_boot::is_disc(&pe).then(|| pe.clone()));
             let console = run::console(&image, headless, frames, frame_dir, &pad, disc, files)?;
             let limit = limit.unwrap_or(if console.is_some() { 0 } else { 2_000_000_000 });
-            let code = run::run(&image, &run::Options { level, x87, trace, limit, args, quiet, facts, record, console, wav })?;
+            let code = or_afresh(run::run(&image, &run::Options { level, x87, trace, limit, args, quiet, facts, record, console, wav }))?;
             std::process::exit(code)
         }
         Command::Disasm { pe, address, length, at, cut } if !at.is_empty() => {
@@ -1171,7 +1197,7 @@ fn command() -> anyhow::Result<()> {
                 generate,
                 built: out.as_deref().filter(|_| built),
             };
-            if !verify::verify(&load(&pe, sigs)?, &options)? {
+            if !or_afresh(verify::verify(&load(&pe, sigs)?, &options))? {
                 std::process::exit(1)
             }
             Ok(())
@@ -1179,7 +1205,7 @@ fn command() -> anyhow::Result<()> {
         Command::Bisect { pe, vectors, function, write } => {
             let options =
                 bisect::Options { program: &pe, vectors: vectors.as_deref(), function: function.as_deref(), write: write.as_deref() };
-            if !bisect::bisect(&load(&pe, sigs)?, &options)? {
+            if !or_afresh(bisect::bisect(&load(&pe, sigs)?, &options))? {
                 std::process::exit(1)
             }
             Ok(())
@@ -1192,5 +1218,22 @@ fn command() -> anyhow::Result<()> {
             score::program(&pe, sigs);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::{Context, anyhow};
+
+    use super::next_start;
+
+    #[test]
+    fn a_run_starts_again_only_for_a_taken_address_and_a_few_times() {
+        let taken = || anyhow::Error::from(ra_asm_lift::run::AddressTaken { base: 0x1_4000_0000 });
+        assert_eq!(next_start(&taken(), 0), Some(1));
+        let told = Err::<(), _>(taken()).context("the reference run").unwrap_err();
+        assert_eq!(next_start(&told, 3), Some(4));
+        assert_eq!(next_start(&taken(), 4), None);
+        assert_eq!(next_start(&anyhow!("the address is taken"), 0), None);
     }
 }
