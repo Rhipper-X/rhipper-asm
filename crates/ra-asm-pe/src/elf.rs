@@ -47,7 +47,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(Headers, Vec<Section>, ElfFile)> {
         });
     }
     for s in &loads {
-        if let (Some(start), Some(bytes), Some(end)) = (rva_of(s.vaddr), rva_of(s.vaddr + s.filesz), rva_of(s.vaddr + s.memsz - 1)) {
+        // A damaged header's sums end past every address, which is in no image.
+        let past = |len: u64| rva_of(s.vaddr.saturating_add(len));
+        if let (Some(start), Some(bytes), Some(end)) = (rva_of(s.vaddr), past(s.filesz), past(s.memsz - 1)) {
             let missing = unnamed(&sections, start, bytes, end + 1, s.flags & format::PF_W != 0);
             sections.extend(missing);
         }
@@ -151,9 +153,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(Headers, Vec<Section>, ElfFile)> {
 fn unnamed(sections: &[Section], start: u32, bytes: u32, end: u32, write: bool) -> Option<Section> {
     let within = || sections.iter().filter(|s| s.virtual_size != 0 && (start..end).contains(&s.virtual_address));
     let named = within().map(|s| s.virtual_address.saturating_add(s.virtual_size)).max()?;
-    (named <= bytes && u64::from(end - bytes) >= PAGE).then(|| Section {
+    let left = end.saturating_sub(bytes);
+    (named <= bytes && u64::from(left) >= PAGE).then(|| Section {
         name: ".bss".to_owned(),
-        virtual_size: end - bytes,
+        virtual_size: left,
         virtual_address: bytes,
         raw_size: 0,
         raw_offset: 0,
