@@ -107,6 +107,25 @@ fn assemble(table: &Table, set: &str, ops: &[Op], labels: usize, at: u32, names:
                             let other = contrary(table.isa, cond);
                             let skip = |to: u32| table.make(set, Flow::Goto, Some(&other), "", Some(to), here).into_iter().next();
                             let nope = || fail(format!("no jump of the {} is under `{cond}`", table.isa.name()));
+                            if skip(here.wrapping_add(2)).is_none() {
+                                // One that also counts has no contrary: it jumps over a jump over it.
+                                let go = |cond: Option<&str>, to: u32, at: u32| {
+                                    table.make(set, Flow::Goto, cond, "", Some(to), at).into_iter().next().map(|m| m.bytes)
+                                };
+                                let near = |at: u32| at.wrapping_add(4);
+                                let first = go(Some(cond), near(here), here).ok_or_else(nope)?.len() as u32;
+                                let second = go(None, near(here), here).ok_or_else(nope)?.len() as u32;
+                                let inner = here.wrapping_add(first + second);
+                                let inside = make(None, inner)?.into_iter().next().ok_or_else(|| fail(said()))?.bytes;
+                                let mut bytes = go(Some(cond), inner, here).ok_or_else(nope)?;
+                                bytes.extend(go(None, inner.wrapping_add(inside.len() as u32), here.wrapping_add(first)).ok_or_else(nope)?);
+                                bytes.extend(inside);
+                                over[i] |= round > 0;
+                                same &= bytes.len() == lens[i];
+                                lens[i] = bytes.len();
+                                out.extend(bytes);
+                                continue;
+                            }
                             let first = skip(here.wrapping_add(2)).ok_or_else(nope)?.bytes.len();
                             let inner = here.wrapping_add(first as u32);
                             let inside = make(None, inner)?.into_iter().next().ok_or_else(|| fail(said()))?.bytes;

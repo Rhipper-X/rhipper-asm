@@ -25,7 +25,7 @@ fn page(value: u32, bytes: &mut [u8], at: usize, _: u32) -> bool {
 }
 
 /// The addresses that have a short call.
-fn restart(value: u32, bytes: &mut [u8], at: usize, _: u32) -> bool {
+pub(crate) fn restart(value: u32, bytes: &mut [u8], at: usize, _: u32) -> bool {
     value == u32::from(bytes[at] & 0x38)
 }
 
@@ -48,7 +48,8 @@ pub fn length(opcode: u8) -> usize {
     }
 }
 
-fn sum(i: &mut Insn, which: usize, loud: bool, value: &dyn Fn(&mut Insn)) {
+/// An operation on `A`. The flags are that of the carry and all of them.
+pub(crate) fn sum(i: &mut Insn, which: usize, loud: bool, [carry, all]: [u8; 2], value: &dyn Fn(&mut Insn)) {
     let (name, operator) = SUMS[which];
     if which == 7 {
         i.push("CMP(A, ");
@@ -62,8 +63,8 @@ fn sum(i: &mut Insn, which: usize, loud: bool, value: &dyn Fn(&mut Insn)) {
         i.push("A ").push(operator).push(" ");
         value(i);
     }
-    i.reads = if matches!(which, 1 | 3) { u16::from(C) } else { 0 };
-    i.writes = u16::from(Z | N | H | C);
+    i.reads = if matches!(which, 1 | 3) { u16::from(carry) } else { 0 };
+    i.writes = u16::from(all);
     i.tells = (which != 7).then_some("A");
 }
 
@@ -176,7 +177,7 @@ impl Isa for Sm83 {
             }
             0x76 => _ = i.push("HALT()"),
             0x40..=0x7f => _ = i.push(REGISTERS[row]).push(" = ").push(REGISTERS[column]),
-            0x80..=0xbf => sum(&mut i, row, loud(Z | N | H | C), &|i| _ = i.push(REGISTERS[column])),
+            0x80..=0xbf => sum(&mut i, row, loud(Z | N | H | C), [C, Z | N | H | C], &|i| _ = i.push(REGISTERS[column])),
             0xc0 | 0xc8 | 0xd0 | 0xd8 => {
                 under(&mut i, row & 3);
                 i.flow = Flow::Back;
@@ -271,7 +272,7 @@ impl Isa for Sm83 {
                 // Empty ROM is full of this one.
                 i.odd = opcode == 0xff;
             }
-            _ if column == 6 => sum(&mut i, row, loud(Z | N | H | C), &|i| i.hex(byte(1), 2, put::u8, 1)),
+            _ if column == 6 => sum(&mut i, row, loud(Z | N | H | C), [C, Z | N | H | C], &|i| i.hex(byte(1), 2, put::u8, 1)),
             _ => return None,
         }
         Some(i)

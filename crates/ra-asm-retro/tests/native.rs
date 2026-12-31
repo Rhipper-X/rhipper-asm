@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ra_asm_retro::code::{Flow, Table};
-use ra_asm_retro::{m6502, sm83};
+use ra_asm_retro::{m6502, sm83, z80};
 
 /// A processor under test, with 64 KB of memory.
 struct Subject {
@@ -35,14 +35,14 @@ fn next(random: &mut u64) -> u32 {
     (*random >> 16) as u32
 }
 
-fn fill(memory: &mut [u8], seed: u32) {
-    for (i, b) in memory.iter_mut().enumerate() {
-        *b = ((i as u32).wrapping_mul(0x9e37_79b1).wrapping_add(seed) >> 13) as u8;
-    }
+/// What a run's memory is taken from, at a place that differs.
+fn pattern() -> Vec<u8> {
+    (0..0x2_0000u32).map(|i| (i.wrapping_mul(0x9e37_79b1) >> 13) as u8).collect()
 }
 
 fn sum(memory: &[u8]) -> u32 {
-    memory.iter().fold(0x811c_9dc5, |h: u32, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193))
+    let words = memory.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
+    (words.fold(0x811c_9dc5, |h: u64, w| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)) >> 32) as u32
 }
 
 struct Case {
@@ -85,7 +85,7 @@ fn check(subject: &Subject) {
     let folder = std::env::temp_dir().join(format!("ra-asm-retro-native-{}-{}", subject.name, std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let mut c = format!(
-        "#include \"{}.h\"\n#include <stdio.h>\nstatic uint8_t memory[65536];\nstatic unsigned TAKEN;\n{}\n",
+        "#include \"{}.h\"\n#include <stdio.h>\n#include <string.h>\nstatic uint8_t memory[65536];\nstatic unsigned TAKEN;\n{}\n",
         isa.name(),
         subject.extra
     );
@@ -106,14 +106,14 @@ fn check(subject: &Subject) {
     }
     c.push_str("static void (*const all[])(void) = {");
     (0..cases.len()).for_each(|i| _ = write!(c, "t{i},"));
-    c.push_str("};\nint main(int argc, char **argv) {\n  uint32_t in[64];\n  FILE *file = fopen(argv[1], \"rb\");\n");
+    c.push_str("};\nint main(int argc, char **argv) {\n  uint32_t in[64];\n  static uint8_t pattern[131072];\n  for (uint32_t i = 0; i < 131072; i++) pattern[i] = (uint8_t)(i * 0x9e3779b1u >> 13);\n  FILE *file = fopen(argv[1], \"rb\");\n");
     let count = subject.registers.len();
     let _ = writeln!(c, "  while (fread(in, 4, {}, file) == {}) {{", count + 2, count + 2);
-    c.push_str("    for (uint32_t i = 0; i < 65536; i++) memory[i] = (uint8_t)((i * 0x9e3779b1u + in[1]) >> 13);\n    TAKEN = 0;\n");
+    c.push_str("    memcpy(memory, pattern + (in[1] & 0xffff), 65536);\n    TAKEN = 0;\n");
     for (i, (name, bits)) in subject.registers.iter().enumerate() {
         let _ = writeln!(c, "    {name} = in[{}]{};", i + 2, if *bits == 1 { " & 1" } else { "" });
     }
-    c.push_str("    all[in[0]]();\n    uint32_t h = 0x811c9dc5;\n    for (uint32_t i = 0; i < 65536; i++) h = (h ^ memory[i]) * 0x01000193;\n    printf(\"%x %x\", h, TAKEN);\n");
+    c.push_str("    all[in[0]]();\n    uint64_t h = 0x811c9dc5, *w = (uint64_t *)memory;\n    for (uint32_t i = 0; i < 8192; i++) { h = (h ^ w[i]) * 0x9e3779b97f4a7c15u; h = h << 29 | h >> 35; }\n    printf(\"%x %x\", (unsigned)(h >> 32), TAKEN);\n");
     for (name, _) in subject.registers {
         let _ = writeln!(c, "    printf(\" %x\", (unsigned){name});");
     }
@@ -150,11 +150,12 @@ fn check(subject: &Subject) {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut wrong = std::collections::BTreeMap::new();
     let mut memory = vec![0; 0x1_0000];
+    let pattern = pattern();
     assert_eq!(text.lines().count(), starts.len(), "the C stopped early");
     for ((case, seed, registers), line) in starts.iter().zip(text.lines()) {
         let case = &cases[*case];
         let found: Vec<u32> = line.split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
-        fill(&mut memory, *seed);
+        memory.copy_from_slice(&pattern[*seed as usize & 0xffff..][..0x1_0000]);
         let mut after = registers.clone();
         after.push(0);
         // The instruction itself is not in the memory that is compared: what it writes there would
@@ -275,6 +276,94 @@ fn the_sm83_in_c_is_the_sm83() {
         at: 0x8000,
         run: |code, _, r, memory| run_sm83(code, r, memory),
         skip: &["DI", "EI", "HALT", "STOP"],
+    });
+}
+
+/// A port is a byte of the memory, and what is written goes to another place than the same reads.
+impl z80::Bus for Flat<'_> {
+    fn fetch(&mut self, at: u16) -> u8 {
+        self.code.get((u32::from(at) - self.at) as usize).copied().unwrap_or(0)
+    }
+
+    fn read(&mut self, at: u16) -> u8 {
+        self.memory[usize::from(at)]
+    }
+
+    fn write(&mut self, at: u16, value: u8) {
+        self.memory[usize::from(at)] = value;
+    }
+
+    fn input(&mut self, port: u16) -> u8 {
+        self.memory[usize::from(port)]
+    }
+
+    fn output(&mut self, port: u16, value: u8) {
+        self.memory[usize::from(port ^ 0x5555)] = value;
+    }
+
+    fn asked(&mut self) -> bool {
+        false
+    }
+}
+
+const FLAGS_Z80: [u32; 6] = [7, 6, 4, 2, 1, 0];
+
+fn run_z80(code: &[u8], r: &mut [u32], memory: &mut [u8]) {
+    let mut core = z80::Core { a: r[0] as u8, pc: 0x8000, sp: r[7] as u16, ..z80::Core::default() };
+    core.r = std::array::from_fn(|i| r[i + 1] as u8);
+    core.index = [r[8] as u16, r[9] as u16];
+    let shadow = |v: u32| (v as u16).to_be_bytes();
+    (0..4).for_each(|i| core.other[2 * i..2 + 2 * i].copy_from_slice(&shadow(r[10 + i])));
+    core.f = FLAGS_Z80.iter().zip(&r[14..]).fold(0, |f, (bit, v)| f | (*v as u8) << bit);
+    let mut bus = Flat { memory, code, at: 0x8000, fetched: false };
+    core.step(&mut bus);
+    // One that repeats goes back to itself.
+    while core.pc == 0x8000 {
+        core.step(&mut bus);
+    }
+    r[0] = u32::from(core.a);
+    (0..6).for_each(|i| r[i + 1] = u32::from(core.r[i]));
+    r[7] = u32::from(core.sp);
+    (0..2).for_each(|i| r[8 + i] = u32::from(core.index[i]));
+    (0..4).for_each(|i| r[10 + i] = u32::from(core.other[2 * i]) << 8 | u32::from(core.other[2 * i + 1]));
+    FLAGS_Z80.iter().zip(&mut r[14..]).for_each(|(bit, v)| *v = u32::from(core.f >> bit & 1));
+    r[20] = u32::from(core.pc != 0x8000 + code.len() as u16);
+}
+
+#[test]
+fn the_z80_in_c_is_the_z80() {
+    check(&Subject {
+        name: "Z80",
+        table: z80::table(),
+        registers: &[
+            ("A", 8),
+            ("bc.half.high", 8),
+            ("bc.half.low", 8),
+            ("de.half.high", 8),
+            ("de.half.low", 8),
+            ("hl.half.high", 8),
+            ("hl.half.low", 8),
+            ("SP", 16),
+            ("ix.pair", 16),
+            ("iy.pair", 16),
+            ("other[0].pair", 16),
+            ("other[1].pair", 16),
+            ("other[2].pair", 16),
+            ("other[3].pair", 16),
+            ("S", 1),
+            ("Z", 1),
+            ("HC", 1),
+            ("PV", 1),
+            ("N", 1),
+            ("CY", 1),
+        ],
+        flags: &["S", "Z", "HC", "PV", "N", "CY"],
+        extra: "Pair bc, de, hl, ix, iy, other[4]; uint8_t I, R; uint8_t *byte_at(uint16_t a) { return memory + a; }
+uint8_t port_in(uint16_t a) { return memory[a]; } void port_out(uint16_t a, uint8_t v) { memory[a ^ 0x5555] = v; }",
+        at: 0x8000,
+        run: |code, _, r, memory| run_z80(code, r, memory),
+        // The registers of the interrupt and the refresh are the console's.
+        skip: &["DI", "EI", "HALT", "IM(", "LOAD_", "I = ", "R = ", "SWAP_AF"],
     });
 }
 

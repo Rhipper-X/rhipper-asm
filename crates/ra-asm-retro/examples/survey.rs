@@ -32,8 +32,8 @@ fn main() -> Result<(), String> {
     let mut roms: Vec<PathBuf> = std::fs::read_dir(folder).map_err(|e| e.to_string())?.filter_map(|e| Some(e.ok()?.path())).collect();
     roms.sort();
     println!(
-        "{:<28} {:>5} {:>6} {:>8} {:>7} {:>8} {:>5} {:>4} {:>4} {:>6}",
-        "", "speed", "same", "funcs", "code", "ran in C", "plain", "kept", "raw", "sound"
+        "{:<28} {:>5} {:>6} {:>8} {:>7} {:>8} {:>5} {:>4} {:>4} {:>6} {:>6} {:>7}",
+        "", "speed", "same", "funcs", "code", "ran in C", "plain", "kept", "raw", "sound", "played", "outside"
     );
     let queue = std::sync::Mutex::new(roms.into_iter());
     let work = || {
@@ -100,13 +100,14 @@ fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64,
         }
     }
     let speed = f64::from(ran) / 60.0 / started.elapsed().as_secs_f64().max(1e-3);
-    let loud = heard.iter().map(|s| f64::from(s[0]).powi(2)).sum::<f64>() / heard.len().max(1) as f64;
+    let level = |heard: &[[i16; 2]]| (heard.iter().map(|s| f64::from(s[0]).powi(2)).sum::<f64>() / heard.len().max(1) as f64).sqrt();
+    let loud = level(&heard);
     let _ = std::fs::write(out.join(format!("{short}.wav")), wave(&heard, rate));
     if !with_c {
-        return Ok(format!("{speed:>4.0}x {:>66.0}", loud.sqrt()));
+        return Ok(format!("{speed:>4.0}x {:>66.0}", loud));
     }
     let mut machine = (console.open)(rom.clone(), Beside { bios, save: None })?;
-    explore(&mut *machine, rom.len(), frames);
+    let played = explore(&mut *machine, rom.len(), frames);
     let _ = std::fs::write(out.join(format!("{short}-played.png")), png::encode(&machine.picture()));
     let program = machine.program();
     let outside = machine.trace().outside();
@@ -115,7 +116,7 @@ fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64,
     let s = code::decompile(&program, console.name, &folder)?;
     let (_, rebuilt, _) = code::rebuild(&folder, &(console.cpus)())?;
     Ok(format!(
-        "{speed:>4.0}x {:>6} {:>8} {:>7} {:>7.1}% {:>5} {:>4} {:>4} {:>6.0} {outside:>7}",
+        "{speed:>4.0}x {:>6} {:>8} {:>7} {:>7.1}% {:>5} {:>4} {:>4} {loud:>6.0} {:>6.0} {outside:>7}",
         if rebuilt == rom { "yes" } else { "NO" },
         s.functions,
         s.code,
@@ -123,6 +124,6 @@ fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64,
         s.plain,
         s.kept,
         s.raw,
-        loud.sqrt()
+        played
     ))
 }

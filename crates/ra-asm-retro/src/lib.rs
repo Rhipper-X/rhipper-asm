@@ -12,14 +12,19 @@
 
 pub mod a2600;
 pub mod code;
+pub mod coleco;
 pub mod gb;
 pub mod lynx;
 pub mod m6502;
 pub mod nes;
 pub mod pce;
+pub mod psg;
 pub mod sm83;
+pub mod sms;
 pub mod sound;
 pub mod trace;
+pub mod vdp;
+pub mod z80;
 
 use std::path::Path;
 
@@ -112,6 +117,30 @@ pub static CONSOLES: &[Console] = &[
         cpus: || vec![sm83::table()],
         mend: gb::mend,
     },
+    Console {
+        name: "sms",
+        title: "Master System",
+        extensions: &["sms"],
+        open: |rom, beside| Ok(Box::new(sms::Master::new(rom, beside, false)?)),
+        cpus: || vec![z80::table()],
+        mend: sms::mend,
+    },
+    Console {
+        name: "gg",
+        title: "Game Gear",
+        extensions: &["gg"],
+        open: |rom, beside| Ok(Box::new(sms::Master::new(rom, beside, true)?)),
+        cpus: || vec![z80::table()],
+        mend: sms::mend,
+    },
+    Console {
+        name: "coleco",
+        title: "ColecoVision",
+        extensions: &["col"],
+        open: |rom, beside| Ok(Box::new(coleco::Coleco::new(rom, beside)?)),
+        cpus: || vec![z80::table()],
+        mend: no_sum,
+    },
 ];
 
 /// The console a ROM is for, by its file's name.
@@ -125,8 +154,10 @@ pub fn console(name: &str) -> Option<&'static Console> {
 }
 
 /// Runs a ROM with somebody at its buttons, to see its code: the same presses every time.
-pub fn explore(machine: &mut dyn Machine, size: usize, frames: u64) {
+/// Gives how loud it was, the mean of all of it.
+pub fn explore(machine: &mut dyn Machine, size: usize, frames: u64) -> f64 {
     use ra_asm_platform::pad;
+    let (mut loud, mut heard) = (0.0, 0.0);
     machine.trace().start(size);
     let mut random = 0x2545_f491_4f6c_dd1du64;
     let mut state = pad::State::default();
@@ -154,8 +185,12 @@ pub fn explore(machine: &mut dyn Machine, size: usize, frames: u64) {
         }
         machine.hold(0, state);
         if !machine.frame() {
-            return;
+            break;
         }
-        machine.sound();
+        for sample in machine.sound().0 {
+            loud += f64::from(sample[0]).powi(2);
+            heard += 1.0;
+        }
     }
+    (loud / f64::max(heard, 1.0)).sqrt()
 }
