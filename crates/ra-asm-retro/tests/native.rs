@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ra_asm_retro::code::{Flow, Table};
-use ra_asm_retro::m6502;
+use ra_asm_retro::{m6502, sm83};
 
 /// A processor under test, with 64 KB of memory.
 struct Subject {
@@ -219,6 +219,63 @@ fn run_6502(kind: m6502::Kind, code: &[u8], r: &mut [u32], memory: &mut [u8]) {
         r[4 + i] = u32::from(core.p >> bit & 1);
     }
     r[10] = u32::from(core.pc != 0x8000 + code.len() as u16);
+}
+
+impl sm83::Bus for Flat<'_> {
+    fn read(&mut self, at: u16) -> u8 {
+        m6502::Bus::read(self, at)
+    }
+
+    fn write(&mut self, at: u16, value: u8) {
+        self.memory[usize::from(at)] = value;
+    }
+
+    fn idle(&mut self) {}
+
+    fn asked(&mut self) -> u8 {
+        0
+    }
+
+    fn take(&mut self, _: u8) {}
+}
+
+fn run_sm83(code: &[u8], r: &mut [u32], memory: &mut [u8]) {
+    let mut core = sm83::Core { a: r[0] as u8, pc: 0x8000, sp: r[7] as u16, ..sm83::Core::default() };
+    core.r = std::array::from_fn(|i| r[i + 1] as u8);
+    core.f = (0..4).fold(0, |f, i| f | (r[8 + i] as u8) << (7 - i));
+    core.step(&mut Flat { memory, code, at: 0x8000, fetched: false });
+    r[0] = u32::from(core.a);
+    (0..6).for_each(|i| r[i + 1] = u32::from(core.r[i]));
+    r[7] = u32::from(core.sp);
+    (0..4).for_each(|i| r[8 + i] = u32::from(core.f >> (7 - i) & 1));
+    r[12] = u32::from(core.pc != 0x8000 + code.len() as u16);
+}
+
+#[test]
+fn the_sm83_in_c_is_the_sm83() {
+    check(&Subject {
+        name: "SM83",
+        table: sm83::table(),
+        registers: &[
+            ("A", 8),
+            ("bc.half.high", 8),
+            ("bc.half.low", 8),
+            ("de.half.high", 8),
+            ("de.half.low", 8),
+            ("hl.half.high", 8),
+            ("hl.half.low", 8),
+            ("SP", 16),
+            ("Z", 1),
+            ("N", 1),
+            ("HC", 1),
+            ("CY", 1),
+        ],
+        flags: &["Z", "N", "HC", "CY"],
+        extra: "Pair bc, de, hl; uint8_t *byte_at(uint16_t a) { return memory + a; }",
+        at: 0x8000,
+        run: |code, _, r, memory| run_sm83(code, r, memory),
+        skip: &["DI", "EI", "HALT", "STOP"],
+    });
 }
 
 const REGISTERS_6502: &[(&str, u32)] =

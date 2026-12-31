@@ -41,7 +41,6 @@ mod reg {
     pub(super) const SCROLL_X: usize = 7;
     pub(super) const SCROLL_Y: usize = 8;
     pub(super) const SIZES: usize = 9;
-    pub(super) const SYNC_ACROSS: usize = 10;
     pub(super) const ACROSS: usize = 11;
     pub(super) const SYNC_DOWN: usize = 12;
     pub(super) const DOWN: usize = 13;

@@ -12,10 +12,12 @@
 
 pub mod a2600;
 pub mod code;
+pub mod gb;
 pub mod lynx;
 pub mod m6502;
 pub mod nes;
 pub mod pce;
+pub mod sm83;
 pub mod sound;
 pub mod trace;
 
@@ -101,6 +103,14 @@ pub static CONSOLES: &[Console] = &[
         open: |rom, beside| Ok(Box::new(lynx::Lynx::new(rom, beside)?)),
         cpus: || vec![m6502::table(m6502::Kind::Cmos)],
         mend: no_sum,
+    },
+    Console {
+        name: "gb",
+        title: "Game Boy",
+        extensions: &["gb", "gbc"],
+        open: |rom, beside| Ok(Box::new(gb::GameBoy::new(rom, beside)?)),
+        cpus: || vec![sm83::table()],
+        mend: gb::mend,
     },
 ];
 
