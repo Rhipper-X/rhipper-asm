@@ -22,8 +22,10 @@ pub mod psg;
 pub mod sm83;
 pub mod sms;
 pub mod sound;
+pub mod spc700;
 pub mod trace;
 pub mod vdp;
+pub mod w65816;
 pub mod z80;
 
 use std::path::Path;

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ra_asm_retro::code::{Flow, Table};
-use ra_asm_retro::{m6502, sm83, z80};
+use ra_asm_retro::{m6502, sm83, spc700, w65816, z80};
 
 /// A processor under test, with 64 KB of memory.
 struct Subject {
@@ -135,11 +135,12 @@ fn check(subject: &Subject) {
     for i in 0..cases.len() {
         for _ in 0..CASES {
             let seed = next(&mut random);
-            let registers: Vec<u32> = subject
+            let mut registers: Vec<u32> = subject
                 .registers
                 .iter()
                 .map(|(_, bits)| next(&mut random).rotate_left(7) & if *bits == 32 { !0 } else { (1u32 << bits) - 1 })
                 .collect();
+            settle(subject.registers, cases[i].mode, &mut registers);
             given.extend([i as u32, seed].iter().chain(&registers).flat_map(|w| w.to_le_bytes()));
             starts.push((i, seed, registers));
         }
@@ -181,6 +182,18 @@ fn check(subject: &Subject) {
     let _ = std::fs::remove_dir_all(&folder);
     println!("{}: {} statements, {} runs of each", subject.name, cases.len(), CASES);
     assert!(wrong.is_empty(), "{}: {} of {} statements are wrong: {wrong:#?}", subject.name, wrong.len(), cases.len());
+}
+
+/// The registers that a mode says: how wide the others of the 65816 are.
+fn settle(registers: &[(&str, u32)], mode: u8, values: &mut [u32]) {
+    for ((name, _), value) in registers.iter().zip(values) {
+        match *name {
+            "NARROW_A" => *value = u32::from(mode & 1),
+            "NARROW_X" => *value = u32::from(mode >> 1),
+            "x_.all" | "y_.all" if mode & 2 != 0 => *value &= 0xff,
+            _ => {}
+        }
+    }
 }
 
 /// The memory of a run, with the instruction beside it.
@@ -367,7 +380,117 @@ uint8_t port_in(uint16_t a) { return memory[a]; } void port_out(uint16_t a, uint
     });
 }
 
-const REGISTERS_6502: &[(&str, u32)] =
+/// Every bank is the same memory.
+impl w65816::Bus for Flat<'_> {
+    fn read(&mut self, at: u32) -> u8 {
+        m6502::Bus::read(self, at as u16)
+    }
+
+    fn write(&mut self, at: u32, value: u8) {
+        self.memory[usize::from(at as u16)] = value;
+    }
+
+    fn idle(&mut self) {}
+}
+
+const FLAGS_65816: [u32; 8] = [7, 6, 5, 4, 3, 2, 1, 0];
+
+fn run_65816(code: &[u8], r: &mut [u32], memory: &mut [u8]) {
+    let mut core = w65816::Core { pc: 0x8000, db: r[5] as u8, ..w65816::Core::default() };
+    [core.a, core.x, core.y, core.s, core.d] = std::array::from_fn(|i| r[i] as u16);
+    core.p = FLAGS_65816.iter().zip(&r[6..]).fold(0, |p, (bit, v)| p | (*v as u8) << bit);
+    let mut bus = Flat { memory, code, at: 0x8000, fetched: false };
+    core.step(&mut bus);
+    // The copies go back to themselves.
+    while core.pc == 0x8000 {
+        bus.fetched = false;
+        core.step(&mut bus);
+    }
+    [r[0], r[1], r[2], r[3], r[4], r[5]] = [core.a, core.x, core.y, core.s, core.d, u16::from(core.db)].map(u32::from);
+    FLAGS_65816.iter().zip(&mut r[6..]).for_each(|(bit, v)| *v = u32::from(core.p >> bit & 1));
+    r[14] = u32::from(core.pc != 0x8000 + code.len() as u16);
+}
+
+#[test]
+fn the_65816_in_c_is_the_65816() {
+    check(&Subject {
+        name: "65816",
+        table: w65816::table(),
+        registers: &[
+            ("a_.all", 16),
+            ("x_.all", 16),
+            ("y_.all", 16),
+            ("s_.all", 16),
+            ("DP", 16),
+            ("DB", 8),
+            ("N", 1),
+            ("V", 1),
+            ("NARROW_A", 1),
+            ("NARROW_X", 1),
+            ("DEC", 1),
+            ("I", 1),
+            ("Z", 1),
+            ("C", 1),
+        ],
+        flags: &["N", "V", "Z", "C"],
+        extra: "Half a_, x_, y_, s_; uint8_t PB; uint8_t *byte_at(uint32_t a) { return memory + (a & 0xffff); }",
+        at: 0x8000,
+        run: |code, _, r, memory| run_65816(code, r, memory),
+        skip: &["SWAP_CE", "WAIT", "WDM"],
+    });
+}
+
+impl spc700::Bus for Flat<'_> {
+    fn fetch(&mut self, at: u16) -> u8 {
+        z80::Bus::fetch(self, at)
+    }
+
+    fn read(&mut self, at: u16) -> u8 {
+        self.memory[usize::from(at)]
+    }
+
+    fn write(&mut self, at: u16, value: u8) {
+        self.memory[usize::from(at)] = value;
+    }
+}
+
+fn run_spc700(code: &[u8], r: &mut [u32], memory: &mut [u8]) {
+    let mut core = spc700::Core { a: r[0] as u8, x: r[1] as u8, y: r[2] as u8, sp: r[3] as u8, pc: 0x8000, ..Default::default() };
+    core.p = FLAGS_65816.iter().zip(&r[4..]).fold(0, |p, (bit, v)| p | (*v as u8) << bit);
+    core.step(&mut Flat { memory, code, at: 0x8000, fetched: false });
+    [r[0], r[1], r[2], r[3]] = [core.a, core.x, core.y, core.sp].map(u32::from);
+    FLAGS_65816.iter().zip(&mut r[4..]).for_each(|(bit, v)| *v = u32::from(core.p >> bit & 1));
+    r[12] = u32::from(core.pc != 0x8000 + code.len() as u16);
+}
+
+#[test]
+fn the_spc700_in_c_is_the_spc700() {
+    check(&Subject {
+        name: "SPC700",
+        table: spc700::table(),
+        registers: &[
+            ("ya.half.low", 8),
+            ("X", 8),
+            ("ya.half.high", 8),
+            ("SP", 8),
+            ("N", 1),
+            ("V", 1),
+            ("P", 1),
+            ("BREAK", 1),
+            ("HC", 1),
+            ("I", 1),
+            ("Z", 1),
+            ("C", 1),
+        ],
+        flags: &["N", "V", "HC", "Z", "C"],
+        extra: "Both ya; uint8_t *byte_at(uint16_t a) { return memory + a; }",
+        at: 0x8000,
+        run: |code, _, r, memory| run_spc700(code, r, memory),
+        skip: &[],
+    });
+}
+
+const REGISTERS_6502:&[(&str, u32)] =
     &[("A", 8), ("X", 8), ("Y", 8), ("S", 8), ("N", 1), ("V", 1), ("D", 1), ("I", 1), ("Z", 1), ("C", 1)];
 const EXTRA_6502: &str = "uint8_t *byte_at(uint16_t a) { return memory + a; }";
 
