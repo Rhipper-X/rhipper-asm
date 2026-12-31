@@ -31,6 +31,7 @@ mod psp_c;
 mod real_c;
 mod refine;
 mod report;
+mod retro;
 mod run;
 mod score;
 mod serve;
@@ -502,8 +503,14 @@ enum Command {
     ///
     /// Of a PlayStation 2 disc or boot ROM, or a PSP module (PRX) or a folder of them, the C of
     /// every program it has, for `rebuild`.
+    ///
+    /// Of a ROM of an 8- or 16-bit console or an older handheld, the C of all of it, for `rebuild`:
+    /// its code is found by running it for a minute.
     Decompile {
         pe: PathBuf,
+        /// The ROM in the console itself, for a cartridge that needs one.
+        #[arg(long)]
+        bios: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
         /// The entries a run found (what `--entries` of a port writes): functions nothing in the
@@ -959,6 +966,7 @@ fn command() -> anyhow::Result<()> {
     let sigs = &options.signatures;
     match options.command {
         Command::Info { pe } if ps2::rom(&pe).is_some() => ps2::info(&pe, ps2::rom(&pe).unwrap_or_default(), json),
+        Command::Info { pe } if let Some(console) = retro::rom(&pe) => retro::info(console, &pe, json),
         Command::Info { pe } if pe.is_dir() => match psp::firmware(&pe) {
             Some(firmware) => psp::info(&firmware?, json),
             None => anyhow::bail!("{} is a folder with no firmware in it", pe.display()),
@@ -1035,9 +1043,14 @@ fn command() -> anyhow::Result<()> {
             port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded, kernel_c })
         }
         Command::Decompile { pe, out, .. } if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) => ps2_c::decompile(&pe, &out),
+        Command::Decompile { pe, out, bios, .. } if let Some(console) = retro::rom(&pe) => {
+            retro::decompile(console, &pe, bios.as_deref(), &out)
+        }
         Command::Decompile { pe, out, .. } if psp_c::is(&pe) => psp_c::decompile(&pe, &out),
         Command::Rebuild { from, original, out } => {
-            if psp_c::is_c(&from) {
+            if retro::is_c(&from) {
+                retro::rebuild(&from, &original, &out)?;
+            } else if psp_c::is_c(&from) {
                 psp_c::rebuild(&from, &original, &out)?;
             } else {
                 ps2_c::rebuild(&from, &original, &out)?;
@@ -1045,7 +1058,7 @@ fn command() -> anyhow::Result<()> {
             println!("{}", out.display());
             Ok(())
         }
-        Command::Decompile { pe, out, entries } => {
+        Command::Decompile { pe, out, entries, .. } => {
             let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
             real_c::decompile(&load(&pe, sigs)?, &out, &entries)
         }
@@ -1131,6 +1144,12 @@ fn command() -> anyhow::Result<()> {
                 // Without a window there is nobody to end the run.
                 let frames = frames.or_else(|| (headless || frame_dir.is_some()).then_some(600));
                 return ps2::run(&pe, ps2::Run { disc, bios, frames, frame_dir, pads: pad });
+            }
+            if let Some(console) = retro::rom(&pe) {
+                let frames = frames.or_else(|| (headless || frame_dir.is_some() || wav.is_some()).then_some(600));
+                let options =
+                    psp::Run { frames, frame_dir: frame_dir.as_deref(), wav: wav.as_deref(), pads: &pad, files: files.as_deref() };
+                return retro::run(console, &pe, bios.as_deref(), &options);
             }
             if pe.is_dir() && psp::firmware(&pe).is_some() {
                 let frames = frames.or_else(|| (headless || frame_dir.is_some() || wav.is_some()).then_some(600));

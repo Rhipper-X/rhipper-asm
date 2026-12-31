@@ -1,0 +1,235 @@
+//! Whether the C means what the processors do: every statement there is, built by the host's
+//! compiler and run on the same registers and memory as the instruction in the interpreter.
+//! Without a `clang` there is nothing to build it with, and the test says so and passes.
+
+use std::fmt::Write;
+use std::path::PathBuf;
+use std::process::Command;
+
+use ra_asm_retro::code::{Flow, Table};
+use ra_asm_retro::m6502;
+
+/// A processor under test, with 64 KB of memory.
+struct Subject {
+    name: &'static str,
+    table: &'static Table,
+    /// The registers by their names in the C, with their bits. The flags are those of one bit that
+    /// a statement may leave alone.
+    registers: &'static [(&'static str, u32)],
+    flags: &'static [&'static str],
+    /// What the header leaves to the program, and what sets up its places.
+    extra: &'static str,
+    /// Where the instruction is.
+    at: u32,
+    run: fn(&[u8], u8, &mut [u32], &mut [u8]),
+    /// Statements that the C says otherwise or not at all, by how they start.
+    skip: &'static [&'static str],
+}
+
+const CASES: usize = 24;
+
+fn next(random: &mut u64) -> u32 {
+    *random ^= *random << 13;
+    *random ^= *random >> 7;
+    *random ^= *random << 17;
+    (*random >> 16) as u32
+}
+
+fn fill(memory: &mut [u8], seed: u32) {
+    for (i, b) in memory.iter_mut().enumerate() {
+        *b = ((i as u32).wrapping_mul(0x9e37_79b1).wrapping_add(seed) >> 13) as u8;
+    }
+}
+
+fn sum(memory: &[u8]) -> u32 {
+    memory.iter().fold(0x811c_9dc5, |h: u32, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193))
+}
+
+struct Case {
+    text: String,
+    bytes: Vec<u8>,
+    mode: u8,
+    loud: bool,
+}
+
+fn check(subject: &Subject) {
+    let isa = subject.table.isa;
+    let mut random = 0x1234_5678_9abc_def1u64;
+    let mut cases = Vec::new();
+    for (base, mode) in isa.shapes() {
+        for live in [0, 0xffff] {
+            let mut bytes = base.clone();
+            // The numbers are other ones than zero.
+            let Some(empty) = isa.read(&bytes, subject.at, mode, live) else { continue };
+            for hole in &empty.holes {
+                let value = next(&mut random);
+                let _ = [value, value & 0xffff, value & 0x7f, value & 0x7e | 2, 4, 1].iter().any(|v| {
+                    bytes.clone_from(&base);
+                    (hole.put)(*v, &mut bytes, hole.at, subject.at)
+                });
+            }
+            let Some(insn) = isa.read(&bytes, subject.at, mode, live) else { continue };
+            if matches!(insn.flow, Flow::Back | Flow::Out | Flow::Call) || insn.odd || subject.skip.iter().any(|s| insn.text.starts_with(s)) {
+                continue;
+            }
+            let text = match (&insn.cond, insn.flow) {
+                (Some(cond), Flow::Goto) => format!("if ({cond}) TAKEN = 1;"),
+                (Some(cond), _) => format!("if ({cond}) {};", insn.text),
+                (None, Flow::Goto) => continue,
+                _ => format!("{};", insn.text),
+            };
+            cases.push(Case { text, bytes: bytes[..insn.len].to_vec(), mode, loud: live != 0 });
+        }
+    }
+    let folder = std::env::temp_dir().join(format!("ra-asm-retro-native-{}-{}", subject.name, std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut c = format!("#include \"{}.h\"\n#include <stdio.h>\nstatic uint8_t memory[65536];\nstatic unsigned TAKEN;\n{}\n", isa.name(), subject.extra);
+    for (name, bits) in subject.registers {
+        let kind = match bits {
+            1 => "bool",
+            8 => "uint8_t",
+            16 => "uint16_t",
+            _ => "uint32_t",
+        };
+        // One with a place in another register is no variable of its own.
+        if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            let _ = writeln!(c, "{kind} {name};");
+        }
+    }
+    for (i, case) in cases.iter().enumerate() {
+        let _ = writeln!(c, "static void t{i}(void) {{ {} }}", case.text);
+    }
+    c.push_str("static void (*const all[])(void) = {");
+    (0..cases.len()).for_each(|i| _ = write!(c, "t{i},"));
+    c.push_str("};\nint main(int argc, char **argv) {\n  uint32_t in[64];\n  FILE *file = fopen(argv[1], \"rb\");\n");
+    let count = subject.registers.len();
+    let _ = writeln!(c, "  while (fread(in, 4, {}, file) == {}) {{", count + 2, count + 2);
+    c.push_str("    for (uint32_t i = 0; i < 65536; i++) memory[i] = (uint8_t)((i * 0x9e3779b1u + in[1]) >> 13);\n    TAKEN = 0;\n");
+    for (i, (name, bits)) in subject.registers.iter().enumerate() {
+        let _ = writeln!(c, "    {name} = in[{}]{};", i + 2, if *bits == 1 { " & 1" } else { "" });
+    }
+    c.push_str("    all[in[0]]();\n    uint32_t h = 0x811c9dc5;\n    for (uint32_t i = 0; i < 65536; i++) h = (h ^ memory[i]) * 0x01000193;\n    printf(\"%x %x\", h, TAKEN);\n");
+    for (name, _) in subject.registers {
+        let _ = writeln!(c, "    printf(\" %x\", (unsigned){name});");
+    }
+    c.push_str("    printf(\"\\n\");\n  }\n}\n");
+    let source = folder.join("all.c");
+    std::fs::write(&source, c).unwrap();
+    std::fs::write(folder.join("retro.h"), include_str!("../src/code/retro.h")).unwrap();
+    std::fs::write(folder.join(format!("{}.h", isa.name())), isa.header()).unwrap();
+    let program: PathBuf = folder.join("all.exe");
+    let built = Command::new("clang").args(["-O1", "-std=c23", "-Wno-everything", "-o"]).arg(&program).arg(&source).output();
+    let Ok(built) = built else {
+        eprintln!("there is no clang: nothing is compared");
+        return;
+    };
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr).chars().take(4000).collect::<String>());
+
+    let mut given = Vec::new();
+    let mut starts = Vec::new();
+    for i in 0..cases.len() {
+        for _ in 0..CASES {
+            let seed = next(&mut random);
+            let registers: Vec<u32> = subject
+                .registers
+                .iter()
+                .map(|(_, bits)| next(&mut random).rotate_left(7) & if *bits == 32 { !0 } else { (1u32 << bits) - 1 })
+                .collect();
+            given.extend([i as u32, seed].iter().chain(&registers).flat_map(|w| w.to_le_bytes()));
+            starts.push((i, seed, registers));
+        }
+    }
+    let input = folder.join("in");
+    std::fs::write(&input, given).unwrap();
+    let output = Command::new(&program).arg(&input).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut wrong = std::collections::BTreeMap::new();
+    let mut memory = vec![0; 0x1_0000];
+    assert_eq!(text.lines().count(), starts.len(), "the C stopped early");
+    for ((case, seed, registers), line) in starts.iter().zip(text.lines()) {
+        let case = &cases[*case];
+        let found: Vec<u32> = line.split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
+        fill(&mut memory, *seed);
+        let mut after = registers.clone();
+        after.push(0);
+        // The instruction itself is not in the memory that is compared: what it writes there would
+        // depend on where it is.
+        (subject.run)(&case.bytes, case.mode, &mut after, &mut memory);
+        let taken = after.pop().unwrap();
+        let mut say = String::new();
+        if found[0] != sum(&memory) {
+            say.push_str(" the memory");
+        }
+        if found[1] != taken {
+            say.push_str(" the jump");
+        }
+        for (i, (name, _)) in subject.registers.iter().enumerate() {
+            if (case.loud || !subject.flags.contains(name)) && found[i + 2] != after[i] {
+                let _ = write!(say, " {name}: {:x} in C, {:x} in the processor;", found[i + 2], after[i]);
+            }
+        }
+        if !say.is_empty() {
+            wrong.entry(case.text.clone()).or_insert(format!("{:02x?}: {say} from {registers:x?}", case.bytes));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    println!("{}: {} statements, {} runs of each", subject.name, cases.len(), CASES);
+    assert!(wrong.is_empty(), "{}: {} of {} statements are wrong: {wrong:#?}", subject.name, wrong.len(), cases.len());
+}
+
+/// The memory of a run, with the instruction beside it.
+struct Flat<'a> {
+    memory: &'a mut [u8],
+    code: &'a [u8],
+    at: u32,
+    fetched: bool,
+}
+
+impl m6502::Bus for Flat<'_> {
+    fn read(&mut self, at: u16) -> u8 {
+        // What the instruction reads as data is the memory even at its own address, which only
+        // the first accesses are to.
+        let away = u32::from(at).wrapping_sub(self.at) as usize;
+        if away < self.code.len() && !self.fetched {
+            self.fetched = away + 1 == self.code.len();
+            return self.code[away];
+        }
+        self.memory[usize::from(at)]
+    }
+
+    fn write(&mut self, at: u16, value: u8) {
+        self.memory[usize::from(at)] = value;
+    }
+}
+
+fn run_6502(kind: m6502::Kind, code: &[u8], r: &mut [u32], memory: &mut [u8]) {
+    let mut core = m6502::Core::new(kind);
+    [core.a, core.x, core.y, core.s] = [r[0] as u8, r[1] as u8, r[2] as u8, r[3] as u8];
+    let places = [7, 6, 3, 2, 1, 0];
+    core.p = places.iter().enumerate().fold(if kind == m6502::Kind::Huc { 0 } else { 0x20 }, |p, (i, bit)| p | (r[4 + i] as u8) << bit);
+    core.pc = 0x8000;
+    core.step(&mut Flat { memory, code, at: 0x8000, fetched: false });
+    [r[0], r[1], r[2], r[3]] = [core.a, core.x, core.y, core.s].map(u32::from);
+    for (i, bit) in places.iter().enumerate() {
+        r[4 + i] = u32::from(core.p >> bit & 1);
+    }
+    r[10] = u32::from(core.pc != 0x8000 + code.len() as u16);
+}
+
+const REGISTERS_6502: &[(&str, u32)] =
+    &[("A", 8), ("X", 8), ("Y", 8), ("S", 8), ("N", 1), ("V", 1), ("D", 1), ("I", 1), ("Z", 1), ("C", 1)];
+const EXTRA_6502: &str = "uint8_t *byte_at(uint16_t a) { return memory + a; }";
+
+#[test]
+fn the_6502_in_c_is_the_6502() {
+    check(&Subject {
+        name: "6502",
+        table: m6502::table(m6502::Kind::Nmos),
+        registers: REGISTERS_6502,
+        flags: &["N", "V", "Z", "C"],
+        extra: EXTRA_6502,
+        at: 0x8000,
+        run: |code, _, r, memory| run_6502(m6502::Kind::Nmos, code, r, memory),
+        skip: &[],
+    });
+}
