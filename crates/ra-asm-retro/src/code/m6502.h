@@ -17,6 +17,11 @@ uint8_t *byte_at(uint16_t address);
 #define ZP(address) U8(ZERO_PAGE + (uint8_t)(address))
 #define ZP16(address) ((uint16_t)(ZP(address) | ZP((address) + 1) << 8))
 
+/* The NMOS part leaves the flags of the binary result after adding decimal numbers. */
+#ifndef DECIMAL_FLAGS
+#define DECIMAL_FLAGS ((void)0)
+#endif
+
 /* The zero and sign flags of a value, and the value. */
 static inline uint8_t NZ(uint8_t v) { Z = v == 0; N = v >> 7; return v; }
 
@@ -32,6 +37,7 @@ static inline void ADC(uint8_t v) {
         if (all > 0x9f) all += 0x60;
         C = all > 0xff;
         A = (uint8_t)all;
+        DECIMAL_FLAGS;
         return;
     }
     V = (~(A ^ v) & (A ^ sum) & 0x80) != 0;
@@ -50,6 +56,7 @@ static inline void SBC(uint8_t v) {
         if (low < 0) { low -= 6; high--; }
         if (high < 0) high -= 6;
         A = (uint8_t)(high << 4 | (low & 15));
+        DECIMAL_FLAGS;
     }
 }
 
@@ -68,8 +75,15 @@ static inline uint8_t ror(uint8_t v) { bool c = C; C = v & 1; return NZ((uint8_t
 #define LSR(place) CHANGE(place, lsr)
 #define ROL(place) CHANGE(place, rol)
 #define ROR(place) CHANGE(place, ror)
-#define TRB(place) do { uint8_t *at = &(place); Z = (A & *at) == 0; *at &= (uint8_t)~A; } while (0)
-#define TSB(place) do { uint8_t *at = &(place); Z = (A & *at) == 0; *at |= A; } while (0)
+#ifdef HUC6280
+#define TEST(v) BIT(v)
+#define ALWAYS 0x10
+#else
+#define TEST(v) BIT_Z(v)
+#define ALWAYS 0x30
+#endif
+#define TRB(place) do { uint8_t *at = &(place); TEST(*at); *at &= (uint8_t)~A; } while (0)
+#define TSB(place) do { uint8_t *at = &(place); TEST(*at); *at |= A; } while (0)
 
 #define BIT_OF(place, n) ((place) >> (n) & 1)
 #define SET_BIT(place, n) ((place) |= 1 << (n))
@@ -78,7 +92,7 @@ static inline uint8_t ror(uint8_t v) { bool c = C; C = v & 1; return NZ((uint8_t
 
 static inline void PUSH(uint8_t v) { U8(ZERO_PAGE + 0x100 + S) = v; S--; }
 static inline uint8_t PULL(void) { S++; return U8(ZERO_PAGE + 0x100 + S); }
-static inline uint8_t FLAGS(void) { return (uint8_t)(N << 7 | V << 6 | 0x30 | D << 3 | I << 2 | Z << 1 | C); }
+static inline uint8_t FLAGS(void) { return (uint8_t)(N << 7 | V << 6 | ALWAYS | D << 3 | I << 2 | Z << 1 | C); }
 static inline void SET_FLAGS(uint8_t p) { N = p >> 7; V = p >> 6 & 1; D = p >> 3 & 1; I = p >> 2 & 1; Z = p >> 1 & 1; C = p & 1; }
 
 #define NOP(...) ((void)0)

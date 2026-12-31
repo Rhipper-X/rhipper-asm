@@ -13,6 +13,7 @@ pub struct Trace {
     went: HashSet<(u32, u32)>,
     /// Where the last instruction was.
     last: Option<u32>,
+    outside: HashSet<u32>,
 }
 
 const RAN: u64 = 1 << 63;
@@ -45,6 +46,16 @@ impl Trace {
     /// where the last instruction went.
     pub fn cut(&mut self) {
         self.last = None;
+    }
+
+    /// An instruction ran that is not in the ROM as it is: the program unpacked it, or made it.
+    pub fn note_outside(&mut self, address: u32) {
+        self.outside.insert(address);
+    }
+
+    /// How many such instructions there were.
+    pub fn outside(&self) -> usize {
+        self.outside.len()
     }
 
     /// Whether the byte of the ROM started an instruction.
@@ -161,6 +172,18 @@ impl Origin {
     /// A device copied a byte of the ROM.
     pub fn set(&mut self, at: usize, place: Option<usize>) {
         self.of[at] = place.map_or(NOWHERE, |p| p as u32);
+    }
+
+    /// The place in the ROM of the byte at `at`, if it was copied from there with most of what is
+    /// around it. A program that changes itself has changed some.
+    pub fn around(&self, at: usize) -> Option<usize> {
+        let place = *self.of.get(at).filter(|p| **p != NOWHERE)?;
+        let beside = |away: usize, sign: i64| {
+            let of = self.of.get((at as i64 + sign * away as i64) as usize);
+            of.is_some_and(|p| i64::from(*p) == i64::from(place) + sign * away as i64)
+        };
+        let count = (1..=6).filter(|n| beside(*n, 1)).count() + (1..=6).filter(|n| beside(*n, -1)).count();
+        (count >= 5).then_some(place as usize)
     }
 
     /// The place in the ROM of the bytes at `at`, if all of them are a copy of one piece of it.

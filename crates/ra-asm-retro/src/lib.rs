@@ -12,8 +12,10 @@
 
 pub mod a2600;
 pub mod code;
+pub mod lynx;
 pub mod m6502;
 pub mod nes;
+pub mod pce;
 pub mod sound;
 pub mod trace;
 
@@ -82,6 +84,22 @@ pub static CONSOLES: &[Console] = &[
         extensions: &["a26"],
         open: a2600::open,
         cpus: || vec![m6502::table(m6502::Kind::Nmos)],
+        mend: no_sum,
+    },
+    Console {
+        name: "pce",
+        title: "PC Engine",
+        extensions: &["pce"],
+        open: |rom, beside| Ok(Box::new(pce::Pce::new(rom, beside)?)),
+        cpus: || vec![m6502::table(m6502::Kind::Huc)],
+        mend: no_sum,
+    },
+    Console {
+        name: "lynx",
+        title: "Atari Lynx",
+        extensions: &["lnx"],
+        open: |rom, beside| Ok(Box::new(lynx::Lynx::new(rom, beside)?)),
+        cpus: || vec![m6502::table(m6502::Kind::Cmos)],
         mend: no_sum,
     },
 ];

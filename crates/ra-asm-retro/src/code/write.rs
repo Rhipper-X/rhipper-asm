@@ -71,10 +71,10 @@ fn name_places(text: String, names: &Names) -> String {
 }
 
 /// The C of a function.
-pub(super) fn function(program: &Program, code: &Code, function: &Function, names: &Names, plain: bool) -> String {
+pub(super) fn function(program: &Program, code: &Code, function: &Function, names: &Names, plain: bool, marked: bool) -> String {
     let table = program.cpus[program.regions[function.region].cpu.unwrap_or_default()];
     let mut writer =
-        Writer { table, steps: steps(program, code, function, table, names), out: String::new(), named: BTreeSet::new(), plain };
+        Writer { table, steps: steps(program, code, function, table, names, marked), out: String::new(), named: BTreeSet::new(), plain };
     let count = writer.steps.len();
     // Once to know which lines a goto names, and once more with their labels.
     loop {
@@ -109,7 +109,7 @@ pub(super) fn function(program: &Program, code: &Code, function: &Function, name
     out
 }
 
-fn steps(program: &Program, code: &Code, function: &Function, table: &Table, names: &Names) -> Vec<Step> {
+fn steps(program: &Program, code: &Code, function: &Function, table: &Table, names: &Names, marked: bool) -> Vec<Step> {
     let lines = &code.lines[function.lines.clone()];
     let index: HashMap<usize, usize> = lines.iter().enumerate().map(|(i, l)| (l.at, i)).chain([(function.end, lines.len())]).collect();
     let isa = table.isa;
@@ -136,7 +136,7 @@ fn steps(program: &Program, code: &Code, function: &Function, table: &Table, nam
         let made = table.make(set, insn.flow, insn.cond.as_deref(), &insn.text, insn.target, line.address);
         let mut step = Step { flow: insn.flow, cond: insn.cond.clone(), text: insn.text, way, address: line.address, ..Step::default() };
         match made.iter().position(|m| m.bytes == bytes(i)) {
-            Some(0) => {}
+            Some(0) if !(marked && insn.target.is_some() && made[0].which > 0) => {}
             Some(n) => {
                 let which = made[n].which;
                 step.mark = match (insn.target.is_some(), which) {

@@ -60,8 +60,10 @@ pub fn decompile(program: &Program, console: &str, out: &Path) -> Result<Summary
     let text_of = |f: &find::Function| -> (String, usize) {
         let region = &program.regions[f.region];
         let table = program.cpus[region.cpu.unwrap_or_default()];
-        for plain in [false, true] {
-            let text = write::function(program, &code, f, &names, plain);
+        // A long jump that a short one could take the place of only once it did, and all is a byte
+        // nearer, has to say that it is one: the second try says so of all of them.
+        for (plain, marked) in [(false, false), (false, true), (true, true)] {
+            let text = write::function(program, &code, f, &names, plain, marked);
             let back = read::one(&text, table, &defines).and_then(|item| place::one(table, &item, &addresses));
             match back {
                 Ok(bytes) if bytes == program.rom[f.at..f.end] => return (text, usize::from(plain)),

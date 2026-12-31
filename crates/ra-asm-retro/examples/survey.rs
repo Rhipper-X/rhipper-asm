@@ -83,7 +83,7 @@ fn sheet(files: &[PathBuf], to: &Path) {
 fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64, at: &[u64], with_c: bool) -> Result<String, String> {
     let console = console_of(path).ok_or("no console")?;
     let rom = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut machine = (console.open)(rom.clone(), Beside { bios, save: None })?;
+    let mut machine = (console.open)(rom.clone(), Beside { bios: bios.clone(), save: None })?;
     let started = Instant::now();
     let (mut ran, mut heard, mut rate) = (0, Vec::new(), 0);
     // Without buttons, for the pictures.
@@ -105,16 +105,17 @@ fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64,
     if !with_c {
         return Ok(format!("{speed:>4.0}x {:>66.0}", loud.sqrt()));
     }
-    let mut machine = (console.open)(rom.clone(), Beside { bios: None, save: None }).or_else(|_| Err("needs its BIOS twice"))?;
+    let mut machine = (console.open)(rom.clone(), Beside { bios, save: None })?;
     explore(&mut *machine, rom.len(), frames);
     let _ = std::fs::write(out.join(format!("{short}-played.png")), png::encode(&machine.picture()));
     let program = machine.program();
+    let outside = machine.trace().outside();
     let folder = out.join(format!("{short}-c"));
     let _ = std::fs::remove_dir_all(&folder);
     let s = code::decompile(&program, console.name, &folder)?;
     let (_, rebuilt, _) = code::rebuild(&folder, &(console.cpus)())?;
     Ok(format!(
-        "{speed:>4.0}x {:>6} {:>8} {:>7} {:>7.1}% {:>5} {:>4} {:>4} {:>6.0}",
+        "{speed:>4.0}x {:>6} {:>8} {:>7} {:>7.1}% {:>5} {:>4} {:>4} {:>6.0} {outside:>7}",
         if rebuilt == rom { "yes" } else { "NO" },
         s.functions,
         s.code,

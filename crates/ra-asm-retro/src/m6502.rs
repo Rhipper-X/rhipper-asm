@@ -159,6 +159,11 @@ pub fn table(kind: Kind) -> &'static Table {
     &ALL[kind as usize]
 }
 
+/// How many bytes an instruction has.
+pub fn length(kind: Kind, opcode: u8) -> usize {
+    ops(kind)[usize::from(opcode)].1.len()
+}
+
 impl C6502 {
     /// The operand as C: a number, or a place.
     fn operand(&self, insn: &mut Insn, mode: Mode, bytes: &[u8], first: usize) {
@@ -203,7 +208,11 @@ impl Isa for C6502 {
     }
 
     fn header(&self) -> &'static str {
-        include_str!("code/m6502.h")
+        match self.kind {
+            Kind::Nmos => include_str!("code/m6502.h"),
+            Kind::Cmos => concat!("#define DECIMAL_FLAGS NZ(A)\n", include_str!("code/m6502.h")),
+            Kind::Huc => concat!("#define DECIMAL_FLAGS NZ(A)\n#define ZERO_PAGE 0x2000\n#define HUC6280\n", include_str!("code/m6502.h")),
+        }
     }
 
     fn read(&self, bytes: &[u8], at: u32, _: u8, live: u16) -> Option<Insn> {
@@ -327,7 +336,7 @@ impl Isa for C6502 {
                 i.writes = u16::from(N | Z | C);
             }
             Do::BIT => {
-                i.push(if mode == Mode::imm { "BIT_Z(" } else { "BIT(" });
+                i.push(if mode == Mode::imm && self.kind == Kind::Cmos { "BIT_Z(" } else { "BIT(" });
                 operand(&mut i);
                 i.push(")");
                 i.writes = u16::from(if mode == Mode::imm && self.kind == Kind::Cmos { Z } else { N | V | Z });

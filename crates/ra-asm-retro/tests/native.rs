@@ -238,3 +238,38 @@ fn the_6502_in_c_is_the_6502() {
         skip: &[],
     });
 }
+
+#[test]
+fn the_65c02_in_c_is_the_65c02() {
+    check(&Subject {
+        name: "65C02",
+        table: m6502::table(m6502::Kind::Cmos),
+        registers: REGISTERS_6502,
+        flags: &["N", "V", "Z", "C"],
+        extra: EXTRA_6502,
+        at: 0x8000,
+        run: |code, _, r, memory| run_6502(m6502::Kind::Cmos, code, r, memory),
+        skip: &[],
+    });
+}
+
+#[test]
+fn the_huc6280_in_c_is_the_huc6280() {
+    check(&Subject {
+        name: "HuC6280",
+        table: m6502::table(m6502::Kind::Huc),
+        registers: REGISTERS_6502,
+        flags: &["N", "V", "Z", "C"],
+        // Its copies, for what of them is the processor's own.
+        extra: "uint8_t *byte_at(uint16_t a) { return memory + a; }
+bool T;
+#define BLOCK(name, f, t) void name(uint16_t from, uint16_t to, uint16_t count) { \\
+    uint16_t n = 0; do { U8(to + (t)) = U8(from + (f)); n++; } while (n != count); }
+BLOCK(COPY, n, n) BLOCK(COPY_DOWN, -n, -n) BLOCK(COPY_TO_PORT, n, 0) BLOCK(COPY_TO_PAIR, n, n & 1) BLOCK(COPY_FROM_PAIR, n & 1, n)",
+        at: 0x8000,
+        run: |code, _, r, memory| run_6502(m6502::Kind::Huc, code, r, memory),
+        // The banks, the video chip's ports and the clock are the console's, and so is the flag
+        // that has the next instruction work on memory.
+        skip: &["VDC_", "SET_BANK", "GET_BANK", "SLOW", "FAST", "T = "],
+    });
+}
