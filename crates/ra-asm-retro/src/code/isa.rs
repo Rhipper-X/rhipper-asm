@@ -176,7 +176,8 @@ pub fn contrary(isa: &dyn Isa, cond: &str) -> String {
         }
         return inner.to_owned();
     }
-    let simple = cond.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || (cond.ends_with(')') && !cond.contains(' ') && !cond.starts_with('('));
+    let simple = cond.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || (cond.ends_with(')') && !cond.contains(' ') && !cond.starts_with('('));
     if simple { format!("!{cond}") } else { format!("!({cond})") }
 }
 
@@ -241,7 +242,8 @@ pub fn key(text: &str) -> (String, Vec<(u32, usize)>) {
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
-            let between = out.bytes().last().is_some_and(word) && bytes[i..].iter().find(|b| !b.is_ascii_whitespace()).copied().is_some_and(word);
+            let between =
+                out.bytes().last().is_some_and(word) && bytes[i..].iter().find(|b| !b.is_ascii_whitespace()).copied().is_some_and(word);
             if between && !out.ends_with(' ') {
                 out.push(' ');
             }
@@ -332,7 +334,10 @@ impl Table {
         let made = self.with(&(start.clone() + &name), &of_cond, &numbers, target, at).filter(|m| !m.is_empty() || target.is_some());
         made.unwrap_or_else(|| {
             // Numbers with fewer digits than the instruction has, or decimal ones.
-            widen(text).iter().find_map(|wider| self.with(&(start.clone() + &key(wider).0), &of_cond, &numbers_of(wider), target, at)).unwrap_or_default()
+            widen(text)
+                .iter()
+                .find_map(|wider| self.with(&(start.clone() + &key(wider).0), &of_cond, &numbers_of(wider), target, at))
+                .unwrap_or_default()
         })
     }
 
@@ -361,8 +366,13 @@ impl Table {
     pub fn like(&self, set: &str, text: &str) -> Vec<String> {
         let (name, _) = key(text);
         let start: String = name.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-        let mut out: Vec<String> =
-            self.shapes.keys().filter_map(|k| k.strip_prefix(set)?.strip_prefix(':')).filter(|k| !start.is_empty() && k.starts_with(&start)).map(str::to_owned).collect();
+        let mut out: Vec<String> = self
+            .shapes
+            .keys()
+            .filter_map(|k| k.strip_prefix(set)?.strip_prefix(':'))
+            .filter(|k| !start.is_empty() && k.starts_with(&start))
+            .map(str::to_owned)
+            .collect();
         out.sort_by_key(|k| (k.len().abs_diff(name.len()), k.clone()));
         out.truncate(4);
         out

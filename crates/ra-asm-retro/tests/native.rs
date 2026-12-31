@@ -69,7 +69,8 @@ fn check(subject: &Subject) {
                 });
             }
             let Some(insn) = isa.read(&bytes, subject.at, mode, live) else { continue };
-            if matches!(insn.flow, Flow::Back | Flow::Out | Flow::Call) || insn.odd || subject.skip.iter().any(|s| insn.text.starts_with(s)) {
+            if matches!(insn.flow, Flow::Back | Flow::Out | Flow::Call) || insn.odd || subject.skip.iter().any(|s| insn.text.starts_with(s))
+            {
                 continue;
             }
             let text = match (&insn.cond, insn.flow) {
@@ -83,7 +84,11 @@ fn check(subject: &Subject) {
     }
     let folder = std::env::temp_dir().join(format!("ra-asm-retro-native-{}-{}", subject.name, std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    let mut c = format!("#include \"{}.h\"\n#include <stdio.h>\nstatic uint8_t memory[65536];\nstatic unsigned TAKEN;\n{}\n", isa.name(), subject.extra);
+    let mut c = format!(
+        "#include \"{}.h\"\n#include <stdio.h>\nstatic uint8_t memory[65536];\nstatic unsigned TAKEN;\n{}\n",
+        isa.name(),
+        subject.extra
+    );
     for (name, bits) in subject.registers {
         let kind = match bits {
             1 => "bool",

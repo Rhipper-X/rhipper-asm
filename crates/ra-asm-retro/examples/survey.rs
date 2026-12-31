@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ra_asm_platform::host::Frame;
 use ra_asm_platform::play::wave;
 use ra_asm_platform::png;
 use ra_asm_retro::{Beside, code, console_of, explore};
@@ -30,19 +31,53 @@ fn main() -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let mut roms: Vec<PathBuf> = std::fs::read_dir(folder).map_err(|e| e.to_string())?.filter_map(|e| Some(e.ok()?.path())).collect();
     roms.sort();
-    println!("{:<28} {:>5} {:>6} {:>8} {:>7} {:>8} {:>5} {:>4} {:>4} {:>6}", "", "speed", "same", "funcs", "code", "ran in C", "plain", "kept", "raw", "sound");
-    for path in roms {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        if !name.to_lowercase().contains(&only.to_lowercase()) || console_of(&path).is_none() {
-            continue;
+    println!(
+        "{:<28} {:>5} {:>6} {:>8} {:>7} {:>8} {:>5} {:>4} {:>4} {:>6}",
+        "", "speed", "same", "funcs", "code", "ran in C", "plain", "kept", "raw", "sound"
+    );
+    let queue = std::sync::Mutex::new(roms.into_iter());
+    let work = || {
+        while let Some(path) = { queue.lock().ok().and_then(|mut q| q.next()) } {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if !name.to_lowercase().contains(&only.to_lowercase()) || console_of(&path).is_none() {
+                continue;
+            }
+            let short: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
+            match one(&path, &short, out, bios.clone(), frames, &at, with_c) {
+                Ok(line) => println!("{short:<28} {line}"),
+                Err(error) => println!("{short:<28} {error}"),
+            }
         }
-        let short: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
-        match one(&path, &short, out, bios.clone(), frames, &at, with_c) {
-            Ok(line) => println!("{short:<28} {line}"),
-            Err(error) => println!("{short:<28} {error}"),
-        }
+    };
+    // Not on every processor: the machine has others to work for.
+    std::thread::scope(|scope| (0..6).for_each(|_| _ = scope.spawn(work)));
+    for at in at.iter().map(u64::to_string).chain(["played".to_owned()]) {
+        let ending = format!("-{at}.png");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(out).map_err(|e| e.to_string())?.filter_map(|e| Some(e.ok()?.path())).collect();
+        files.retain(|f| f.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&ending)));
+        files.sort();
+        sheet(&files, &out.join(format!("sheet-{at}.PNG")));
     }
     Ok(())
+}
+
+/// All the pictures on one, at half their size if they are many.
+fn sheet(files: &[PathBuf], to: &Path) {
+    let pictures: Vec<Frame> = files.iter().filter_map(|f| png::decode(&std::fs::read(f).ok()?)).collect();
+    let half = if pictures.len() > 6 { 2 } else { 1 };
+    let columns = pictures.len().min(if half == 2 { 8 } else { 3 }).max(1) as u32;
+    let size = |of: fn(&Frame) -> u32| pictures.iter().map(of).max().unwrap_or(0) / half + 4;
+    let (w, h) = (size(|p| p.width), size(|p| p.height));
+    let mut all = Frame::new(w * columns, h * (pictures.len() as u32).div_ceil(columns));
+    for (i, p) in pictures.iter().enumerate() {
+        let (left, top) = (i as u32 % columns * w, i as u32 / columns * h);
+        for y in 0..p.height / half {
+            for x in 0..p.width / half {
+                all.pixels[((top + y) * all.width + left + x) as usize] = p.pixels[(y * half * p.width + x * half) as usize];
+            }
+        }
+    }
+    let _ = std::fs::write(to, png::encode(&all));
 }
 
 fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64, at: &[u64], with_c: bool) -> Result<String, String> {

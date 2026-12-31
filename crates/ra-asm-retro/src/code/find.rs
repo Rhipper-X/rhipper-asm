@@ -222,7 +222,9 @@ impl Program {
             }
         }
         for i in 0..lines.len() {
-            let after = i == 0 || lines[i - 1].at + lines[i - 1].insn.len != lines[i].at || self.region(lines[i - 1].at) != self.region(lines[i].at);
+            let after = i == 0
+                || lines[i - 1].at + lines[i - 1].insn.len != lines[i].at
+                || self.region(lines[i - 1].at) != self.region(lines[i].at);
             starts[i] |= after;
         }
         loop {

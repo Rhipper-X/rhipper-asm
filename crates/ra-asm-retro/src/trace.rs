@@ -1,7 +1,7 @@
 //! What a run of a ROM in its machine says of its code: which bytes were instructions, at what
 //! addresses, and where the jumps went that the bytes alone do not tell.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use crate::code::{Flow, Program, Region, Seen};
 
@@ -11,10 +11,8 @@ pub struct Trace {
     /// For each byte of the ROM the address and the mode it was run at, and that it was.
     ran: Vec<u64>,
     went: HashSet<(u32, u32)>,
-    /// Where the last instruction was, and the place that follows if it is not a jump.
+    /// Where the last instruction was.
     last: Option<u32>,
-    /// The instructions that ran outside the ROM: the address and the bytes there, with the mode.
-    pub outside: HashMap<(u32, [u8; 8]), u8>,
 }
 
 const RAN: u64 = 1 << 63;
@@ -23,7 +21,6 @@ impl Trace {
     pub fn start(&mut self, size: usize) {
         self.ran = vec![0; size];
         self.went.clear();
-        self.outside.clear();
         self.last = None;
     }
 
@@ -44,16 +41,8 @@ impl Trace {
         self.last = Some(place);
     }
 
-    /// An instruction outside the ROM is about to run.
-    pub fn note_outside(&mut self, address: u32, bytes: [u8; 8], mode: u8) {
-        self.last = None;
-        // A program that is written over and over would fill the memory.
-        if self.outside.len() < 1 << 18 {
-            self.outside.insert((address, bytes), mode);
-        }
-    }
-
-    /// An interrupt was taken: what runs next is not where the last instruction went.
+    /// An interrupt was taken, or something that is not from the ROM runs: what runs next is not
+    /// where the last instruction went.
     pub fn cut(&mut self) {
         self.last = None;
     }
@@ -72,84 +61,31 @@ impl Trace {
         votes.into_iter().max_by_key(|(_, n)| *n).map(|(base, _)| base)
     }
 
-    /// Finds the instructions that ran outside the ROM in it: programs that are copied before they
-    /// run. Gives the parts of the ROM with the address of their first byte.
-    pub fn copied(&self, rom: &[u8], least: usize) -> Vec<(usize, usize, u32)> {
-        // The bytes at each address that something ran at, as far as they are known, in runs.
-        let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut notes: Vec<(u32, [u8; 8])> = self.outside.keys().copied().collect();
-        notes.sort_unstable();
-        let mut open: Vec<(u32, Vec<u8>)> = Vec::new();
-        for (address, bytes) in notes {
-            // On at the end of a run that has the same bytes where the two overlap.
-            open.retain(|(start, run)| {
-                let more = address <= start + run.len() as u32;
-                if !more {
-                    runs.push((*start, run.clone()));
-                }
-                more
-            });
-            let fits = open.iter_mut().find(|(start, run)| {
-                let from = (address - *start) as usize;
-                let both = run.len().saturating_sub(from).min(8);
-                run[from.min(run.len())..].iter().take(both).eq(bytes.iter().take(both))
-            });
-            match fits {
-                Some((start, run)) => {
-                    let have = run.len() - (address - *start) as usize;
-                    run.extend(bytes.iter().skip(have));
-                }
-                None => open.push((address, bytes.to_vec())),
+    /// The parts of the ROM that ran at one distance from their places: where each starts, and the
+    /// address of its first byte. A program that is copied before it runs is one, or several.
+    pub fn pieces(&self) -> Vec<(usize, u32)> {
+        let mut runs: Vec<(usize, u32, usize)> = Vec::new();
+        for (place, slot) in self.ran.iter().enumerate().filter(|(_, s)| **s & RAN != 0) {
+            let away = (*slot as u32).wrapping_sub(place as u32);
+            match runs.last_mut() {
+                Some((_, last, count)) if *last == away => *count += 1,
+                _ => runs.push((place, away, 1)),
             }
         }
-        runs.extend(open);
-        let mut index: HashMap<[u8; 6], Vec<u32>> = HashMap::new();
-        for (i, window) in rom.windows(6).enumerate() {
-            let window: [u8; 6] = window.try_into().unwrap_or_default();
-            if window.iter().any(|b| *b != window[0]) {
-                let all = index.entry(window).or_default();
-                if all.len() < 64 {
-                    all.push(i as u32);
-                }
-            }
-        }
-        // Votes for how far from its place in the ROM something ran, by the bytes that agree.
-        let mut found: Vec<(usize, usize, u32)> = Vec::new();
-        for (address, run) in &runs {
-            let mut at = 0;
-            while at + 6 <= run.len() {
-                let key: [u8; 6] = run[at..at + 6].try_into().unwrap_or_default();
-                let best = index
-                    .get(&key)
-                    .into_iter()
-                    .flatten()
-                    .map(|place| {
-                        let place = *place as usize;
-                        (run[at..].iter().zip(&rom[place..]).take_while(|(a, b)| a == b).count(), place)
-                    })
-                    .max_by_key(|(len, _)| *len);
-                match best.filter(|(len, _)| *len >= least) {
-                    Some((len, place)) => {
-                        found.push((place, len, address + at as u32));
-                        at += len;
-                    }
-                    None => at += 1,
-                }
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-        found
+        // A few instructions that also ran somewhere else make no part.
+        runs.retain(|(.., count)| *count >= 6);
+        runs.dedup_by_key(|(_, away, _)| *away);
+        runs.into_iter().map(|(place, away, _)| (place, away.wrapping_add(place as u32))).collect()
     }
 
-    /// What was seen, for a program whose regions are settled. `extra` are instructions that ran
-    /// outside the ROM and are known to be at a place in it, with their modes.
-    pub fn seen(&self, program: &Program, extra: &[(usize, u8)]) -> Seen {
+    /// What was seen, for a program whose regions are settled.
+    pub fn seen(&self, program: &Program) -> Seen {
         let mut seen = Seen::default();
         for (place, slot) in self.ran.iter().enumerate().filter(|(_, s)| **s & RAN != 0) {
-            seen.ran.insert(place, (*slot >> 32) as u8 & 0x7f);
+            if program.regions[program.region(place)].cpu.is_some() {
+                seen.ran.insert(place, (*slot >> 32) as u8 & 0x7f);
+            }
         }
-        seen.ran.extend(extra.iter().copied());
         let read = |place: usize| {
             let region = &program.regions[program.region(place)];
             let table = program.cpus[region.cpu?];
@@ -159,7 +95,7 @@ impl Trace {
         // The places calls come back to.
         let after: HashSet<usize> =
             seen.ran.keys().filter_map(|at| read(*at).filter(|(_, i)| i.flow == Flow::Call).map(|(_, i)| at + i.len)).collect();
-        let mut went: BTreeMap<usize, std::collections::BTreeSet<usize>> = BTreeMap::new();
+        let mut went: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for (from, to) in &self.went {
             let (from, to) = (*from as usize, *to as usize);
             let Some((region, insn)) = read(from) else { continue };
@@ -183,18 +119,110 @@ impl Trace {
     }
 }
 
+const NOWHERE: u32 = u32::MAX;
+
+/// Where in the ROM each byte of a memory was copied from, so that a program that runs in it is
+/// known for what it is. A byte that is written is the one that was just read, if it is the same.
+#[derive(Debug, Clone, Default)]
+pub struct Origin {
+    of: Vec<u32>,
+    read: VecDeque<(u8, u32)>,
+}
+
+impl Origin {
+    pub fn new(size: usize) -> Self {
+        Self { of: vec![NOWHERE; size], read: VecDeque::new() }
+    }
+
+    /// The program read a byte that is at `place` of the ROM.
+    pub fn read(&mut self, place: usize, value: u8) {
+        if self.read.len() == 64 {
+            self.read.pop_front();
+        }
+        self.read.push_back((value, place as u32));
+    }
+
+    /// The program read a byte of the memory, which may itself be a copy.
+    pub fn read_copy(&mut self, at: usize, value: u8) {
+        if self.of[at] != NOWHERE {
+            self.read(self.of[at] as usize, value);
+        }
+    }
+
+    /// The program wrote a byte of the memory.
+    pub fn write(&mut self, at: usize, value: u8) {
+        let found = self.read.iter().position(|(v, _)| *v == value);
+        self.of[at] = found.map_or(NOWHERE, |i| self.read[i].1);
+        if let Some(i) = found {
+            self.read.drain(..=i);
+        }
+    }
+
+    /// A device copied a byte of the ROM.
+    pub fn set(&mut self, at: usize, place: Option<usize>) {
+        self.of[at] = place.map_or(NOWHERE, |p| p as u32);
+    }
+
+    /// The place in the ROM of the bytes at `at`, if all of them are a copy of one piece of it.
+    pub fn place(&self, at: usize, len: usize) -> Option<usize> {
+        let first = *self.of.get(at).filter(|p| **p != NOWHERE)?;
+        self.of.get(at..at + len)?.iter().enumerate().all(|(i, p)| *p == first + i as u32).then_some(first as usize)
+    }
+}
+
+/// The regions of a ROM whose programs run where they are copied to, by what a run saw. What lies
+/// between two of them belongs to the first.
+pub fn regions(pieces: &[(usize, u32)], size: usize, name: &str) -> Vec<Region> {
+    let mut out: Vec<Region> = Vec::new();
+    let mut start = 0;
+    let data = |at: usize, len: usize| Region { name: format!("{name}_{at:x}"), at, len, base: at as u32, cpu: None, always: false };
+    if pieces.is_empty() {
+        return vec![data(0, size)];
+    }
+    // Code before the first instruction that ran is hardly ever far from it.
+    let first = pieces[0].0.saturating_sub(0x100).max(pieces[0].0.saturating_sub(pieces[0].1 as usize));
+    if first > 0 {
+        out.push(data(0, first));
+        start = first;
+    }
+    for (i, (place, base)) in pieces.iter().enumerate() {
+        let end = pieces.get(i + 1).map_or(size, |next| next.0);
+        let at = if i == 0 { start } else { *place };
+        let base = base.wrapping_sub((place - at) as u32);
+        out.push(Region { name: format!("{name}_{at:x}"), at, len: end - at, base, cpu: Some(0), always: false });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_copied_program_is_found() {
-        let rom: Vec<u8> = (0..200u32).map(|i| (i * i % 251) as u8).collect();
+    fn a_copy_is_known_for_what_it_is() {
+        let rom = [1u8, 2, 3, 4, 5, 6];
+        let mut origin = Origin::new(16);
+        // One at a time, then four read before four written.
+        origin.read(0, rom[0]);
+        origin.write(8, rom[0]);
+        (1..5).for_each(|i| origin.read(i, rom[i]));
+        (1..5).for_each(|i| origin.write(8 + i, rom[i]));
+        assert_eq!((origin.place(8, 5), origin.place(8, 6)), (Some(0), None));
+        origin.read_copy(9, 2);
+        origin.write(0, 2);
+        origin.write(10, 9);
+        assert_eq!((origin.place(0, 1), origin.place(10, 1)), (Some(1), None), "a copy of a copy, and what is no copy");
+    }
+
+    #[test]
+    fn pieces_are_told_by_their_distance() {
         let mut trace = Trace::default();
-        trace.start(rom.len());
-        for i in 0..5usize {
-            trace.note_outside(0xc000 + i as u32 * 4, rom[40 + i * 4..48 + i * 4].try_into().unwrap(), 0);
-        }
-        assert_eq!(trace.copied(&rom, 16), [(40, 24, 0xc000)]);
+        trace.start(0x100);
+        (0..10).for_each(|i| trace.note(0x20 + i, 0x4000 + i as u32, 0));
+        (0..10).for_each(|i| trace.note(0x80 + i, 0x200 + i as u32, 0));
+        assert_eq!(trace.pieces(), [(0x20, 0x4000), (0x80, 0x200)]);
+        let regions = regions(&trace.pieces(), 0x100, "cart");
+        let told: Vec<_> = regions.iter().map(|r| (r.at, r.len, r.base)).collect();
+        assert_eq!(told, [(0, 0x80, 0x3fe0), (0x80, 0x80, 0x200)]);
     }
 }

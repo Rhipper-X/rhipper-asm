@@ -10,6 +10,7 @@
 // level goes through a float on every line.
 #![allow(clippy::precedence, clippy::match_same_arms, clippy::cast_precision_loss, clippy::many_single_char_names)]
 
+pub mod a2600;
 pub mod code;
 pub mod m6502;
 pub mod nes;
@@ -66,14 +67,24 @@ pub struct Console {
 fn no_sum(_: &mut [u8]) {}
 
 /// The consoles there are.
-pub static CONSOLES: &[Console] = &[Console {
-    name: "nes",
-    title: "NES",
-    extensions: &["nes"],
-    open: |rom, beside| Ok(Box::new(nes::Nes::new(rom, beside)?)),
-    cpus: || vec![m6502::table(m6502::Kind::Nmos)],
-    mend: no_sum,
-}];
+pub static CONSOLES: &[Console] = &[
+    Console {
+        name: "nes",
+        title: "NES",
+        extensions: &["nes"],
+        open: |rom, beside| Ok(Box::new(nes::Nes::new(rom, beside)?)),
+        cpus: || vec![m6502::table(m6502::Kind::Nmos)],
+        mend: no_sum,
+    },
+    Console {
+        name: "a2600",
+        title: "Atari 2600",
+        extensions: &["a26"],
+        open: a2600::open,
+        cpus: || vec![m6502::table(m6502::Kind::Nmos)],
+        mend: no_sum,
+    },
+];
 
 /// The console a ROM is for, by its file's name.
 pub fn console_of(path: &Path) -> Option<&'static Console> {

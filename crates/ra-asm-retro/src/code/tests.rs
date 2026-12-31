@@ -80,7 +80,8 @@ fn what_is_built_is_found_again() {
 fn change(out: &Path, rom: &[u8]) {
     let path = out.join("all.c");
     let text = std::fs::read_to_string(&path).unwrap();
-    let longer = text.replace("    U8(0x10)++;\n", "    U8(0x10)++;\n    extra();\n") + "\nvoid extra(void)\n{\n    U8(0x11) = A;\n    return;\n}\n";
+    let longer =
+        text.replace("    U8(0x10)++;\n", "    U8(0x10)++;\n    extra();\n") + "\nvoid extra(void)\n{\n    U8(0x11) = A;\n    return;\n}\n";
     std::fs::write(&path, longer).unwrap();
     let (_, new, report) = rebuild(out, &[table(Kind::Nmos)]).unwrap();
     assert_eq!(report.moved.len(), 1);

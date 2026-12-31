@@ -40,7 +40,11 @@ pub struct Op {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
-    Code { set: String, ops: Vec<Op>, labels: usize },
+    Code {
+        set: String,
+        ops: Vec<Op>,
+        labels: usize,
+    },
     Data(Vec<u8>),
     /// Room for what does not fit where it was.
     Free(u8),

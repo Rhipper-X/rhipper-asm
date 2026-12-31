@@ -82,7 +82,8 @@ pub fn decompile(program: &Program, console: &str, out: &Path) -> Result<Summary
     let threads = std::thread::available_parallelism().map_or(4, usize::from).min(8);
     let chunk = code.functions.len().div_ceil(threads).max(1);
     let texts: Vec<(String, usize)> = std::thread::scope(|scope| {
-        let parts: Vec<_> = code.functions.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(text_of).collect::<Vec<_>>())).collect();
+        let parts: Vec<_> =
+            code.functions.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(text_of).collect::<Vec<_>>())).collect();
         parts.into_iter().flat_map(|p| p.join().expect("a function is written")).collect()
     });
 

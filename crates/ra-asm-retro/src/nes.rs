@@ -1264,9 +1264,15 @@ impl Machine for Nes {
             }
         }
         seeds.dedup_by_key(|s| s.at);
-        let mut program =
-            Program { cpus: vec![table(Kind::Nmos)], rom: self.rom.clone(), regions, seeds, seen: crate::code::Seen::default(), names: NAMES };
-        program.seen = self.trace.seen(&program, &[]);
+        let mut program = Program {
+            cpus: vec![table(Kind::Nmos)],
+            rom: self.rom.clone(),
+            regions,
+            seeds,
+            seen: crate::code::Seen::default(),
+            names: NAMES,
+        };
+        program.seen = self.trace.seen(&program);
         program
     }
 }

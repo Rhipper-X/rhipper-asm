@@ -276,8 +276,10 @@ impl Isa for C6502 {
             }
             i.writes = nz | u16::from(C);
         };
-        let register = |name: &'static str| move |i: &mut Insn| {
-            i.push(name);
+        let register = |name: &'static str| {
+            move |i: &mut Insn| {
+                i.push(name);
+            }
         };
         let branch = |i: &mut Insn, cond: &str, flag: u8, first: usize| {
             i.flow = Flow::Goto;

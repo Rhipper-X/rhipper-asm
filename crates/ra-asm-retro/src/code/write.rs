@@ -73,7 +73,8 @@ fn name_places(text: String, names: &Names) -> String {
 /// The C of a function.
 pub(super) fn function(program: &Program, code: &Code, function: &Function, names: &Names, plain: bool) -> String {
     let table = program.cpus[program.regions[function.region].cpu.unwrap_or_default()];
-    let mut writer = Writer { table, steps: steps(program, code, function, table, names), out: String::new(), named: BTreeSet::new(), plain };
+    let mut writer =
+        Writer { table, steps: steps(program, code, function, table, names), out: String::new(), named: BTreeSet::new(), plain };
     let count = writer.steps.len();
     // Once to know which lines a goto names, and once more with their labels.
     loop {
@@ -295,7 +296,9 @@ impl Writer<'_> {
             // A jump over what follows, at the end of the block, is the start of an else.
             let over = to.checked_sub(1).filter(|j| *j > i).map(|j| (j, self.steps[j].clone()));
             match over {
-                Some((jump, Step { flow: Flow::Goto, cond: None, way: Some(Way::Line(past)), mark: far, .. })) if past > to && past <= hi => {
+                Some((jump, Step { flow: Flow::Goto, cond: None, way: Some(Way::Line(past)), mark: far, .. }))
+                    if past > to && past <= hi =>
+                {
                     self.block(i + 1, jump, depth + 1, around, None);
                     self.label(jump, depth + 1);
                     self.line(depth, &format!("}} {far}else {{"));

@@ -250,18 +250,17 @@ pub fn build(source: &Source, cpus: &[&'static Table]) -> Result<(Vec<u8>, Repor
                             put(address, &bytes);
                             return Ok(());
                         }
-                        let nowhere = || (item.line, format!("it grew from {room} bytes to {}, and there is no free room for it", bytes.len()));
+                        let nowhere =
+                            || (item.line, format!("it grew from {room} bytes to {}, and there is no free room for it", bytes.len()));
                         // Away from its place its end is a jump, and its jumps may be longer.
                         let away = assemble(table, set, ops, *labels, address, &names, Stay::Away)?;
                         let to = take(&mut rooms[i], away.len() + 8, table.isa.align()).ok_or_else(nowhere)?;
                         let moved = assemble(table, set, ops, *labels, to, &names, Stay::Away)?;
                         put(to, &moved);
                         let jump = table.make(set, Flow::Goto, None, "", Some(to), address);
-                        let mut jump = jump
-                            .into_iter()
-                            .map(|m| m.bytes)
-                            .find(|b| b.len() <= room)
-                            .ok_or_else(|| (item.line, format!("it grew, and its {room} bytes have no room for a jump to its new place")))?;
+                        let mut jump = jump.into_iter().map(|m| m.bytes).find(|b| b.len() <= room).ok_or_else(|| {
+                            (item.line, format!("it grew, and its {room} bytes have no room for a jump to its new place"))
+                        })?;
                         fill(table, set, &mut jump, room);
                         put(address, &jump);
                         report.moved.push((item.name.clone(), to));
