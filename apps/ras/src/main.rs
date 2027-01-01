@@ -26,6 +26,7 @@ mod preflight;
 mod project;
 mod ps2;
 mod ps2_c;
+mod ps3;
 mod psp;
 mod psp_c;
 mod real_c;
@@ -417,6 +418,19 @@ enum Command {
         #[arg(long)]
         program: PathBuf,
         /// The image to write, a `.bin`.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Writes the files of a PlayStation 3's update package into a folder: its entries, the members
+    /// of its archives, and what its sealed system packages hold, opened with the owner's keys.
+    Unpack {
+        /// The update package, a `.PUP`.
+        package: PathBuf,
+        /// The folder of the owner's keys, files named `KIND-key-NAME` and `KIND-iv-NAME`; without
+        /// it, the folder `RAS_PS3_KEYS` names. No key is part of this program.
+        #[arg(long, env = "RAS_PS3_KEYS")]
+        keys: PathBuf,
+        /// The folder to write.
         #[arg(long)]
         out: PathBuf,
     },
@@ -959,6 +973,7 @@ fn command() -> anyhow::Result<()> {
     let sigs = &options.signatures;
     match options.command {
         Command::Info { pe } if ps2::rom(&pe).is_some() => ps2::info(&pe, ps2::rom(&pe).unwrap_or_default(), json),
+        Command::Info { pe } if ps3::package(&pe).is_some() => ps3::info(&pe, &ps3::package(&pe).unwrap_or_default(), json),
         Command::Info { pe } if pe.is_dir() => match psp::firmware(&pe) {
             Some(firmware) => psp::info(&firmware?, json),
             None => anyhow::bail!("{} is a folder with no firmware in it", pe.display()),
@@ -1066,6 +1081,7 @@ fn command() -> anyhow::Result<()> {
             println!("{}", export::export(&options)?.display());
             Ok(())
         }
+        Command::Unpack { package, keys, out } => ps3::unpack(&package, &keys, &out),
         Command::Disc { disc, program, out } => {
             println!("{}", disc_with::write(&disc, &program, &out)?.display());
             Ok(())

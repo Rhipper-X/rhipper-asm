@@ -2207,6 +2207,7 @@ name = "ra-asm-format"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "thiserror 2.0.21",
 ]
 
