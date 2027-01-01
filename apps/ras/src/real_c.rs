@@ -1404,6 +1404,15 @@ impl Builder<'_> {
         if let Some(signature) = signature.as_ref().filter(|_| takes.is_none() && !singles.is_empty()) {
             target = Some(Value::Const((signature.at as u32).cast_signed()));
         }
+        // One that takes any number has its singles right after the words it names: what comes
+        // after those is any number of words, and C would make doubles of singles there.
+        let named = signature.as_ref().filter(|_| variadic && self.abi.allegrex).map(|s| s.params);
+        if let Some(named) = named {
+            while arguments.len() < named {
+                arguments.push((Type::I32, Operand::Local(self.intrinsic(block, "ANY", &[], "any"))));
+            }
+        }
+        let mut given = Vec::new();
         for value in singles {
             let operand = match value {
                 Some(value) => self.real(block, value),
@@ -1413,8 +1422,11 @@ impl Builder<'_> {
                     Operand::Local(self.emit(block, any, "any").expect("it has a result"))
                 }
             };
-            arguments.push((Type::Float, operand));
+            given.push((Type::Float, operand));
         }
+        let named = named.map(|named| named + given.len());
+        let after = named.map_or(arguments.len(), |named| named - given.len());
+        arguments.splice(after..after, given);
         let number = match &signature {
             Some(_) => self.names.numbers.get(&callee).map_or(u32::MAX, |&n| n as u32),
             None if self.abi.allegrex => POINTER | (self.address.unwrap_or(0) as u32 & 0x0fff_ffff),
@@ -1431,7 +1443,7 @@ impl Builder<'_> {
         };
         let mut fn_ty = FnType::new(ret, arguments.iter().map(|(ty, _)| ty.clone()).collect());
         if variadic {
-            fn_ty.params.truncate(signature.as_ref().map_or(0, |s| s.params));
+            fn_ty.params.truncate(named.unwrap_or_else(|| signature.as_ref().map_or(0, |s| s.params)));
             fn_ty.varargs = true;
         }
         let callee = match target {
