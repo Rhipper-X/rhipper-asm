@@ -983,6 +983,9 @@ fn lift_on(
     if image.platform() == Some("n64") {
         state::declare_n64(&mut module);
     }
+    if image.own_words {
+        state::declare_allegrex_words(&mut module);
+    }
     state::define_runtime_globals(&mut module, options.x87);
     let functions = || images.iter().flat_map(|(_, a)| a.functions.values());
     let runtime: BTreeMap<u64, String> = functions()

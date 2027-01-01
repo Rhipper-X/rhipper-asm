@@ -81,6 +81,15 @@ pub(crate) struct Bios {
     names: BTreeMap<u64, String>,
     /// The bytes of each part, by the physical address of its first.
     bytes: Vec<(u64, Vec<u8>)>,
+    /// How its functions pass their arguments.
+    pub(crate) abi: crate::real_c::Abi,
+    /// The physical addresses of a module's places for the functions of others, each with the
+    /// number of arguments it takes, words and singles, if that is known.
+    pub(crate) stubs: HashMap<u64, Option<(usize, usize)>>,
+    /// The physical addresses of the functions a module has for others.
+    pub(crate) exports: HashSet<u64>,
+    /// What the file says `gp` is.
+    gp: Option<u32>,
 }
 
 /// Where an address lies whichever segment reaches it.
@@ -109,7 +118,47 @@ impl Bios {
             names.entry(at).or_insert(name);
         }
         bytes.push((0x1fc0_0000, rom.to_vec()));
-        Ok(Self { parts, names, bytes })
+        Ok(Self { parts, names, bytes, abi: crate::real_c::O32, stubs: HashMap::new(), exports: HashSet::new(), gp: None })
+    }
+
+    /// The same of a PSP module, whose exports and imports have names.
+    pub(crate) fn of_module(image: &ra_asm_pe::Image, takes: &HashMap<String, (usize, usize)>) -> Self {
+        let mut names = BTreeMap::new();
+        let mut had = HashSet::new();
+        let exports = image.elf.as_ref().and_then(|elf| elf.prx.as_ref()).into_iter().flat_map(|prx| &prx.exports);
+        for (library, function) in exports.flat_map(|library| library.functions.iter().map(move |f| (library, f))) {
+            let name = ra_asm_pe::elf::psp_nid_name(&library.name, function.nid);
+            let name = name.map_or_else(|| format!("{}_{:08X}", library.name, function.nid), str::to_owned);
+            names.entry(physical(function.address)).or_insert(name);
+            had.insert(physical(function.address));
+        }
+        // A function whose address the module has, in a table or for a call to hand on, is called by
+        // others too: a driver's, which the kernel calls by its table.
+        let word = |at: u64| image.read(at, 4).ok().map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
+        for r in image.elf.as_ref().and_then(|elf| elf.prx.as_ref()).into_iter().flat_map(|prx| &prx.relocations) {
+            use ra_asm_format::elf::{LowHalf, reloc};
+            let named = match (r.kind, r.low) {
+                (reloc::MIPS_32, _) => word(r.place),
+                (reloc::MIPS_HI16, Some(low)) => {
+                    let low = match low {
+                        LowHalf::At(place) => word(place).map(|has| has as i16),
+                        LowHalf::Value(low) => Some(low),
+                    };
+                    word(r.place).zip(low).map(|(high, low)| (high << 16).wrapping_add_signed(i32::from(low)))
+                }
+                _ => None,
+            };
+            had.extend(named.map(|at| physical(u64::from(at))));
+        }
+        let takes = |name: &Option<String>| name.as_ref().and_then(|name| takes.get(name)).copied();
+        let stubs = image.imports.iter().map(|import| (physical(import.iat_va), takes(&import.name))).collect();
+        for import in &image.imports {
+            if let Some(name) = &import.name {
+                names.insert(physical(import.iat_va), name.clone());
+            }
+        }
+        let gp = image.global_pointer.map(|gp| gp as u32);
+        Self { names, stubs, exports: had, gp, abi: crate::real_c::EABI, ..Self::of_program(image) }
     }
 
     /// The same of a program a console loads: one source, and no names but those of the BIOS calls
@@ -117,12 +166,23 @@ impl Bios {
     pub(crate) fn of_program(image: &ra_asm_pe::Image) -> Self {
         let start = physical(image.image_base());
         let bytes = image.mapped().to_vec();
-        Self { parts: vec![("program.c", start..start + bytes.len() as u64)], names: BTreeMap::new(), bytes: vec![(start, bytes)] }
+        Self {
+            parts: vec![("program.c", start..start + bytes.len() as u64)],
+            names: BTreeMap::new(),
+            bytes: vec![(start, bytes)],
+            abi: crate::real_c::O32,
+            stubs: HashMap::new(),
+            exports: HashSet::new(),
+            gp: None,
+        }
     }
 
     /// What a program's start gives `gp`, its small data's place: the first constant its code
     /// builds in it. A ROM's programs have none of their own.
     pub(crate) fn gp(&self) -> Option<u32> {
+        if self.gp.is_some() {
+            return self.gp;
+        }
         let bytes = &self.bytes.first().filter(|_| self.header() == "program.h")?.1;
         let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
         words.windows(4).find_map(|w| {

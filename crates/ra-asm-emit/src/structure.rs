@@ -320,6 +320,9 @@ struct Walk<'a> {
     /// The uses of each value of `f`, counted once: the walk reads `f` and never changes it, and
     /// counting them at every condition block took 20 s of a 4932-block function.
     uses: HashMap<ra_asm_ir::ValueId, usize>,
+    /// How many blocks may still be walked before a join an arm skips is no longer tried both
+    /// ways: the trial walks all that follows, and one inside another doubles that each time.
+    trials: usize,
 }
 
 /// Structures `f`.
@@ -333,6 +336,7 @@ pub fn structure(f: &Function, g: &Graph) -> Structured {
         tails: Vec::new(),
         skipped: HashSet::new(),
         uses: f.use_counts(),
+        trials: 20_000 + 16 * f.blocks.len(),
     };
     let entry = f.blocks[0].id;
     let body = w.run(entry, None);
@@ -644,6 +648,7 @@ impl Walk<'_> {
     /// [`Self::run_block_and_after`] onto the end of `out`.
     fn run_block_and_after_into(&mut self, out: &mut Vec<Stmt>, cur: BlockId, stop: Option<BlockId>) {
         self.emitted.insert(cur);
+        self.trials = self.trials.saturating_sub(1);
         out.push(Stmt::Block(cur));
         let block = self.f.block(cur).expect("the block exists");
         match &block.terminator {
@@ -675,7 +680,7 @@ impl Walk<'_> {
                 // join instead, the skipping edge leaves it, and it is written once, after it
                 // (core-static's `items_check`, where a guard in one arm goes past the block the
                 // arms share). A walk that copies it stays as it is: C has no goto there either.
-                let skipped = self.skipped_join(last, [then, els], join, stop);
+                let skipped = if self.trials == 0 { None } else { self.skipped_join(last, [then, els], join, stop) };
                 let saved = skipped.map(|_| (self.emitted.clone(), self.labels.clone()));
                 if let Some(p) = skipped {
                     let mut plain = Vec::new();

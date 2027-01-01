@@ -428,13 +428,20 @@ impl Window {
         unsafe { GetAsyncKeyState(key).cast_unsigned() & 0x8000 != 0 }
     }
 
-    fn keyboard(&self) -> u16 {
+    /// Whether the keys are the program's: its window is in front, and no key with Alt is held, which
+    /// is the window's.
+    fn listens(&self) -> bool {
         // SAFETY: the call names the window in front.
-        if unsafe { GetForegroundWindow() } != self.window {
-            return 0;
-        }
-        // A key with Alt is the window's.
-        if Self::key(0x12) {
+        unsafe { GetForegroundWindow() == self.window && !Self::key(0x12) }
+    }
+
+    /// Whether the key of a number of the system's is held, for one no controller has a button for.
+    pub fn holds(&self, key: i32) -> bool {
+        self.listens() && Self::key(key)
+    }
+
+    fn keyboard(&self) -> u16 {
+        if !self.listens() {
             return 0;
         }
         const KEYS: [(i32, u16); 14] = [

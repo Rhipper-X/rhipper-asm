@@ -27,7 +27,7 @@ param(
 $ErrorActionPreference = 'Continue'
 if (-not $Repo) { $Repo = $PSScriptRoot }
 # -File passes "a,b" as one string, so split and validate here.
-$groups = 'host','windows','cpu','java','wsl','ps1','ps2','psp','n64','dc','xbox','x360','gc','msp430'
+$groups = 'host','windows','cpu','java','wsl','ps1','ps2','psp','n64','dc','xbox','x360','gc','retro','msp430'
 if ($Only) {
     $Only = @($Only -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $unknown = @($Only | Where-Object { $groups -notcontains $_ })
@@ -312,7 +312,7 @@ function Test-FixtureVersion([string]$Sdk, [string]$Have) { ($Have -replace '^\d
 # What the probe found out for the repairs: the missing packages, whether consoles.sh is set up, and
 # per SDK whether it is there and which version console-sdk.sh recorded.
 $wslState = $null
-$wslGroups = 'wsl','ps1','ps2','psp','n64','dc','x360','gc','msp430'
+$wslGroups = 'wsl','ps1','ps2','psp','n64','dc','x360','gc','retro','msp430'
 if (-not $Only -or ($Only | Where-Object { $wslGroups -contains $_ })) {
     Section "WSL ($Distro) + console SDKs"
     $distros = @()
@@ -334,6 +334,7 @@ fi
 : "${PSN00BSDK:=/opt/psn00bsdk}" "${PS2DEV:=/usr/local/ps2dev}" "${PSPDEV:=$HOME/pspdev}"
 : "${PS2SDK:=$PS2DEV/ps2sdk}" "${N64_INST:=/opt/libdragon}"
 : "${KOS_BASE:=/opt/toolchains/dc/kos}" "${KOS_CC_BASE:=/opt/toolchains/dc/sh-elf}"
+: "${RETRODEV:=$HOME/retrodev}"
 r() { printf '%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5"; }
 tool() { # group name fix [severity]
   if p=$(command -v "$2"); then r "$1" "$2" OK "$p" ""; else r "$1" "$2" "${4:-FAIL}" "not found" "$3"; fi; }
@@ -357,6 +358,7 @@ sdk psp "$PSPDEV/bin/psp-gcc" "$PSPDEV/bin/psp-config"
 sdk n64 "$N64_INST/bin/mips64-elf-gcc" "$N64_INST/include/n64.mk"
 sdk dc "$KOS_CC_BASE/bin/sh-elf-gcc" "$KOS_BASE/environ.sh" "$KOS_BASE/lib/dreamcast/libkallisti.a"
 sdk x360 /usr/local/xenon/bin/xenon-gcc /usr/local/xenon/usr/lib/libxenon.a /opt/libxenon
+sdk retro "$RETRODEV/bin/cc65" "$RETRODEV/bin/sdcc" "$RETRODEV/bin/arm-none-eabi-gcc" "$RETRODEV/bin/m68k-linux-gnu-gcc-13"
 
 apt="sudo apt-get install -y"
 if want wsl; then
@@ -422,6 +424,12 @@ file x360 "libxenon source" /opt/libxenon "Clone the matching libxenon source to
 fi
 
 if want gc; then for t in clang qemu-ppc-static qemu-ppc64-static python3; do tool gc "$t" "$apt clang qemu-user-static python3"; done; fi
+if want retro; then
+file retro "cc65 (6502, 65816)" "$RETRODEV/bin/cc65" "the 'retro' repair"
+file retro "sdcc (Z80, SM83)" "$RETRODEV/bin/sdcc" "the 'retro' repair"
+file retro "arm-none-eabi-gcc" "$RETRODEV/bin/arm-none-eabi-gcc" "the 'retro' repair"
+file retro "m68k gcc" "$RETRODEV/bin/m68k-linux-gnu-gcc-13" "the 'retro' repair"
+fi
 if want msp430; then for t in clang ld.lld llvm-objdump; do tool msp430 "$t" "$apt clang lld llvm"; done; fi
 r probe end OK "" ""
 '@
@@ -504,6 +512,10 @@ function Get-Github([string]$Path) {
     Invoke-RestMethod "https://api.github.com/repos/$Path" -UserAgent 'check-env' -TimeoutSec 15 -ErrorAction Stop
 }
 function Get-SdkRelease([string]$Sdk, [string]$Pin) {
+    # Not a release: packages of the distro, as console-sdk.sh lists them. The number goes up with that list.
+    if ($Sdk -eq 'retro') {
+        return @{ Url = '-'; Sha = '-'; Ref = '-'; Version = 'ubuntu-24.04-1'; How = 'Ubuntu packages, about 90 MB, unpacked into the home folder' }
+    }
     $repo, $tag, $file = switch ($Sdk) {
         ps1 { 'Lameguy64/PSn00bSDK', 'latest', 'PSn00bSDK-*-Linux.zip' }
         ps2 { 'ps2dev/ps2dev', 'latest', 'ps2dev-ubuntu-latest.tar.gz' }
@@ -607,7 +619,7 @@ if (-not $Offline -and ((Want 'host') -or (Want 'windows') -or (Want 'java'))) {
 
 # WSL: the packages first, then the paths, then the SDKs that need both.
 if ($wslState) {
-    $sdks = [ordered]@{ ps1 = 'PlayStation: PSn00bSDK'; ps2 = 'PlayStation 2: ps2dev'; psp = 'PSP: pspdev'; n64 = 'Nintendo 64: libdragon'; dc = 'Dreamcast: KallistiOS'; x360 = 'Xbox 360: libxenon' }
+    $sdks = [ordered]@{ ps1 = 'PlayStation: PSn00bSDK'; ps2 = 'PlayStation 2: ps2dev'; psp = 'PSP: pspdev'; n64 = 'Nintendo 64: libdragon'; dc = 'Dreamcast: KallistiOS'; x360 = 'Xbox 360: libxenon'; retro = '8/16-bit consoles and handhelds: cc65, SDCC, ARM and 68000 GCC' }
     $needs = @()
     if ($wslState.packages.Value) {
         $a = @($wslState.packages.Value -split '\s+')
@@ -635,7 +647,7 @@ if ($wslState) {
             if (-not $old) { $old = 'unknown version' }
             $a = @($g, $new.Version, $new.Url, $new.Sha, $new.Ref)
             # These go to folders of root, or (dc, x360) make theirs under one the first time.
-            $sudo = $missing -and $g -ne 'psp' -or $g -in 'ps1','ps2','n64'
+            $sudo = $missing -and $g -notin 'psp','retro' -or $g -in 'ps1','ps2','n64'
             if ($missing) {
                 $how = if ($g -eq 'x360') { "$($new.How), compiles GCC: slow" } else { $new.How }
                 Write-Host "  $g  not installed, $(if ($pinned) { 'the fixtures use' } else { 'newest is' }) $($new.Version)"

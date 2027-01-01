@@ -1306,6 +1306,38 @@ impl Lifter<'_, '_> {
         true
     }
 
+    /// The same of the Allegrex: coprocessor 0, the interrupt switch, the debugger's registers, the
+    /// caches, `sync` and `break`.
+    fn system_word(&mut self, block: BlockId, w: Word) -> bool {
+        let rt = w.rt();
+        let name = match (w.op(), w.rs(), w.funct()) {
+            // sync, break.
+            (0, _, 13 | 15) => "run",
+            // mfc0, cfc0; mtc0, ctc0; eret.
+            (16, 0 | 2, _) => "out",
+            (16, 4 | 6, _) => "in",
+            (16, 16, _) => "run",
+            // mfic, mfdr; mtic, mtdr; halt, dret.
+            (28, 0, 0x24 | 0x3d) => "out",
+            (28, 0, 0x26) | (28, 4, 0x3d) => "in",
+            (28, 0, 0 | 0x3e) => "run",
+            (47, ..) => "at",
+            _ => return false,
+        };
+        let mut args = vec![(Type::I32, Operand::Int(i128::from(w.0)))];
+        match name {
+            "in" => args.push((Type::I32, self.reg32(block, rt).into())),
+            "at" => args.push((Type::I32, self.address(block, w).into())),
+            _ => {}
+        }
+        let ty = crate::state::allegrex_word_type(name).expect("a word's function");
+        let got = self.m.b.call(block, ty, Callee::Direct(format!("{}{name}", crate::state::ALLEGREX_WORD)), args, "word");
+        if let Some(got) = got {
+            self.set32(block, rt, got);
+        }
+        true
+    }
+
     /// A trap where `cond` holds; the lift goes on in the block where it does not.
     fn trap_if(&mut self, block: BlockId, cond: ValueId, ip: u64, code: u64) -> BlockId {
         let bad = self.m.b.block(&format!("trap_{ip:x}"));
@@ -1434,6 +1466,9 @@ impl Lifter<'_, '_> {
                 let v = self.reg(block, rt, &ty);
                 self.m.store_part(block, ty, v, addr);
             }
+            return block;
+        }
+        if self.allegrex && self.image.own_words && self.system_word(block, w) {
             return block;
         }
         match w.op() {
@@ -1976,6 +2011,9 @@ impl Lifter<'_, '_> {
                         let part = self.m.b.cast(block, Cast::Trunc, Type::I32, v, narrow.clone(), "part");
                         self.m.b.cast(block, Cast::SExt, narrow, part, Type::I32, "sext")
                     }
+                    0x14 if self.image.own_words => {
+                        self.m.intrinsic(block, "llvm.bitreverse.i32", Type::I32, vec![(Type::I32, v.into())], "bitrev")
+                    }
                     // bitrev: the bits of each byte swapped in pairs, nibbles' pairs and nibbles,
                     // then the bytes.
                     0x14 => {
@@ -2049,7 +2087,7 @@ impl Lifter<'_, '_> {
         // unpredictable: the lift stops rather than pick one. The R5900 traps on neither, and its
         // programs ask about zero themselves; the C of one is a division, and on the console it is
         // the processor's own again.
-        let plain = self.r5900 && self.interpreted.is_none();
+        let plain = (self.r5900 && self.interpreted.is_none()) || self.image.own_words;
         let mut block = block;
         if !plain {
             let zero = self.m.b.icmp(block, ICond::Eq, ty.clone(), b, 0i64, "zero");
@@ -2621,6 +2659,14 @@ impl Lifter<'_, '_> {
                     _ => self.m.b.bin(block, BinOp::Xor, ity, a, sign, "neg"),
                 };
                 self.set_fpr(block, fd, double, r);
+            }
+            12..=15 | 36 if self.allegrex && self.image.own_words && !double => {
+                let a = self.freg(block, fs, false);
+                let ty = crate::state::allegrex_word_type("float").expect("a word's function");
+                let args = vec![(Type::I32, Operand::Int(i128::from(w.0))), (Type::Float, a.into())];
+                let name = format!("{}float", crate::state::ALLEGREX_WORD);
+                let r = self.m.b.call(block, ty, Callee::Direct(name), args, "word").expect("it has a result");
+                self.set_fpr(block, fd, false, r);
             }
             // round, trunc, ceil, floor to a long (8..=11) or a word; cvt.w and cvt.l round to nearest.
             8..=15 | 36 | 37 => {

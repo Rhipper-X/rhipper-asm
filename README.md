@@ -57,7 +57,7 @@ programs also build and run as ports.
 |---|---|:-:|:-:|:-:|:-:|:-:|:-:|
 | PlayStation | MIPS R3000A | ● | ● | ● | ◐ | ● | ● |
 | PlayStation 2 | MIPS R5900 | ● | ● | ● | ◐ | ◐ | ◐ |
-| PSP | MIPS Allegrex | ● | ● | ● | ○ | ◐ | ○ |
+| PSP | MIPS Allegrex | ● | ● | ● | ● | ● | ○ |
 | Nintendo 64 | MIPS VR4300 | ● | ● | ● | ○ | ◐ | ○ |
 | Windows | x86, x86-64 | ● | ● | ● | ● | ● | ○ |
 | Windows on ARM | ARM64 | ● | ● | ● | ◐ | ○ | – |
@@ -69,7 +69,7 @@ programs also build and run as ports.
 | macOS | x86-64, ARM64 | ● | ● | ● | ◐ | ○ | – |
 | Dreamcast | SH-4 | ● | ● | ● | ◐ | ◐ | ○ |
 | Saturn, 32X | SH-2 | ○ | ○ | ◐ | ◐ | ○ | ○ |
-| Game Boy Advance | ARM7 | ◐ | ● | ● | ◐ | ○ | ○ |
+| Game Boy Advance | ARM7 | ● | ● | ● | ● | ● | ◐ |
 | Nintendo DS | ARM9, ARM7 | ◐ | ● | ● | ○ | ○ | ○ |
 | Nintendo 3DS | ARM11 | ◐ | ● | ● | ○ | ○ | ○ |
 | Nintendo Switch | ARM64 | ◐ | ● | ● | ◐ | ○ | ○ |
@@ -79,13 +79,22 @@ programs also build and run as ports.
 | RISC-V | RV32, RV64 | ◐ | ● | ● | ◐ | ○ | – |
 | Microcontrollers | Cortex-M | ● | ● | ● | ◐ | ◐ | – |
 | Microcontrollers | MSP430, AVR, Xtensa | ○ | ◐ | ◐ | ◐ | ○ | – |
-| Mega Drive, Amiga, Macintosh, arcade | 68000 | ○ | ○ | ○ | ○ | ○ | ○ |
-| NES, SNES, Game Boy, Master System | 8- and 16-bit | ○ | ○ | ○ | ○ | ○ | ○ |
+| Mega Drive | 68000, Z80 | ● | ● | – | ● | ● | ◐ |
+| Amiga, Macintosh, arcade | 68000 | ○ | ○ | ○ | ○ | ○ | ○ |
+| Super Nintendo | 65816, SPC700 | ● | ● | – | ● | ● | ◐ |
+| NES, Atari 2600, Lynx, PC Engine | 6502 and its kin | ● | ● | – | ● | ● | ◐ |
+| Game Boy, Game Boy Color | SM83 | ● | ● | – | ● | ● | ◐ |
+| Master System, Game Gear, ColecoVision | Z80 | ● | ● | – | ● | ● | ◐ |
 | DOS | x86, real mode | ○ | ○ | ○ | ○ | ○ | – |
 
 *Load* is reading the file format, *Lift* is translation to IR, *Source* is C output, *Runtime* is
 the platform a program runs against, and *Retail* is commercial software running. The levels come
 from the [coverage page](https://rhipper-x.github.io/rhipper-asm/), which explains each one.
+
+**The 8- and 16-bit consoles and the Game Boy Advance** have a path of their own, without the IR:
+a ROM runs in the console's machine, `ras decompile` writes it as C in which a statement is an
+instruction, and `ras rebuild` makes the ROM of that C again, byte for byte when nothing was
+changed. [docs/platform.md](docs/platform.md) says what was measured and what does not work.
 
 **Java** bytecode has a pipeline of its own, which runs small programs from class files of several
 Java releases.

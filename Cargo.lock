@@ -2351,6 +2351,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ra-asm-retro"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-platform",
+]
+
+[[package]]
 name = "ra-asm-riscv"
 version = "0.2.0"
 dependencies = [
@@ -2447,6 +2454,7 @@ dependencies = [
  "ra-asm-platform",
  "ra-asm-port",
  "ra-asm-ppc",
+ "ra-asm-retro",
  "ra-asm-riscv",
  "ra-asm-sh",
  "ra-asm-testing",

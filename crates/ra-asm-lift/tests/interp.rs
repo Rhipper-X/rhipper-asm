@@ -584,10 +584,18 @@ fn ps2_hello_runs_interpreted() {
     assert_eq!(outcome.exit, 0, "ps2 hello: main's result (stop: {:?})", outcome.stop);
 }
 
+/// Every instruction of a PSP user program lifts but those of its C library's interrupt switch,
+/// which only the kernel may run: the console's own processor refuses them to a user program.
+fn assert_only_the_interrupt_switch_traps(name: &str, coverage: &ra_asm_lift::Coverage) {
+    let traps: std::collections::BTreeMap<_, _> = coverage.uncovered.iter().map(|u| (u.mnemonic.as_str(), u.count)).collect();
+    assert_eq!(traps, [("mfic", 1), ("mtic", 2)].into(), "{name}: unsupported instructions: {:?}", coverage.uncovered);
+    assert_eq!(coverage.functions.len(), 2, "{name}: functions that trap: {:?}", coverage.functions);
+}
+
 /// The pspdev hello, an Allegrex PRX: every function of the module, its C library with it, lifts
-/// with no trap, and run from its `module_start` at the machine level over the mapped module it
-/// prints, through `sceIoWrite`, the console output its source writes, then ends in
-/// `sceKernelExitGame` with 0.
+/// with no trap but the interrupt switch's, and run from its `module_start` at the machine level
+/// over the mapped module it prints, through `sceIoWrite`, the console output its source writes,
+/// then ends in `sceKernelExitGame` with 0.
 #[test]
 fn psp_hello_runs_interpreted() {
     let path = root().join("testdata/psp/hello.prx");
@@ -598,9 +606,7 @@ fn psp_hello_runs_interpreted() {
     let analysis = ra_asm_analysis::analyze(&image);
     let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
     let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
-    let coverage = ra_asm_lift::coverage(&analysis, &lifted);
-    assert_eq!(coverage.traps(), 0, "psp hello: unsupported instructions: {:?}", coverage.uncovered);
-    assert!(coverage.functions.is_empty(), "psp hello: the module's own code traps: {:?}", coverage.functions);
+    assert_only_the_interrupt_switch_traps("psp hello", &ra_asm_lift::coverage(&analysis, &lifted));
     let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
     let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
 
@@ -625,7 +631,7 @@ fn psp_draw_shows_its_frame_buffer_and_reads_the_pad() {
     let analysis = ra_asm_analysis::analyze(&image);
     let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
     let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
-    assert_eq!(ra_asm_lift::coverage(&analysis, &lifted).traps(), 0, "psp draw: unsupported instructions");
+    assert_only_the_interrupt_switch_traps("psp draw", &ra_asm_lift::coverage(&analysis, &lifted));
     let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
     let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
     lifted.entry = image.entry_point();

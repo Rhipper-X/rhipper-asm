@@ -162,6 +162,39 @@ callbacks a program registers to be told to exit, and the cache calls. The threa
 semaphores, the mutexes and the memory blocks stay the interpreter's (`run/host.rs`), which
 sends a function it does not answer itself here. `testdata/psp/draw.prx` is the fixture.
 
+The console's own firmware loads too: `ras info FOLDER` takes a flash's
+folder of decrypted modules (`kd`, `vsh`), of any revision, and `ra_asm_pe::psp_firmware` reads
+its version and what each model starts for the menu, a game, the updater or a classic, puts every
+module at its address and binds their imports. An updater keeps the modules encrypted; decrypting
+them is another program's work.
+
+`psp::machine` is the whole console, interpreted, for the firmware itself: revisions 1.50, 5.00 and
+6.61 start from their own flash and reach the main menu, with the graphics engine, the buttons, the
+sound the kernel mixes, the flash, the battery's memory and a memory stick that is read and written.
+`ras run FOLDER` starts one in a window, or with `--frames` without one; `--files DIR` keeps the
+flash and the stick there between runs; of the flash only the settings are taken from there, and the
+system is always the folder's. Modules made anew are larger, and a system that needs more than the
+console's own first partition gets the room the last two partitions can do without: the firmware
+reads the sizes from the disk, while how much of the chip is the disk it has from the console's
+model. Only what does not fit so gets the chip of twice the size that later models have, half of
+which the later firmware never reads on this model. The example `psp_boot`
+runs one for a developer: it stops at addresses, watches words and tells what the kernel prints. The
+media processor's program and the disc drive are not there.
+
+The way back is `ras decompile FOLDER` and `ras rebuild C FOLDER`, of a firmware's modules or of one
+module, a program's too (`apps/ras/src/psp_c.rs`). A module runs wherever it is loaded, so its C is
+made of it at two addresses, and what differs between the two texts is an address in the module,
+`AT(offset)`; one of the two is in the kernel's half of memory, so that an address with its segment
+cleared is told from the address. The
+functions are ordinary C with the console's calling convention: words in `a0` to `t3`, singles in
+`f12` to `f19`, a result in `v0`, `v0` and `v1`, or `f0`. The console's own compiler (`psp-gcc`)
+builds them; each goes where the original's was if it fits and in front of the module otherwise, and
+the module's relocations are written anew, in the plain or the packed form the file has. A function's
+address stays the original's, since the kernel knows a system call by it. A thread the original gives
+hardly any stack gets more (`RA_STACK`), as a compiler's frames may be larger. What C has no word for
+stays machine code, and `functions.txt` says why. There is no native program of a whole PSP, so
+`ras export` has nothing to make of a firmware.
+
 **Dreamcast (`dreamcast`).** Holly: the three interrupt status registers and the masks of the
 three levels; the Maple bus, whose command table is run from RAM (a controller in each port the
 host has a pad in answers what it is and its condition, nothing else answers); the PowerVR's
@@ -170,6 +203,88 @@ the four depths, the two fields by turns when interlaced, with the blank's two i
 beam's status; the clock. The SH-4's own: the three timers on the peripheral clock, and the
 serial port with its FIFO, which is the console's text. A render a program starts ends at once
 with its interrupts.
+
+## The 8- and 16-bit consoles and the older handhelds
+
+These are in a crate of their own, `ra-asm-retro`, and do not go through the IR. A ROM is run in
+the console's machine for a minute (with a window, or without one and buttons pressed at random),
+and what ran is the code; from there the jumps and calls that can be followed are. `ras decompile`
+writes that code as C in which every statement is one instruction (`A = U8(0x10);`,
+`r0 = r1 + (r2 << 0x02);`, `if (Z) goto L_8123;`) with the loops and conditions found over it, and
+the rest of the ROM as data. `ras rebuild` reads the C back with the same table of the processor
+that wrote it, so the unchanged C gives the ROM byte for byte and needs no compiler. A changed
+function that still fits stays where it was; one that grew goes to free room of its bank or
+region, with a jump where it started. The checksum in the header is worked out again.
+
+A header (`<processor>.h`) gives each statement a meaning in C, and a test builds every statement
+of every processor with the host's `clang` and compares it with the interpreter on the same
+registers and memory, 24 times each. The C of a whole ROM is not yet built for a host: it is what
+the ROM is rebuilt from, and what is read and changed.
+
+`ras info`, `ras run` (in a window with picture, sound and a pad, or `--headless`), `ras decompile`
+and `ras rebuild` take a ROM by its file's extension. What a cartridge keeps is `<name>.sav` in the
+folder of `--files`.
+
+| Console | Files | Processor | What is there |
+|---|---|---|---|
+| NES (`nes`) | `.nes` | 6502 | the picture chip by the dot, five voices, bank chips 0, 1, 2, 3, 4, 7, 9, 11, 34, 66 and 71 |
+| Atari 2600 (`a2600`) | `.a26` | 6507 | the TIA by the colour clock, the RIOT, cartridges of 2 to 32 KB with the usual bank switches and the one chip with data fetchers |
+| Atari Lynx (`lynx`) | `.lnx` | 65C02 | Suzy's sprites and arithmetic, Mikey's timers, sound and display; the console's ROM beside it (`--bios`) or a loader of our own |
+| PC Engine (`pce`) | `.pce` | HuC6280 | the tiled plane and sprites, six voices, the timer |
+| Game Boy, Color (`gb`) | `.gb`, `.gbc` | SM83 | the picture by the dot, four voices, bank chips 1, 2, 3 (with its clock) and 5 |
+| Master System, Game Gear (`sms`, `gg`) | `.sms`, `.gg` | Z80 | Sega's picture chip in its fourth mode, the SN76489, the usual bank registers |
+| ColecoVision (`coleco`) | `.col` | Z80 | the TMS9918, the SN76489; needs the console's ROM (`--bios`) |
+| Super Nintendo (`snes`) | `.sfc`, `.smc` | 65816, SPC700 | the picture's eight modes, the sound unit with its own processor, the copy channels, the SuperFX |
+| Mega Drive (`md`) | `.md`, `.gen` | 68000, Z80 | the picture chip, the YM2612 and the SN76489, the pad with three buttons |
+| Game Boy Advance (`gba`) | `.gba` | ARM7TDMI | the six picture modes with sprites, windows and blending, timers, copiers, the six voices, the three kinds of cartridge memory; the console's ROM beside it (`--bios`) or our own answers to its calls |
+
+What was measured, on the ROMs the author has (none is in the repository): how many rebuild to the
+same bytes from the unchanged C, and how much of the code a run executed is in a C function.
+
+| Console | ROMs | Same bytes | Run code in C |
+|---|---|---|---|
+| NES | 1 | 1 | 100% |
+| Atari 2600 | 44 | 44 | 99.9 to 100% |
+| Atari Lynx | 15 | 15 | 100% |
+| PC Engine | 3 | 3 | 100% |
+| Game Boy and Color | 5 | 5 | 100% |
+| Master System | 4 (the console's own ROMs) | 4 | 100% |
+| ColecoVision | 2 | 2 | 100% |
+| Super Nintendo | 3 | 3 | 100% |
+| Mega Drive | 3 | 3 | 100% |
+| Game Boy Advance | 2 | 2 | 100% |
+
+The second measure is a change: a number that a function loads is made another one in the C, the
+ROM is built of it, and the built ROM is run to see whether its picture differs and it still
+plays. That showed on 1 of 1 for the NES, 38 of 44 for the Atari 2600 (the other six were not
+measured), 15 of 15 for the Lynx, 3 of 3 for the PC Engine, 5 of 5 for the Game Boy and its Color,
+2 of 2 for the ColecoVision, 4 of 4 for the Master System's own ROMs, 3 of 3 for the Super
+Nintendo, 3 of 3 for the Mega Drive and 2 of 2 for the Game Boy Advance. A change may take half a
+minute of play to reach the screen: three of these showed only when 1800 frames were run.
+
+"Run code" is what a minute of play with random buttons reached, which is a part of a game: what
+nothing ran and no jump leads to stays data in the C, and is still rebuilt as it was.
+
+What does not work, or was not tried:
+
+- Bank chips other than those named, and cartridges with a processor of their own other than the
+  SuperFX. The SuperFX's own programs stay data.
+- The Super Nintendo's picture modes of 512 dots are drawn at 256.
+- The Master System: the mode of 224 lines, the FM sound unit, other mappers. No game of the
+  Master System or the Game Gear was at hand; only the console's own ROMs were run.
+- The Mega Drive: the pad with six buttons, cartridges that keep their scores in a serial chip,
+  the second interlace mode; the FM chip is simplified. A few loose encodings stay `RAW(..)`.
+- The Game Boy Advance: the cable, the clock and the sensors some cartridges have, the mosaic, and
+  the limit on sprites a line has time for. A THUMB function that grows by more than its branches
+  reach (2 KB) cannot be placed. Without the console's ROM its less common calls (the arc tangent,
+  the Huffman and filter unpackers, the sound driver's own) are not answered.
+- The Lynx: a changed cartridge runs in this machine and would not start on the console, whose
+  loader checks a signature. Nothing here gets around that.
+- The Atari 2600: most cartridges have no free byte, so a function can change and not grow.
+- The HuC6280's T flag is known only where it is set by its own instruction.
+- Code that a program unpacks into memory is not found; code it copies there as it is, is.
+- Sound was measured as not silent and not listened to through.
+- Nothing was tried on a real console.
 
 ## Carriers
 
@@ -405,7 +520,7 @@ without its link-time optimization, for an interpreter at speed that links in se
   through `rdpq` shows what it cleared its buffer to. The processor's timer interrupt (`Count`
   against `Compare`) is not raised, the cartridge has no save memory, and the 64DD is absent.
   A program that puts no jump at the general vector takes no interrupt.
-- PSP: the graphics engine runs no display list (`sceGeListEnQueue` stops the run, so `sceGu`
+- PSP: for a program run without a firmware, the graphics engine runs no display list (`sceGeListEnQueue` stops the run, so `sceGu`
   programs do), the media engine and the files beside the standard output are not there, and a
   callback is never called. A function's arguments past the fourth (`t0` and up) do not reach
   the runtime.

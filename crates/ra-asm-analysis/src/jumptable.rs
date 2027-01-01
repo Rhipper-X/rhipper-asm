@@ -456,6 +456,8 @@ enum Write<'a> {
 const GP: u16 = 28;
 /// The MIPS stack pointer, `$sp`.
 const SP: u16 = 29;
+/// The MIPS frame pointer, `$fp` or `$s8`, of a function that moves `$sp` as it runs.
+const FP: u16 = 30;
 
 fn mips_write(instrs: &[Instr], until: usize, reg: Register) -> Write<'_> {
     for (n, i) in instrs[..until].iter().enumerate().rev() {
@@ -490,6 +492,7 @@ fn mips_constant(image: &Image, function: &[&[Instr]], blocks: &[&[Instr]], unti
     let (block, before) = blocks.split_first()?;
     let (at, i) = match mips_write(block, until, reg) {
         Write::At(at, i) => (at, i),
+        Write::Clobbered if mips_saved(image, reg) => return mips_hoisted(image, function, reg),
         Write::Clobbered => return None,
         // `$gp` holds the start routine's value everywhere: code that computes its own from `$t9`
         // arrives at the same one.
@@ -509,7 +512,9 @@ fn mips_constant(image: &Image, function: &[&[Instr]], blocks: &[&[Instr]], unti
             let source = mips_constant(image, function, blocks, at, *source)?;
             Some(if i.mnemonic == "ori" { source | mask(*value as u64) } else { mask(source.wrapping_add(*value as u64)) })
         }
-        ("lw", Some(Operand::Mem(slot)), _) if slot.base.is_some_and(|b| b.full == SP) => mips_spilled(image, function, slot.disp),
+        ("lw", Some(Operand::Mem(slot)), _) if slot.base.is_some_and(|b| matches!(b.full, SP | FP)) => {
+            mips_spilled(image, function, slot.base?.full, slot.disp)
+        }
         ("lw", Some(Operand::Mem(slot)), _) if slot.base.is_some_and(|b| b.full == GP) => {
             let slot = mask(mips_constant(image, function, blocks, at, slot.base?)?.wrapping_add(slot.disp as u64));
             // Only the GOT holds a constant: small data reached the same way is a variable.
@@ -522,14 +527,19 @@ fn mips_constant(image: &Image, function: &[&[Instr]], blocks: &[&[Instr]], unti
     }
 }
 
+/// Whether a call leaves `reg` as it was: `$s0` to `$s7` and `$s8`, in the programs of the consoles
+/// this is relied on for.
+fn mips_saved(image: &Image, reg: Register) -> bool {
+    matches!(image.platform(), Some("ps2" | "psp")) && matches!(reg.full, 16..=23 | FP)
+}
+
 /// The constant a MIPS register holds through the whole `function`, when every block that writes
 /// it leaves the same one in it and no call comes after the last of those writes: a jump table's
 /// address the compiler formed once ahead of a loop (`vsnprintf` keeps it in `$t9` across the
 /// format loop), which the blocks that lead into the jump, the loop's own, never write.
 fn mips_hoisted(image: &Image, function: &[&[Instr]], reg: Register) -> Option<u64> {
-    // A PlayStation 2 program's `$s0` to `$s7` and `$s8` keep what they hold across a call, and a
-    // load of one from the frame is the function's end putting its caller's value back.
-    let saved = image.platform() == Some("ps2") && matches!(reg.full, 16..=23 | 30);
+    // A load of a saved one from the frame is the function's end putting its caller's value back.
+    let saved = mips_saved(image, reg);
     let restores = |i: &Instr| {
         saved
             && matches!(i.mnemonic.as_str(), "ld" | "lq" | "lw")
@@ -552,14 +562,17 @@ fn mips_hoisted(image: &Image, function: &[&[Instr]], reg: Register) -> Option<u
     (!clobbered).then_some(value)
 }
 
-/// The constant the stack slot at `disp($sp)` holds, when the `function` stores to it once, a `sw`
+/// The constant the stack slot at `disp` from `base`, `$sp` or `$fp`, holds, when the `function` stores to it once, a `sw`
 /// of a register its block gives a constant (`_vfprintf_r` keeps its jump table's address there
-/// across the format loop), and moves `$sp` only by the frame's `addiu`. Any other store that
-/// touches the slot, of any width, leaves it unknown.
-fn mips_spilled(image: &Image, function: &[&[Instr]], disp: i64) -> Option<u64> {
+/// across the format loop), and moves `$sp` only by the frame's `addiu`, or has `$fp` be `$sp` as
+/// the frame left it. Any other store that touches the slot, of any width, leaves it unknown.
+fn mips_spilled(image: &Image, function: &[&[Instr]], base: u16, disp: i64) -> Option<u64> {
     let mut stores = function.iter().flat_map(|b| b.iter().enumerate().map(move |(n, i)| (*b, n, i))).filter(|(_, _, i)| {
         let Some(Operand::Mem(m)) = i.operands.get(1) else { return false };
-        if m.base.is_none_or(|b| b.full != SP) || i.mnemonic.starts_with('l') || matches!(i.mnemonic.as_str(), "cache" | "pref") {
+        if m.base.is_none_or(|b| b.full != SP && b.full != base)
+            || i.mnemonic.starts_with('l')
+            || matches!(i.mnemonic.as_str(), "cache" | "pref")
+        {
             return false;
         }
         // The unaligned forms touch the bytes before their address too.
@@ -573,14 +586,25 @@ fn mips_spilled(image: &Image, function: &[&[Instr]], disp: i64) -> Option<u64> 
         start < disp + 4 && disp < start + width
     });
     let (block, at, store) = stores.next()?;
-    if stores.next().is_some() || store.mnemonic != "sw" || !matches!(store.operands.get(1), Some(Operand::Mem(m)) if m.disp == disp) {
+    if stores.next().is_some()
+        || store.mnemonic != "sw"
+        || !matches!(store.operands.get(1), Some(Operand::Mem(m)) if m.disp == disp && m.base.is_some_and(|b| b.full == base))
+    {
         return None;
     }
+    let from_sp = |i: &Instr| i.operands.get(1).and_then(reg_of).is_some_and(|s| s.full == SP);
     let frame_only = function
         .iter()
         .flat_map(|b| b.iter())
-        .filter(|i| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| d.full == SP))
-        .all(|i| i.mnemonic == "addiu" && i.operands.get(1).and_then(reg_of).is_some_and(|s| s.full == SP));
+        .filter(|i| writes_first(i) && i.operands.first().and_then(reg_of).is_some_and(|d| d.full == base))
+        .all(|i| match i.mnemonic.as_str() {
+            "addiu" => base == SP && from_sp(i),
+            "move" => base == FP && from_sp(i),
+            "addu" | "or" => base == FP && from_sp(i) && i.operands.get(2).and_then(reg_of).is_some_and(|z| z.full == 0),
+            // The caller's, put back.
+            "lw" => base == FP && matches!(i.operands.get(1), Some(Operand::Mem(m)) if m.base.is_some_and(|b| b.full == SP)),
+            _ => false,
+        });
     if !frame_only {
         return None;
     }

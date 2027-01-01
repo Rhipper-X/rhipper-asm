@@ -258,6 +258,20 @@ const ALLEGREX: &[Form] = &[
     plain("vfpu5", OP, op(0x37), &[]),
     plain("vfpu6", OP, op(0x3c), &[]),
     plain("vfpu7", OP, op(0x3f), &[]),
+    // What the kernel's modules have beside a program's: coprocessor 0 and its control registers,
+    // the interrupt switch, the debugger's registers and the caches.
+    plain("mfc0", 0xffe0_07ff, op(0x10), &[RT, RD]),
+    plain("cfc0", 0xffe0_07ff, op(0x10) | (2 << 21), &[RT, RD]),
+    plain("mtc0", 0xffe0_07ff, op(0x10) | (4 << 21), &[RT, RD]),
+    plain("ctc0", 0xffe0_07ff, op(0x10) | (6 << 21), &[RT, RD]),
+    transfer("eret", u32::MAX, op(0x10) | (16 << 21) | 0x18, &[], Flow::Return, Delay::None),
+    plain("halt", u32::MAX, op(0x1c), &[]),
+    plain("mfic", 0xffe0_07ff, op(0x1c) | 0x24, &[RT, RD]),
+    plain("mtic", 0xffe0_07ff, op(0x1c) | 0x26, &[RT, RD]),
+    plain("mfdr", 0xffe0_07ff, op(0x1c) | 0x3d, &[RT, RD]),
+    plain("mtdr", 0xffe0_07ff, op(0x1c) | (4 << 21) | 0x3d, &[RT, RD]),
+    transfer("dret", u32::MAX, op(0x1c) | 0x3e, &[], Flow::Return, Delay::None),
+    plain("cache", OP, op(0x2f), &[RS, D32]),
 ];
 
 /// The R5900's rows past [`FORMS`]: MIPS III's doubleword forms, which the 32-bit programs of the

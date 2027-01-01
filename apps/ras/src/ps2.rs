@@ -116,7 +116,7 @@ pub(crate) struct Run {
 }
 
 /// The state a `--pad` entry gives the first pad, and from which frame.
-fn pad(entry: &str) -> Result<(u64, ra_asm_platform::pad::State)> {
+pub(crate) fn pad(entry: &str) -> Result<(u64, ra_asm_platform::pad::State)> {
     let fields: Vec<&str> = entry.split(':').collect();
     let (frame, buttons) = match fields[..] {
         [frame, buttons] | [frame, "0", buttons] => (frame, buttons),
