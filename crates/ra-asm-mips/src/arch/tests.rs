@@ -108,6 +108,25 @@ fn every_transfer_is_delayed_and_nothing_else_is() {
     }
 }
 
+/// The traps on an immediate, which a compiler makes of a check against a constant (a divisor
+/// against zero): `teqi` and its five siblings, with the sixteen bits signed.
+#[test]
+fn the_traps_on_an_immediate_decode() {
+    let name = |word: u32| Mips::vr4300_machine().table.decode(word).map(|decoded| decoded.row.name);
+    for (word, expected) in [
+        (0x04c8_0000, "tgei"),
+        (0x04c9_0000, "tgeiu"),
+        (0x04ca_ffff, "tlti"),
+        (0x04cb_0001, "tltiu"),
+        (0x04cc_0000, "teqi"),
+        (0x04ce_0007, "tnei"),
+    ] {
+        assert_eq!(name(word), Some(expected), "{word:#010x}");
+    }
+    // The branches of the same opcode keep their words.
+    assert_eq!(name(0x04c1_0004), Some("bgez"));
+}
+
 /// The instructions of a console's own library, which no compiler writes: code goes on after them.
 #[test]
 fn the_r5900_has_its_coprocessors() {

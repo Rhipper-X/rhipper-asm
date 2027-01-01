@@ -1473,6 +1473,13 @@ impl Lifter<'_, '_> {
         }
         match w.op() {
             0 => return self.special(block, w, ip),
+            // The traps on an immediate of MIPS II: tgei, tgeiu, tlti, tltiu, teqi, tnei.
+            1 if matches!(w.rt(), 8..=12 | 14) && !self.r3000 => {
+                let a = self.reg64(block, w.rs());
+                let cc = [ICond::Sge, ICond::Uge, ICond::Slt, ICond::Ult, ICond::Eq, ICond::Ne, ICond::Ne][usize::from(w.rt() - 8)];
+                let c = self.m.b.icmp(block, cc, Type::I64, a, w.simm(), "trap");
+                return self.trap_if(block, c, ip, trap::INT);
+            }
             // The R3000 has no FPU and no coprocessor 3, and coprocessor 0 has no loads and stores:
             // what those words do is the status register's to say, which the run's processor reads.
             // The other opcodes of the range are MIPS III's, which it lacks.

@@ -1,0 +1,190 @@
+# What a Rhipper Agent worker may run in this project beyond the agent's own allowlist, and the
+# environment every run gets. The ports and traces of a program are built by hand with clang and
+# read with the LLVM tools (see rhipper.context.md), and the engine's own binary runs the steps.
+[worker]
+# The directories the tests make under %TEMP%: a landing sweeps their entries older than an
+# hour, and `rc doctor` reports what they hold (58 GB had piled up by 2026-11-12; card #138
+# makes the tests clean up themselves).
+temp = ["ra-asm-emit-tests", "ra-asm-lift-tests", "ras-pipeline-tests"]
+# Opus since 2026-11-12 (the person: "switch rhipper asm to opus"): six writers at once, one
+# card each in its worktree, none of them building; the orchestrator's check builds on the
+# machine's four build slots. A turn's cost scales with the context it carries, so a run
+# restarts fresh on a handoff once a turn passes this many input tokens. No turn cap. The
+# walk borrows the pool's spare slots: once runelite's queue is empty, asm has all twelve.
+context = 160000
+# One Fable worker since the new week (the person, 2026-11-12): the roadmap is pruned and
+# regenerated around the WSL console toolchains and the other architectures, then walked one
+# card at a time, outside the Opus pool.
+parallel = 1
+# Every card of the PS1 roadmap writes the same board, and its suite takes 16 processes: no borrowed slots.
+borrow = false
+# ps1-tests and its console references, which are in the main checkout and not in a worktree.
+read = ["C:/Users/tyler/Documents/code/rhipper-asm/var/ps1-tests",
+  # the PS1 hardware documentation and two emulators' decoders (#919, #920 were refused them)
+  "C:/Users/tyler/Documents/code/rhipper-asm/var/refs"]
+builds = 0
+# One shell (the person, 2026-12-31): the PowerShell tool's schema rode on every model call, and
+# 23 of 4,540 recorded tool calls used it, 12 of them refused.
+shell = "bash"
+# The emit oracle suite builds and runs every reference program: a card's check gets half an
+# hour here, not the ten minutes of the default.
+check_timeout = 1800
+# The hand ports a card builds under out/<name>/ (port.exe, port-t.exe) run bare, without
+# approval: `./out/<name>/port.exe`, no pipe and no PowerShell `&` (#551).
+binaries = ["out/*/*.exe"]
+# The port oracle and the other feature-gated suites a landing never runs: once a day on main, a
+# test that passed and fails now is a priority card (#762; rhtest_stl_clang_runs_as_c went red
+# unseen on 2026-11-15).
+# Off for the PS1 roadmap (the person, 2026-12-23): tests run in the milestone cards and on a push.
+slow = []
+# The repo-wide data test every landing runs, whatever crates the card touched (#814): #493 and
+# #298 added testdata files the manifest did not list, and main's CI went red unseen on 2026-11-15.
+# Off for the PS1 roadmap (the person, 2026-12-23): a merge runs the card's own tests; CI runs these two on a push.
+landing_always = []
+# The card's own tests only; the milestone check cards #1029, #1049 and #1059 run the suites.
+landing_suites = false
+# The tracked outputs a landing rewrites when they alone fail the merged tree (#789): the
+# eh-clang ABI snapshot and the scoreboard sent #495, #501 and #213 back on 2026-11-15.
+regenerate = [
+  { test = "eh_clang_at_the_abi_level_matches_its_snapshot", command = "RA_SNAPSHOT=write cargo test -q -p ra-asm-lift --test snapshot" },
+  { test = "committed_board_is_never_worse", command = "cargo run -q -p ras -- score --write testdata/bin" },
+  # the levels pending list (#506): the MIPS fixture's functions sent #505 and #493 back
+  { test = "the_fixtures_pass_their_levels_or_are_pending", command = "RA_LEVELS=write cargo test -q -p ra-asm-lift --test levels" },
+  # the committed recordings (#511): the x86 shims of 3d1ecb67 left them stale on main twice
+  { test = "the_fixtures_replay_at_the_abi_level_with_no_host", command = "RA_RECORD=write cargo test -q -p ra-asm-host --test sessions" },
+  { test = "every_committed_vector_of_the_fixtures_replays_at_each_level", command = "RA_RECORD=write cargo test -q -p ra-asm-verify --test fixtures" },
+]
+allow = [
+    "clang",
+    "clang++",
+    "clang-cl",
+    "lld-link",
+    "llvm-objdump",
+    "llvm-readobj",
+    "llvm-symbolizer",
+    "llvm-nm",
+    "cmake",
+    "ninja",
+    "target/debug/ras.exe",
+    "target\\debug\\ras.exe",
+    ".\\target\\debug\\ras.exe",
+    "./target/debug/ras.exe",
+    # a card's own build of ras, in its target on the scratch drive (#145 was refused running
+    # it on 2026-11-15 and read files instead for a whole session)
+    "Bash(C:/rhipper/target/rhipper-asm/wt-*/debug/ras.exe *)",
+    "PowerShell(C:\\rhipper\\target\\rhipper-asm\\wt-*\\debug\\ras.exe *)",
+    "PowerShell(& C:\\rhipper\\target\\rhipper-asm\\wt-*\\debug\\ras.exe *)",
+    # the reference programs' build script, and the built programs themselves
+    "testdata/build.ps1",
+    "./testdata/build.ps1",
+    ".\\testdata\\build.ps1",
+    # the csmith generator (card #207; csmith is in WSL Ubuntu-24.04 since 2026-11-14)
+    "testdata/csmith/build.ps1",
+    "./testdata/csmith/build.ps1",
+    ".\\testdata\\csmith\\build.ps1",
+    "Bash(./testdata/bin/*)",
+    "PowerShell(.\\testdata\\bin\\*)",
+    # the rhtest programs, whose native run writes their expected output (#114's stl64.txt was
+    # copied from the 32-bit one when the run of stl-clang64.exe was refused)
+    # the game ports and their reference builds (milestone #556): run headless and compared
+    "Bash(C:/rhipper/ports/*)",
+    "PowerShell(C:\\rhipper\\ports\\*)",
+    "PowerShell(& C:\\rhipper\\ports\\*)",
+    "Bash(C:/rhipper/src/*)",
+    "PowerShell(C:\\rhipper\\src\\*)",
+    "PowerShell(& C:\\rhipper\\src\\*)",
+    "PowerShell(Start-Process *)",
+    # the headless form a worker writes out of habit, though both variables are in every run's
+    # environment ([worker.env]); #558 was asked for approval on it twice (2026-11-17)
+    # listing the ports, their references and a card's own ras build: #558 was refused `ls -la`
+    # and Get-ChildItem on C:/rhipper three times and could not tell whether its ras was built
+    # (2026-11-17)
+    "Bash(ls C:/rhipper/*)",
+    "Bash(ls -la C:/rhipper/*)",
+    "Bash(ls -l C:/rhipper/*)",
+    "PowerShell(Get-ChildItem C:\\rhipper\\*)",
+    "PowerShell(Test-Path C:\\rhipper\\*)",
+    "Bash(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy C:/rhipper/ports/*)",
+    "Bash(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy C:/rhipper/src/*)",
+    "msbuild",
+    "Bash(./testdata/rhtest/*.exe)",
+    "PowerShell(.\\testdata\\rhtest\\*.exe)",
+    "Bash(out/*)",
+    "Bash(./out/*)",
+    "PowerShell(./out/*)",
+    "PowerShell(.\\out\\*)",
+    # reading the environment (a toolchain's root such as KOS_BASE, card #93) and listing the
+    # system directory's executables (the smoke corpus, card #132): both read-only
+    # packing the reference programs into the packed fixtures (card #53)
+    "upx",
+    "C:\\Users\\tyler\\AppData\\Local\\Microsoft\\WinGet\\Packages\\UPX.UPX_Microsoft.Winget.Source_8wekyb3d8bbwe\\upx-5.3.0-win64\\upx.exe",
+    "PowerShell(& C:\\Users\\tyler\\AppData\\Local\\Microsoft\\WinGet\\Packages\\UPX.UPX_Microsoft.Winget.Source_8wekyb3d8bbwe\\upx-5.3.0-win64\\upx.exe *)",
+    # the console toolchains live in WSL Ubuntu 24.04 (see rhipper.context.md): a login shell
+    # there has every SDK on its path
+    "wsl",
+    "Bash(wsl *)",
+    "PowerShell(wsl *)",
+    "printenv",
+    "Bash(printenv *)",
+    "PowerShell(Get-ChildItem C:\\Windows\\System32*)",
+    "Bash(ls /c/Windows/System32*)",
+    # the roadmap commands a regeneration card reshapes the roadmap with; in a worktree `rc`
+    # opens the project's roadmap. Not `rc set` (accepted lands a card) nor the walk's commands
+    "Bash(rc show*)",
+    "Bash(rc check*)",
+    "Bash(rc next*)",
+    "Bash(rc history*)",
+    "Bash(rc add *)",
+    "Bash(rc edit *)",
+    "Bash(rc remove *)",
+    "Bash(rc move *)",
+    "Bash(rc depend *)",
+    "Bash(rc priority *)",
+    "PowerShell(rc show*)",
+    "PowerShell(rc check*)",
+    "PowerShell(rc next*)",
+    "PowerShell(rc history*)",
+    "PowerShell(rc add *)",
+    "PowerShell(rc edit *)",
+    "PowerShell(rc remove *)",
+    "PowerShell(rc move *)",
+    "PowerShell(rc depend *)",
+    "PowerShell(rc priority *)",
+    "Bash(rc set * defined)",
+    "Bash(rc set * blocked)",
+    "Bash(rc set * cancelled)",
+    "PowerShell(rc set * defined)",
+    "PowerShell(rc set * blocked)",
+    "PowerShell(rc set * cancelled)",
+]
+
+[worker.env]
+# The machine swaps on a full-parallel build.
+CARGO_BUILD_JOBS = "6"
+# The game ports and their references run headless (milestone #556): with these in every run's
+# environment a worker runs `C:/rhipper/ports/.../port.exe` bare, since the allowlist asked for
+# approval on the `SDL_VIDEODRIVER=dummy <exe>` form and #558 stopped on it (2026-11-17).
+SDL_VIDEODRIVER = "dummy"
+SDL_AUDIODRIVER = "dummy"
+
+# The whole week is spent, not stopped at 90% (the person, 2026-11-12: "use what is available").
+[plan]
+threshold = 1.0
+# No ladder (the person, 2026-11-14: "spend the whole week"): the default one sent c1-2 cards to
+# a local server at half the week, and with none up the walk stopped.
+ladder = []
+
+# The implementer of every card here is Fable; the reviewer and the cheap roles keep theirs.
+[[route]]
+model = "claude-opus-5-5"
+
+# Every card starts on Fable, the small ones too (the default ladder starts c1 and c2 one rung
+# down, on Opus); a rejection still steps up, and the reviewer stays one rung below.
+[ladder]
+start = []
+
+# The reviewer is Sonnet 5.5 (the pairing session, 2026-11-15): one rung below Opus on the default
+# ladder was claude-sonnet-4-5, whose verdicts went off the form ("1. card ..." for "[card]"; asm
+# #225, #281, #467), so a card point made no follow-up card and the card came back again.
+[role]
+reviewer = "claude-sonnet-5-5"

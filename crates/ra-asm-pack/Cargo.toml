@@ -1,0 +1,21 @@
+[package]
+name = "ra-asm-pack"
+description = "The packagers: from a linked program to the file a console or its emulator loads, and back"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ra-asm-format.workspace = true
+
+[dev-dependencies]
+# The repository's own readers of what the packagers write.
+ra-asm-pe.workspace = true
+ra-asm-platform.workspace = true
+ra-asm-ppc.workspace = true
