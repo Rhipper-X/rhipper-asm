@@ -157,7 +157,7 @@
 //!   64 bits.
 //! - The processor divides, reads memory at any alignment, and aligns its stack to 16: no
 //!   helper of the runtime is called, and an `alloca` may be aligned to 16.
-//! - Beside the intrinsics above: `llvm.ctlz`, `llvm.fma` (and `llvm.fmuladd` as one
+//! - Beside the intrinsics above: `llvm.ctlz`, `llvm.cttz` of 32 and 64 bits, `llvm.fma` (and `llvm.fmuladd` as one
 //!   instruction), `llvm.trap`, `llvm.eh.dwarf.cfa`, and `llvm.fshl` and `llvm.fshr` by a count
 //!   in a register where both values are the same one.
 //! - Inline assembly (`call ... asm`), with `extractvalue` of its results: the text is handed

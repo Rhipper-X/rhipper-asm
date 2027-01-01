@@ -400,6 +400,8 @@ fn the_intrinsics_of_a_register() {
     let m = module(
         "declare i32 @llvm.ctlz.i32(i32, i1)
 declare i64 @llvm.ctlz.i64(i64, i1)
+declare i32 @llvm.cttz.i32(i32, i1)
+declare i64 @llvm.cttz.i64(i64, i1)
 declare i16 @llvm.bswap.i16(i16)
 declare i32 @llvm.bswap.i32(i32)
 declare i64 @llvm.bswap.i64(i64)
@@ -412,6 +414,15 @@ define i64 @zeros(i64 %a) {
   %t = trunc i64 %a to i32
   %c = call i32 @llvm.ctlz.i32(i32 %t, i1 false)
   %d = call i64 @llvm.ctlz.i64(i64 %a, i1 false)
+  %z = zext i32 %c to i64
+  %s = shl i64 %z, 8
+  %r = or i64 %s, %d
+  ret i64 %r
+}
+define i64 @low(i64 %a) {
+  %t = trunc i64 %a to i32
+  %c = call i32 @llvm.cttz.i32(i32 %t, i1 false)
+  %d = call i64 @llvm.cttz.i64(i64 %a, i1 false)
   %z = zext i32 %c to i64
   %s = shl i64 %z, 8
   %r = or i64 %s, %d
@@ -473,6 +484,12 @@ good:
     );
     let zeros = |a: u64| u64::from((a as u32).leading_zeros()) << 8 | u64::from(a.leading_zeros());
     check(&m, "zeros", &[(&[0], 32 << 8 | 64), (&[0xffff_0000_0000_1000], zeros(0xffff_0000_0000_1000)), (&[1 << 40], zeros(1 << 40))]);
+    let low = |a: u64| u64::from((a as u32).trailing_zeros()) << 8 | u64::from(a.trailing_zeros());
+    check(
+        &m,
+        "low",
+        &[(&[0], 32 << 8 | 64), (&[0xffff_0000_0000_1000], low(0xffff_0000_0000_1000)), (&[1 << 40], low(1 << 40)), (&[1], 0)],
+    );
     let a = 0x0123_4567_89ab_cdefu64;
     let swap = (u64::from((a as u16).swap_bytes()) + u64::from((a as u32).swap_bytes())) ^ a.swap_bytes();
     check(&m, "swap", &[(&[a], swap)]);

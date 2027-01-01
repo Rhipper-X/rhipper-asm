@@ -343,7 +343,7 @@ pub(super) fn finish(func: &Func, code: &Code<MI>, alloc: &Alloc, needs: &Frame,
     }
     let _ = writeln!(out, "{name}:\n\t.quad\t.L.{name},.TOC.@tocbase,0");
     if !finish.entries.is_empty() {
-        let _ = writeln!(out, "\t.section\t.toc");
+        let _ = writeln!(out, "\t.section\t.toc\n\t.align\t3");
         for (label, symbol, addend) in &finish.entries {
             let _ = match addend {
                 0 => writeln!(out, "{label}:\n\t.quad\t{symbol}"),

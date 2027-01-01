@@ -1229,6 +1229,25 @@ impl Lower<'_> {
                     _ => return self.err(format!("the intrinsic @{name}")),
                 }));
             }
+            if starts("llvm.cttz.") {
+                let ty = &arg(0)?.0;
+                let bits = self.width(ty);
+                if !matches!(bits, 32 | 64) {
+                    return self.err(format!("the intrinsic @{name}"));
+                }
+                // The zeros below the lowest one are the ones of `(x - 1) & !x`, which has
+                // nothing above them: the width less the zeros above those.
+                let x = self.int(ty, &arg(0)?.1, Ext::Any)?;
+                let below = self.bin(Op::Sub, x, Rhs::Imm(1));
+                let not = self.bin(Op::Xor, x, Rhs::Imm(u32::MAX));
+                let ones = self.bin(Op::And, below, Rhs::V(not));
+                let above = self.fresh();
+                self.push(Inst::Clz { dst: above, src: ones, bits: bits as u8 });
+                let width = self.constant(u64::from(bits));
+                let dst = self.bin(Op::Sub, width, Rhs::V(above));
+                self.narrow.insert(dst, 7);
+                return Ok(Some(Val::I(dst)));
+            }
             if starts("llvm.ctlz.") {
                 let ty = &arg(0)?.0;
                 let bits = self.width(ty);

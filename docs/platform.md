@@ -396,7 +396,7 @@ What it covers:
 - Singles and doubles: the four operations, `fneg`, `llvm.fabs`, `llvm.fma` and
   `llvm.fmuladd` as one instruction, every `fcmp`, and the conversions to and from integers of
   up to 64 bits, signed and not.
-- `llvm.ctlz`, `llvm.bswap` of 16, 32 and 64 bits, `llvm.fshl` and `llvm.fshr` by a constant or
+- `llvm.ctlz`, `llvm.cttz`, `llvm.bswap` of 16, 32 and 64 bits, `llvm.fshl` and `llvm.fshr` by a constant or
   as a turn of one value, `llvm.trap`, and `llvm.eh.dwarf.cfa` (the stack pointer the function
   was entered with, which the firmware's C reads).
 - Inline assembly: the constraints `r`, `b`, `f`, `i`, a register by name (`{r3}`, `{f1}`), a
