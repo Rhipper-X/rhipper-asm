@@ -204,6 +204,35 @@ fn link(modules: &[(bool, &Prx)]) -> Vec<Link> {
     links
 }
 
+/// Adds the address `at` of a variable of another module's to the places of `image` that name it,
+/// each with its relocation's kind.
+pub fn bind_variable(image: &mut Image, places: &[(u32, u64)], at: u32) -> Result<()> {
+    let low_of = |image: &Image, place: u64| Ok::<_, anyhow::Error>(i32::from(image.u32(place)? as u16 as i16));
+    // Every word is made from the words the file has, a high half reading a low one.
+    let mut words = Vec::with_capacity(places.len());
+    for (i, &(kind, place)) in places.iter().enumerate() {
+        let word = image.u32(place)?;
+        let word = match kind {
+            reloc::MIPS_32 => word.wrapping_add(at),
+            reloc::MIPS_LO16 => (word & 0xffff_0000) | (word.wrapping_add(at) & 0xffff),
+            reloc::MIPS_HI16 => {
+                // The low half after it, else the last one before: the compiler moves them.
+                let is_low = |p: &&(u32, u64)| p.0 == reloc::MIPS_LO16;
+                let low = places[i..].iter().find(is_low).or_else(|| places[..i].iter().rev().find(is_low));
+                let low = low.map_or(Ok(0), |&(_, p)| low_of(image, p))?;
+                let address = (word << 16).wrapping_add_signed(low).wrapping_add(at);
+                (word & 0xffff_0000) | (address.wrapping_add(0x8000) >> 16)
+            }
+            kind => bail!("a use of a variable of kind {kind} at {place:#x}, which the loader does not know"),
+        };
+        words.push((place, word));
+    }
+    for (place, word) in words {
+        image.write(place, &word.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 /// Binds an import in the module that has it. A system call has no number yet.
 fn bind(image: &mut Image, link: &Link) -> Result<()> {
     match link.target {
@@ -214,32 +243,7 @@ fn bind(image: &mut Image, link: &Link) -> Result<()> {
                 image.write(stub + 4, &[0; 4])?;
             }
         }
-        Some(Target::Data(at)) => {
-            let at = at as u32;
-            let low_of = |image: &Image, place: u64| Ok::<_, anyhow::Error>(i32::from(image.u32(place)? as u16 as i16));
-            // Every word is made from the words the file has, a high half reading a low one.
-            let mut words = Vec::with_capacity(link.places.len());
-            for (i, &(kind, place)) in link.places.iter().enumerate() {
-                let word = image.u32(place)?;
-                let word = match kind {
-                    reloc::MIPS_32 => word.wrapping_add(at),
-                    reloc::MIPS_LO16 => (word & 0xffff_0000) | (word.wrapping_add(at) & 0xffff),
-                    reloc::MIPS_HI16 => {
-                        // The low half after it, else the last one before: the compiler moves them.
-                        let is_low = |p: &&(u32, u64)| p.0 == reloc::MIPS_LO16;
-                        let low = link.places[i..].iter().find(is_low).or_else(|| link.places[..i].iter().rev().find(is_low));
-                        let low = low.map_or(Ok(0), |&(_, p)| low_of(image, p))?;
-                        let address = (word << 16).wrapping_add_signed(low).wrapping_add(at);
-                        (word & 0xffff_0000) | (address.wrapping_add(0x8000) >> 16)
-                    }
-                    kind => bail!("a use of a variable of kind {kind} at {place:#x}, which the loader does not know"),
-                };
-                words.push((place, word));
-            }
-            for (place, word) in words {
-                image.write(place, &word.to_le_bytes())?;
-            }
-        }
+        Some(Target::Data(at)) => bind_variable(image, &link.places, at as u32)?,
         Some(Target::Call(_)) | None => {}
     }
     Ok(())
@@ -430,7 +434,7 @@ mod tests {
         kernel.exports[1].variables.push(PspEntry { nid: 2, address: 0x300 });
         let user = module(Vec::new(), vec![library("A", 0, &[(2, 0x10), (3, 0x18)]), library("B", 8, &[(1, 0x20)])]);
         let mut twin = module(Vec::new(), vec![library("A", 0, &[(1, 0x30)]), library("syslib", 0, &[(9, 0x38)])]);
-        let variable = |nid| PspVariable { library: "A".into(), attributes: 0, nid, uses: vec![(reloc::MIPS_32, 0x40)] };
+        let variable = |nid| PspVariable { library: "A".into(), attributes: 0, nid, entry: 0, list: 0, uses: vec![(reloc::MIPS_32, 0x40)] };
         twin.variables = vec![variable(2), variable(1)];
         let links = link(&[(false, &kernel), (true, &user), (false, &twin)]);
         let found: Vec<_> = links.iter().map(|l| (l.module, l.places[0].1, l.target, l.weak)).collect();

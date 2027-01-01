@@ -24,19 +24,20 @@ pub(crate) struct Run<'a> {
     pub files: Option<&'a Path>,
 }
 
+/// Where a console keeps its things in the folder of `--files`; nowhere without one.
+pub(crate) fn places(files: Option<&Path>) -> Result<ra_asm_platform::psp::console::Places> {
+    use ra_asm_platform::psp::console::Places;
+    let Some(files) = files else { return Ok(Places::default()) };
+    std::fs::create_dir_all(files)?;
+    let on_stick = Some(files.join("stick")).filter(|folder| folder.is_dir());
+    Ok(Places { flash: Some(files.join("flash.bin")), stick: Some(files.join("stick.bin")), on_stick })
+}
+
 /// Starts the firmware in `folder` for its menu, on the whole console.
 pub(crate) fn run(folder: &Path, options: &Run<'_>) -> Result<()> {
     use ra_asm_platform::play::Whole;
-    use ra_asm_platform::psp::console::{Console, Places};
-    let places = match options.files {
-        Some(files) => {
-            std::fs::create_dir_all(files)?;
-            let on_stick = Some(files.join("stick")).filter(|folder| folder.is_dir());
-            Places { flash: Some(files.join("flash.bin")), stick: Some(files.join("stick.bin")), on_stick }
-        }
-        None => Places::default(),
-    };
-    let mut console = Console::open(folder, places).map_err(anyhow::Error::msg)?;
+    use ra_asm_platform::psp::console::Console;
+    let mut console = Console::open(folder, places(options.files)?).map_err(anyhow::Error::msg)?;
     play(&mut console, "PSP", options)?;
     if let Some((at, word)) = console.machine.core.unknown {
         bail!("met an instruction that is not modelled: {word:08x} at {at:08x}");

@@ -140,7 +140,7 @@ fn part(title: &Title, entries: &[u64], source: &Path) -> Result<(Vec<Row>, bool
 }
 
 /// What became of each function of `functions.txt`, by the build's own list of the C's.
-fn rows(list: &str, state: Option<&str>) -> Vec<Row> {
+pub(crate) fn rows(list: &str, state: Option<&str>) -> Vec<Row> {
     let built: HashMap<&str, (u64, &str)> = state
         .unwrap_or("")
         .lines()

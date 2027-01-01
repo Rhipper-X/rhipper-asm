@@ -3,6 +3,7 @@
 
 mod annotations;
 mod bisect;
+mod boots;
 mod bootstrap;
 mod cards;
 mod case;
@@ -19,6 +20,7 @@ mod kernel_c;
 mod lift;
 mod lockstep;
 mod machines;
+mod made;
 mod pipeline;
 mod plugins;
 mod port;
@@ -32,6 +34,7 @@ mod psp_c;
 mod real_c;
 mod refine;
 mod report;
+mod retro;
 mod run;
 mod score;
 mod serve;
@@ -39,6 +42,7 @@ mod shadow;
 mod signatures;
 mod smoke;
 mod source;
+mod stamp;
 mod trace;
 mod verify;
 mod xrefs;
@@ -467,6 +471,29 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Whether what was rebuilt still starts as the original does: a PSP firmware's folder or its
+    /// flash, a ROM of an older console or a PlayStation's boot ROM, each run from new without a
+    /// window for the same frames. Their pictures are compared at the last frame and at each
+    /// quarter of the way: the same, close (few pixels of the last differ by much) or different,
+    /// with the first compared frame where they part. The exit code is 0 for the same and for close.
+    Boots {
+        original: PathBuf,
+        rebuilt: PathBuf,
+        /// The frames to run both for. Without it, what a firmware or a ROM takes to its first
+        /// still screen.
+        #[arg(long)]
+        frames: Option<u64>,
+        /// A cartridge's ROM: the ROM in the console beside it.
+        #[arg(long)]
+        bios: Option<PathBuf>,
+        /// Hold buttons in both from a frame on, as `ras run` takes them. None without it.
+        #[arg(long)]
+        pad: Vec<String>,
+        /// Write the last pictures and where they differ here: `original.png`, `rebuilt.png` and
+        /// `difference.png`, and the two at the frame where they first part before the end.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// A console's program and the same one with functions rebuilt, on two machines at the same
     /// time: every call with its arguments and every result of one is held against the other's,
     /// and where the two part is told. The exit code is 0 when they never did.
@@ -526,8 +553,14 @@ enum Command {
     ///
     /// Of a PlayStation 2 disc or boot ROM, or a PSP module (PRX) or a folder of them, the C of
     /// every program it has, for `rebuild`.
+    ///
+    /// Of a ROM of an 8- or 16-bit console or an older handheld, the C of all of it, for `rebuild`:
+    /// its code is found by running it for a minute.
     Decompile {
         pe: PathBuf,
+        /// The ROM in the console itself, for a cartridge that needs one.
+        #[arg(long)]
+        bios: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
         /// The entries a run found (what `--entries` of a port writes): functions nothing in the
@@ -538,6 +571,10 @@ enum Command {
     /// Compiles the C that `decompile` wrote of a PlayStation 2 disc or boot ROM, or of PSP modules,
     /// with the console's own compilers, and writes a copy of the disc (an ISO), the ROM or the
     /// modules that runs it.
+    ///
+    /// The C of a ROM of an 8- or 16-bit console or an older handheld needs no compiler: each of
+    /// its statements is an instruction, and the unchanged C gives the ROM back byte for byte. A
+    /// function that no longer fits where it was goes to free room, with a jump where it was.
     Rebuild {
         /// The directory of the C.
         from: PathBuf,
@@ -545,6 +582,24 @@ enum Command {
         original: PathBuf,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// How much of the C that `decompile` wrote into a folder is C that is built in, of any console:
+    /// the functions and bytes that are C, those whose C was written but left out, those that are
+    /// machine code only, the reasons in a few groups, and the programs or modules with the least C.
+    Report {
+        /// The directory of the C.
+        folder: PathBuf,
+    },
+    /// What made a folder of C, from its `ras.json`: which version of `ras` and when, whether the
+    /// input still is what it was, whether the C was edited since, and when it was last rebuilt.
+    /// Fails unless the folder is current: made by this version, from an input that has not
+    /// changed. A folder an older build made has no stamp, which is said.
+    Status {
+        /// The directory of the C.
+        folder: PathBuf,
+        /// Where the input is now, when it is not where it was.
+        #[arg(long)]
+        original: Option<PathBuf>,
     },
     /// Makes the C of a program's functions into what somebody would write: values where they are
     /// used, the structures of a file of what is known, a source for each part.
@@ -986,6 +1041,7 @@ fn command() -> anyhow::Result<()> {
         Command::Info { pe } if ps3::package(&pe).is_some() => ps3::info(&pe, &ps3::package(&pe).unwrap_or_default(), json),
         Command::Info { pe } if ps3::is_firmware(&pe) => ps3::firmware_info(&pe, json),
         Command::Info { pe } if ps3::program(&pe).is_some() => ps3::program_info(&pe, &ps3::program(&pe).unwrap_or_default(), json),
+        Command::Info { pe } if let Some(console) = retro::rom(&pe) => retro::info(console, &pe, json),
         Command::Info { pe } if pe.is_dir() => match psp::firmware(&pe) {
             Some(firmware) => psp::info(&firmware?, json),
             None => anyhow::bail!("{} is a folder with no firmware in it", pe.display()),
@@ -1061,20 +1117,36 @@ fn command() -> anyhow::Result<()> {
         Command::Port { pe, out, name, no_build, quiet, with, entries, loaded, kernel_c, frames: _, pad: _ } => {
             port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded, kernel_c })
         }
-        Command::Decompile { pe, out, .. } if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) => ps2_c::decompile(&pe, &out),
-        Command::Decompile { pe, out, .. } if psp_c::is(&pe) => psp_c::decompile(&pe, &out),
+        Command::Decompile { pe, out, .. } if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) => {
+            ps2_c::decompile(&pe, &out)?;
+            stamp::decompiled(&pe, &out)
+        }
+        Command::Decompile { pe, out, bios, .. } if let Some(console) = retro::rom(&pe) => {
+            retro::decompile(console, &pe, bios.as_deref(), &out)?;
+            stamp::decompiled(&pe, &out)
+        }
+        Command::Decompile { pe, out, .. } if psp_c::is(&pe) => {
+            psp_c::decompile(&pe, &out)?;
+            stamp::decompiled(&pe, &out)
+        }
+        Command::Status { folder, original } => stamp::status(&folder, original.as_deref(), json),
+        Command::Report { folder } => made::run(&folder, json),
         Command::Rebuild { from, original, out } => {
-            if psp_c::is_c(&from) {
+            if retro::is_c(&from) {
+                retro::rebuild(&from, &original, &out)?;
+            } else if psp_c::is_c(&from) {
                 psp_c::rebuild(&from, &original, &out)?;
             } else {
                 ps2_c::rebuild(&from, &original, &out)?;
             }
+            stamp::rebuilt(&from, &original, &out)?;
             println!("{}", out.display());
             Ok(())
         }
-        Command::Decompile { pe, out, entries } => {
+        Command::Decompile { pe, out, entries, .. } => {
             let entries = entries.as_deref().map(port::functions_of).transpose()?.unwrap_or_default();
-            real_c::decompile(&load(&pe, sigs)?, &out, &entries)
+            real_c::decompile(&load(&pe, sigs)?, &out, &entries)?;
+            stamp::decompiled(&pe, &out)
         }
         Command::Refine { from, out, known, levels, image } => {
             let read = |path: PathBuf| std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()));
@@ -1098,6 +1170,10 @@ fn command() -> anyhow::Result<()> {
         Command::Disc { disc, program, out } => {
             println!("{}", disc_with::write(&disc, &program, &out)?.display());
             Ok(())
+        }
+        Command::Boots { original, rebuilt, frames, bios, pad, out } => {
+            let alike = boots::boots(&boots::Options { original, rebuilt, frames, bios, pads: pad, out, json })?;
+            std::process::exit(i32::from(!alike))
         }
         Command::Shadow {
             original,
@@ -1160,6 +1236,12 @@ fn command() -> anyhow::Result<()> {
                 // Without a window there is nobody to end the run.
                 let frames = frames.or_else(|| (headless || frame_dir.is_some()).then_some(600));
                 return ps2::run(&pe, ps2::Run { disc, bios, frames, frame_dir, pads: pad });
+            }
+            if let Some(console) = retro::rom(&pe) {
+                let frames = frames.or_else(|| (headless || frame_dir.is_some() || wav.is_some()).then_some(600));
+                let options =
+                    psp::Run { frames, frame_dir: frame_dir.as_deref(), wav: wav.as_deref(), pads: &pad, files: files.as_deref() };
+                return retro::run(console, &pe, bios.as_deref(), &options);
             }
             if pe.is_dir() && psp::firmware(&pe).is_some() {
                 let frames = frames.or_else(|| (headless || frame_dir.is_some() || wav.is_some()).then_some(600));

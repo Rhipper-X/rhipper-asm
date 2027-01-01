@@ -32,6 +32,7 @@ ra-asm-residual = { path = "crates/ra-asm-residual" }
 ra-asm-verify = { path = "crates/ra-asm-verify" }
 ra-asm-wasm = { path = "crates/ra-asm-wasm" }
 ra-asm-platform = { path = "crates/ra-asm-platform" }
+ra-asm-retro = { path = "crates/ra-asm-retro" }
 
 anyhow = "1.0.100"
 clap = { version = "4.6", features = ["derive", "env"] }
