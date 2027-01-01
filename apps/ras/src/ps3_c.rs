@@ -30,6 +30,9 @@ const CA: u32 = 74;
 const VRSAVE: u32 = 75;
 /// The registers of the vector unit.
 const V: u32 = 76;
+/// No register: what a callee gave in the first register of numbers with fractions, as what a
+/// return may give on. It is only in the sets of what is read after an instruction.
+const PASSED: u32 = 108;
 
 type Set = u128;
 
@@ -116,6 +119,9 @@ struct State {
     /// The vector unit's registers of arguments that the function wrote since it was entered or
     /// since its last call, by the register's number: its locals have what the unit's own do not.
     vectors: u16,
+    /// The first register of numbers with fractions is as a call left it: what the callee gave
+    /// there, if it gave anything.
+    given: bool,
 }
 
 /// The registers a function keeps for its caller.
@@ -172,6 +178,7 @@ impl State {
         self.unset &= other.unset;
         self.saved &= other.saved;
         self.vectors |= other.vectors;
+        self.given |= other.given;
         *self != before
     }
 }
@@ -238,6 +245,9 @@ impl Ctx {
         }
         if (V + 2..V + 14).contains(&n) {
             self.state.vectors |= 1 << (n - V);
+        }
+        if n == F + 1 {
+            self.state.given = false;
         }
         name(n)
     }
@@ -1535,7 +1545,8 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
     }
     let mut sp = [None; 32];
     sp[1] = Some(0);
-    let entry = State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: unset(), saved: 0, vectors: 0 };
+    let entry =
+        State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: unset(), saved: 0, vectors: 0, given: false };
     let mut before: Vec<Option<State>> = vec![None; count];
     before[0] = Some(entry);
     let mut steps: Vec<Option<(Ctx, Flow, State)>> = vec![None; count];
@@ -1626,6 +1637,7 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
                     // Of the registers of arguments only those of the results have anything.
                     (after.fractions, after.ints, after.fresh) = (2, 1, false);
                     after.vectors = 0;
+                    after.given = true;
                 }
                 after.slots = 0;
                 // What a call may change is not the stack pointer's any more.
@@ -1674,7 +1686,7 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
     for (i, step) in steps.iter().enumerate() {
         let Some((c, flow, _)) = step else { continue };
         uses[i] = c.reads;
-        writes[i] = c.writes;
+        writes[i] = c.writes | if c.writes & bit(F + 1) != 0 { bit(PASSED) } else { 0 };
         stack = stack.max(c.stack);
         open |= c.open;
         let falls =
@@ -1689,7 +1701,9 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
             }
             Flow::Leave(callee) => made.push((callee.clone(), true)),
             Flow::Jump(at) | Flow::Branch(at, _) if !inside(*at) => made.push((Callee::At(*at), true)),
-            Flow::Return(_) => uses[i] |= bit(3),
+            // What a callee gave in the first register of fractions and nothing wrote since is
+            // given on to the caller, which may be what reads it.
+            Flow::Return(_) => uses[i] |= bit(3) | if c.state.given { bit(PASSED) } else { 0 },
             _ => {}
         }
         if falls {
@@ -1719,6 +1733,7 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
                 for n in 0..20 {
                     writes[i] |= bit(V + n);
                 }
+                writes[i] |= bit(PASSED);
             }
         }
     }
@@ -1843,6 +1858,9 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
         link |= c.link;
         above |= c.above;
     }
+    // The function has instructions of numbers with fractions: what the compiler makes of them
+    // may use the register a callee gave its result in.
+    let fractional = read.steps.iter().flatten().any(|(c, ..)| (c.reads | c.writes) >> F & 0xffff_ffff != 0);
     let mut body = String::new();
     // Whether `f1` holds what the function gives: written since the entry or the last call.
     let mut set = vec![false; read.steps.len()];
@@ -1858,7 +1876,11 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
         // What `f1` has is given back beside `r3` if the function wrote it, or took it and
         // made no call since.
         let fraction_set = set[i] || c.writes & bit(F + 1) != 0 || (read.takes.fractions > 0 && c.state.fresh);
-        let gives = if fraction_set { "WITH_F1(r3, f1)".to_owned() } else { "r3".to_owned() };
+        let passed_on = fractional && c.state.given && matches!(flow, Flow::Return(_));
+        if passed_on {
+            all |= bit(F + 1);
+        }
+        let gives = if fraction_set || passed_on { "WITH_F1(r3, f1)".to_owned() } else { "r3".to_owned() };
         let leave = |callee: &Callee, state: &State| -> Result<String, Kept> {
             // What is jumped to is given the registers of a call's arguments and no more. Code
             // that stays as it is and that nothing calls may be of this function's middle,
@@ -1916,6 +1938,13 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
                 let both = text.starts_with("CALLRF(") || text.starts_with("CALLF(") || text.starts_with("CALLS(");
                 let _ = writeln!(body, "    {} = {text};", if fraction && !both { "f1" } else { "r3" });
                 carried = fraction;
+                // What it gave in the first register of fractions is given on at a return
+                // that nothing writes that register before: it is taken here, so that what the
+                // function does with fractions in between does not go over it.
+                if fractional && !fraction && read.live[i] & bit(PASSED) != 0 {
+                    all |= bit(F + 1);
+                    let _ = writeln!(body, "    f1 = F1();");
+                }
                 // The vector it gives, if that is read after it, is taken from the unit's own.
                 if read.live[i] & bit(V + 2) != 0 {
                     all |= bit(V + 2);
@@ -2328,7 +2357,18 @@ mod tests {
     fn said(word: u32) -> Vec<String> {
         let mut sp = [None; 32];
         sp[1] = Some(0);
-        let mut c = Ctx::new(State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: 0, saved: 0, vectors: 0 });
+        let mut c = Ctx::new(State {
+            sp,
+            slots: 0,
+            fractions: 0x3ffe,
+            ints: 0xff,
+            fresh: true,
+            stale: 0,
+            unset: 0,
+            saved: 0,
+            vectors: 0,
+            given: false,
+        });
         step(word, 0x1000, &mut c).expect("an instruction the writer has words for");
         c.out
     }
@@ -2461,6 +2501,24 @@ mod tests {
         assert!(text.contains("U64(sp - 32) = r3;"), "{text}");
         assert!(text.contains("r3 = CALLS(F_00002000, 128, 1, sp - 32, r3, r4, r5, r6, r7, r8, r9, r10, f1, "), "{text}");
         assert!(text.contains("U64(link + 16) = r0;"), "{text}");
+    }
+
+    #[test]
+    fn a_fraction_a_callee_gave_is_given_on_at_a_return() {
+        // bl 0x2000; lfs f0, 0(r3); stfs f0, 4(r3); blr: what the compiler makes of the load
+        // and the store may use f1, so what the callee left there is taken right after the call.
+        let (_, text) = function(&[0x4800_1001, 0xc003_0000, 0xd003_0004, 0x4e80_0020]).expect("a function of C");
+        assert!(text.contains(");\n    f1 = F1();\n    f0 = F32(r3);"), "{text}");
+        assert!(text.contains("    return WITH_F1(r3, f1);"), "{text}");
+        // A function that writes that register itself gives its own: bl 0x2000; lfs f1, 0(r3); blr.
+        let (_, text) = function(&[0x4800_1001, 0xc023_0000, 0x4e80_0020]).expect("a function of C");
+        assert!(!text.contains("F1()") && text.contains("    return WITH_F1(r3, f1);"), "{text}");
+        // One with no instruction of fractions leaves the register as it is: bl 0x2000; blr.
+        let (_, text) = function(&[0x4800_1001, 0x4e80_0020]).expect("a function of C");
+        assert!(!text.contains("F1()") && text.contains("    return r3;"), "{text}");
+        // What is between two calls is not given on: bl 0x2000; lfs f0, 0(r3); bl 0x2000; blr.
+        let (_, text) = function(&[0x4800_1001, 0xc003_0000, 0x4800_0ff9, 0x4e80_0020]).expect("a function of C");
+        assert_eq!(text.matches("F1()").count(), 1, "{text}");
     }
 
     #[test]

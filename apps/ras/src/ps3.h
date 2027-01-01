@@ -291,6 +291,10 @@ RA_INLINE double NUMBER(u64 bits) { union { u64 bits; double x; } of = { .bits =
     (a) = ra_3; (b) = ra_4; (c) = ra_5; (d) = ra_6; (e) = ra_7; (f) = ra_8; (g) = ra_9; (h) = ra_10; \
 } while (0)
 
+/* The number a call that was just made left in f1, for a function that gives it on as its own
+   and does other things with fractions before it returns. */
+#define F1() ({ register double ra_f1 __asm__("f1"); __asm__ volatile("" : "=f"(ra_f1)); ra_f1; })
+
 /* The vector unit. A register of it is sixteen bytes, which are also eight halfwords, four words
    or four numbers with fractions, the first of each the one memory has first. A function's
    registers of it are locals; the unit's own are left as they are, so that what a caller passes
