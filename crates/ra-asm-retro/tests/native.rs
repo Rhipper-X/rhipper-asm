@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ra_asm_retro::code::{Flow, Table};
-use ra_asm_retro::{m68k, m6502, sm83, spc700, w65816, z80};
+use ra_asm_retro::{arm, m68k, m6502, sm83, spc700, w65816, z80};
 
 /// A processor under test, with 64 KB of memory.
 struct Subject {
@@ -41,7 +41,7 @@ fn pattern() -> Vec<u8> {
 }
 
 fn sum(memory: &[u8]) -> u32 {
-    let words = memory.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
+    let words = memory.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
     (words.fold(0x811c_9dc5, |h: u64, w| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)) >> 32) as u32
 }
 
@@ -65,14 +65,18 @@ fn check(subject: &Subject) {
                 let value = next(&mut random);
                 let before = bytes.clone();
                 let near = subject.at + 0x10;
-                let _ = [value, value & 0xffff, value & 0x7f, value & 0x7e | 2, value >> 9 & 7, near, 4, 1].iter().any(|v| {
+                // The last are what a program counter gives an instruction, which is no choice.
+                let tries =
+                    [value, value & 0xffff, value & 0x7f, value & 0x7e | 2, value >> 9 & 7, near, 4, 1, subject.at + 8, subject.at + 4];
+                let _ = tries.iter().any(|v| {
                     bytes.clone_from(&before);
                     (hole.put)(*v, &mut bytes, hole.at, subject.at)
                 });
             }
             let Some(insn) = isa.read(&bytes, subject.at, mode, live) else { continue };
-            if matches!(insn.flow, Flow::Back | Flow::Out | Flow::Call) || insn.odd || subject.skip.iter().any(|s| insn.text.starts_with(s))
-            {
+            // One with a star before it is anywhere in the statement.
+            let skipped = |s: &&str| s.strip_prefix('*').map_or_else(|| insn.text.starts_with(*s), |inside| insn.text.contains(inside));
+            if matches!(insn.flow, Flow::Back | Flow::Out | Flow::Call) || insn.odd || subject.skip.iter().any(skipped) {
                 continue;
             }
             let text = match (&insn.cond, insn.flow) {
@@ -134,7 +138,7 @@ fn check(subject: &Subject) {
 
     let mut given = Vec::new();
     let mut starts = Vec::new();
-    for i in 0..cases.len() {
+    for (i, case) in cases.iter().enumerate() {
         for _ in 0..CASES {
             let seed = next(&mut random);
             let mut registers: Vec<u32> = subject
@@ -142,7 +146,7 @@ fn check(subject: &Subject) {
                 .iter()
                 .map(|(_, bits)| next(&mut random).rotate_left(7) & if *bits == 32 { !0 } else { (1u32 << bits) - 1 })
                 .collect();
-            settle(subject.registers, cases[i].mode, &mut registers);
+            settle(subject.registers, case.mode, &mut registers);
             given.extend([i as u32, seed].iter().chain(&registers).flat_map(|w| w.to_le_bytes()));
             starts.push((i, seed, registers));
         }
@@ -193,6 +197,8 @@ fn settle(registers: &[(&str, u32)], mode: u8, values: &mut [u32]) {
             "NARROW_A" => *value = u32::from(mode & 1),
             "NARROW_X" => *value = u32::from(mode >> 1),
             "x_.all" | "y_.all" if mode & 2 != 0 => *value &= 0xff,
+            // What an instruction of ARM stores for its program counter.
+            "reg[15]" => *value = 0x800c,
             _ => {}
         }
     }
@@ -570,6 +576,77 @@ fn the_68000_in_c_is_the_68000() {
         at: 0x8000,
         run: |code, _, r, memory| run_m68k(code, r, memory),
         skip: &["SET_SR", "GET_SR", "SET_USP", "GET_USP", "STOP", "RESET"],
+    });
+}
+
+/// Memory in the order of this machine, which is the ARM's, with the instruction beside it.
+struct Plain<'a> {
+    memory: &'a mut [u8],
+    code: &'a [u8],
+    at: u32,
+}
+
+impl arm::Bus for Plain<'_> {
+    fn read(&mut self, at: u32, size: u8) -> u32 {
+        let at = at as usize & 0xffff;
+        (0..usize::from(size)).fold(0, |all, n| all | u32::from(self.memory[at + n]) << (n * 8))
+    }
+
+    fn write(&mut self, at: u32, size: u8, value: u32) {
+        let at = at as usize & 0xffff;
+        (0..usize::from(size)).for_each(|n| self.memory[at + n] = (value >> (n * 8)) as u8);
+    }
+
+    fn fetch(&mut self, at: u32, size: u8) -> u32 {
+        let away = at.wrapping_sub(self.at) as usize;
+        (0..usize::from(size)).fold(0, |all, n| all | u32::from(self.code.get(away + n).copied().unwrap_or(0)) << (n * 8))
+    }
+}
+
+fn run_arm(code: &[u8], mode: u8, r: &mut [u32], memory: &mut [u8]) {
+    let mut core = arm::Core::default();
+    core.r.copy_from_slice(&r[..16]);
+    core.r[15] = 0x8000;
+    core.cpsr = 0x1f | u32::from(mode & 1) << 5 | r[16..20].iter().fold(0, |flags, flag| flags << 1 | flag) << 28;
+    core.step(&mut Plain { memory, code, at: 0x8000 });
+    r[..15].copy_from_slice(&core.r[..15]);
+    (0..4).for_each(|n| r[16 + n] = core.cpsr >> (31 - n) & 1);
+    r[20] = u32::from(core.r[15] != 0x8000 + code.len() as u32);
+}
+
+#[test]
+fn the_arm_in_c_is_the_arm() {
+    check(&Subject {
+        name: "ARM7",
+        table: arm::table(),
+        registers: &[
+            ("reg[0]", 32),
+            ("reg[1]", 32),
+            ("reg[2]", 32),
+            ("reg[3]", 32),
+            ("reg[4]", 32),
+            ("reg[5]", 32),
+            ("reg[6]", 32),
+            ("reg[7]", 32),
+            ("reg[8]", 32),
+            ("reg[9]", 32),
+            ("reg[10]", 32),
+            ("reg[11]", 32),
+            ("reg[12]", 32),
+            ("reg[13]", 32),
+            ("reg[14]", 32),
+            ("reg[15]", 32),
+            ("N", 1),
+            ("Z", 1),
+            ("C", 1),
+            ("V", 1),
+        ],
+        flags: &["N", "Z", "C", "V"],
+        extra: "uint32_t reg[16]; uint8_t *mem_at(uint32_t a) { return memory + (a & 0xffff); }",
+        at: 0x8000,
+        run: run_arm,
+        // The status and the registers of other modes are the console's, and so are its calls.
+        skip: &["*CPSR", "*SPSR", "SWI", "USER_"],
     });
 }
 

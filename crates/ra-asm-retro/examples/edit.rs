@@ -33,8 +33,8 @@ fn main() -> Result<(), String> {
         while let Some(path) = { queue.lock().ok().and_then(|mut q| q.next()) } {
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let Some(console) = console_of(&path).filter(|_| name.to_lowercase().contains(&only.to_lowercase())) else { continue };
-            let short: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
-            let said = one(console, &path, &short, out, bios.clone(), frames).unwrap_or_else(|e| e);
+            let short: String = name.chars().filter(char::is_ascii_alphanumeric).take(24).collect();
+            let said = one(console, &path, &short, out, bios.as_deref(), frames).unwrap_or_else(|e| e);
             println!("{short:<28} {said}");
         }
     };
@@ -61,9 +61,9 @@ fn colours(frame: &Frame) -> usize {
     frame.pixels.iter().collect::<HashSet<_>>().len()
 }
 
-fn one(console: &Console, path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64) -> Result<String, String> {
+fn one(console: &Console, path: &Path, short: &str, out: &Path, bios: Option<&[u8]>, frames: u64) -> Result<String, String> {
     let rom = std::fs::read(path).map_err(|e| e.to_string())?;
-    let (was, ran) = run(console, &rom, bios.clone(), frames)?;
+    let (was, ran) = run(console, &rom, bios.map(<[u8]>::to_vec), frames)?;
     let from = out.join(format!("{short}-c"));
     let copy = out.join(format!("{short}-edited"));
     let _ = std::fs::remove_dir_all(&copy);
@@ -130,7 +130,7 @@ fn one(console: &Console, path: &Path, short: &str, out: &Path, bios: Option<Vec
                     done = Some((new, built, report));
                     break;
                 }
-                Err(e) => why = e.lines().next().unwrap_or_default().to_owned(),
+                Err(e) => e.lines().next().unwrap_or_default().clone_into(&mut why),
             }
         }
         let Some((new, mut built, report)) = done else {
@@ -141,7 +141,7 @@ fn one(console: &Console, path: &Path, short: &str, out: &Path, bios: Option<Vec
             return Err("the changed C gave the same ROM".to_owned());
         }
         (console.mend)(&mut built);
-        let Ok((now, _)) = run(console, &built, bios.clone(), frames) else { continue };
+        let Ok((now, _)) = run(console, &built, bios.map(<[u8]>::to_vec), frames) else { continue };
         let differs = was.iter().zip(&now).any(|(a, b)| a.pixels != b.pixels);
         let alive = now.iter().zip(&was).all(|(n, w)| colours(n) * 4 >= colours(w) * 3 && colours(n) > 1);
         same += usize::from(!differs);

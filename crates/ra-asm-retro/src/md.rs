@@ -399,12 +399,11 @@ impl MegaDrive {
                 self.trace.cut();
             } else if !self.core.stopped {
                 let place = if pc >= 0xe0_0000 { board.origin.around(pc as usize & 0xffff) } else { board.place(pc) };
-                match place {
-                    Some(place) => self.trace.note(place, pc, 0),
-                    None => {
-                        self.trace.note_outside(pc);
-                        self.trace.cut();
-                    }
+                if let Some(place) = place {
+                    self.trace.note(place, pc, 0);
+                } else {
+                    self.trace.note_outside(pc);
+                    self.trace.cut();
                 }
             }
         }
@@ -424,14 +423,13 @@ impl MegaDrive {
                 0x8000.. => board.place(board.small_bank << 15 | u32::from(pc) & 0x7fff),
                 _ => None,
             };
-            match place {
-                Some(place) => self.small_trace.note(place, u32::from(pc), 0),
-                None => {
-                    if !board.small_asked {
-                        self.small_trace.note_outside(u32::from(pc));
-                    }
-                    self.small_trace.cut();
+            if let Some(place) = place {
+                self.small_trace.note(place, u32::from(pc), 0);
+            } else {
+                if !board.small_asked {
+                    self.small_trace.note_outside(u32::from(pc));
                 }
+                self.small_trace.cut();
             }
         }
         self.small.step(&mut Small(board))

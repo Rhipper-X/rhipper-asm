@@ -300,11 +300,11 @@ impl Ym2612 {
         // The timers: the first every sample, the second every sixteenth.
         self.envelope = self.envelope.wrapping_add(1);
         for (timer, every, top) in [(0, 1, 0x400), (1, 16, 0x100)] {
-            if self.how >> timer & 1 != 0 && self.envelope % every == 0 {
+            if self.how >> timer & 1 != 0 && self.envelope.is_multiple_of(every) {
                 self.counts[timer] += 1;
                 if self.counts[timer] >= top {
                     self.counts[timer] = self.timers[timer];
-                    self.status |= (self.how >> 2 & 1 << timer) as u8;
+                    self.status |= self.how >> 2 & 1 << timer;
                 }
             }
         }
@@ -340,7 +340,7 @@ impl Ym2612 {
                 let base = if wave.detune & 4 != 0 { base.wrapping_sub(off) } else { base + off } & 0x1_ffff;
                 let step = if wave.multiple == 0 { base >> 1 } else { base * u32::from(wave.multiple) };
                 wave.phase = (wave.phase + step) & 0xf_ffff;
-                if self.envelope % 3 == 0 {
+                if self.envelope.is_multiple_of(3) {
                     wave.envelope(count, codes[w]);
                 }
             }

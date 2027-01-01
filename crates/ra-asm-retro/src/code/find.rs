@@ -218,13 +218,18 @@ impl Program {
         for (from, to) in &self.seen.went {
             // A jump whose own target is known is one inside a function, or found below.
             if index.get(from).is_none_or(|i| lines[*i].to.is_none()) {
-                to.iter().for_each(|to| mark(*to));
+                for to in to {
+                    mark(*to);
+                }
             }
         }
+        // The instruction set a line is in: a function is in one.
+        let set = |line: &Line| self.regions[self.region(line.at)].cpu.map(|c| self.cpus[c].isa.set(line.mode));
         for i in 0..lines.len() {
             let after = i == 0
                 || lines[i - 1].at + lines[i - 1].insn.len != lines[i].at
-                || self.region(lines[i - 1].at) != self.region(lines[i].at);
+                || self.region(lines[i - 1].at) != self.region(lines[i].at)
+                || set(&lines[i - 1]) != set(&lines[i]);
             starts[i] |= after;
         }
         loop {
@@ -328,7 +333,9 @@ impl Program {
                     after[callee] |= flags;
                     more = true;
                 }
-                let start = line.insn.reads | now & !line.insn.writes;
+                // What is done under a condition may not be done: its flags may be the old ones.
+                let surely = if line.insn.cond.is_some() { 0 } else { line.insn.writes };
+                let start = line.insn.reads | now & !surely;
                 more |= into[i] != start || out[i] != now;
                 into[i] = start;
                 out[i] = now;

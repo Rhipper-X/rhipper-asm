@@ -296,8 +296,8 @@ pub fn build(source: &Source, cpus: &[&'static Table]) -> Result<(Vec<u8>, Repor
 }
 
 /// Fills the function up to its old size with instructions that do nothing.
-fn fill(table: &Table, _set: &str, bytes: &mut Vec<u8>, size: usize) {
-    let nop = table.isa.nop();
+fn fill(table: &Table, set: &str, bytes: &mut Vec<u8>, size: usize) {
+    let nop = table.isa.nop_in(set);
     while bytes.len() + nop.len() <= size {
         bytes.extend_from_slice(nop);
     }

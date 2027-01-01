@@ -567,7 +567,8 @@ impl Snes {
         }
         let (chip, size) = (rom[header + 0x16], rom[header + 0x18]);
         let fx = (0x13..=0x1a).contains(&chip) && rom[header + 0x15] & 15 == 0;
-        let memory = |size: usize| beside.save.clone().filter(|s| s.len() == size).unwrap_or_else(|| vec![0; size]);
+        let Beside { save, .. } = beside;
+        let memory = |size: usize| save.as_ref().filter(|s| s.len() == size).map_or_else(|| vec![0; size], Vec::clone);
         let kept = if fx || size == 0 { Vec::new() } else { memory(0x400 << size.min(8)) };
         let map = match (fx, header) {
             (true, _) => Map::Fx,
@@ -634,20 +635,18 @@ impl Snes {
         }
         if self.trace.on() && !self.core.waiting && !self.core.stopped {
             let at = self.core.at();
-            let (place, opcode) = match Board::within(at) {
-                Some(a) => (board.origin.around(a), board.memory[a]),
-                None => {
-                    let place = board.place(at);
-                    (place, place.map_or(0, |p| board.rom[p]))
-                }
+            let (place, opcode) = if let Some(a) = Board::within(at) {
+                (board.origin.around(a), board.memory[a])
+            } else {
+                let place = board.place(at);
+                (place, place.map_or(0, |p| board.rom[p]))
             };
             board.code = at..at + length(opcode, self.core.mode()) as u32;
-            match place {
-                Some(place) => self.trace.note(place, at, self.core.mode()),
-                None => {
-                    self.trace.note_outside(at);
-                    self.trace.cut();
-                }
+            if let Some(place) = place {
+                self.trace.note(place, at, self.core.mode());
+            } else {
+                self.trace.note_outside(at);
+                self.trace.cut();
             }
         }
         self.core.step(board);

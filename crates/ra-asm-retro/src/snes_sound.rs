@@ -384,12 +384,11 @@ impl Unit {
             return 2;
         }
         if self.trace.on() {
-            match self.origin.around(usize::from(pc)) {
-                Some(place) => self.trace.note(place, u32::from(pc), 0),
-                None => {
-                    self.trace.note_outside(u32::from(pc));
-                    self.trace.cut();
-                }
+            if let Some(place) = self.origin.around(usize::from(pc)) {
+                self.trace.note(place, u32::from(pc), 0);
+            } else {
+                self.trace.note_outside(u32::from(pc));
+                self.trace.cut();
             }
         }
         let mut core = std::mem::take(&mut self.core);

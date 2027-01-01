@@ -194,7 +194,8 @@ impl Voice {
     }
 }
 
-struct Sound {
+/// The four voices, which the console after this one has too.
+pub(crate) struct Sound {
     /// The two tones, the wave and the noise.
     voices: [Voice; 4],
     wave: [u8; 16],
@@ -210,7 +211,7 @@ struct Sound {
 }
 
 impl Sound {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             voices: [Voice::default(); 4],
             wave: [0; 16],
@@ -226,7 +227,7 @@ impl Sound {
         }
     }
 
-    fn read(&self, at: u8) -> u8 {
+    pub(crate) fn read(&self, at: u8) -> u8 {
         const HIDDEN: [u8; 20] =
             [0x80, 0x3f, 0, 0xff, 0xbf, 0xff, 0x3f, 0, 0xff, 0xbf, 0x7f, 0xff, 0x9f, 0xff, 0xbf, 0xff, 0xff, 0, 0, 0xbf];
         match at {
@@ -242,7 +243,7 @@ impl Sound {
         }
     }
 
-    fn write(&mut self, at: u8, value: u8) {
+    pub(crate) fn write(&mut self, at: u8, value: u8) {
         match at {
             0x30..0x40 => self.wave[usize::from(at & 15)] = value,
             0x26 => {
@@ -322,7 +323,7 @@ impl Sound {
     }
 
     /// The 512th part of a second.
-    fn beat(&mut self) {
+    pub(crate) fn beat(&mut self) {
         self.step = (self.step + 1) & 7;
         if self.step & 1 == 0 {
             for v in &mut self.voices {
@@ -350,7 +351,9 @@ impl Sound {
             }
         }
         if self.step == 7 {
-            [0, 1, 3].iter().for_each(|n| Self::fade(&mut self.voices[*n]));
+            for n in [0, 1, 3] {
+                Self::fade(&mut self.voices[n]);
+            }
         }
     }
 
@@ -371,6 +374,12 @@ impl Sound {
 
     /// Four dots.
     fn tick(&mut self) {
+        let both = self.levels();
+        self.mixer.add(both, 1.0);
+    }
+
+    /// Goes on by four dots, and gives what is heard on each side.
+    pub(crate) fn levels(&mut self) -> [f32; 2] {
         const DUTY: [u8; 4] = [0b0000_0001, 0b1000_0001, 0b1000_0111, 0b0111_1110];
         let mut both = [0.0f32; 2];
         for n in 0..4 {
@@ -411,7 +420,7 @@ impl Sound {
                 }
             }
         }
-        self.mixer.add(both, 1.0);
+        both
     }
 }
 

@@ -819,14 +819,13 @@ impl Lynx {
         board.code = pc..pc.saturating_add(length(Kind::Cmos, opcode) as u16);
         if self.trace.on() {
             let from_ram = pc < 0xfe00 || board.map & 4 != 0;
-            match board.origin.around(usize::from(pc)).filter(|_| from_ram && !self.core.irq) {
-                Some(place) => self.trace.note(self.header + place, u32::from(pc), 0),
-                None => {
-                    if from_ram && !self.core.irq {
-                        self.trace.note_outside(u32::from(pc));
-                    }
-                    self.trace.cut();
+            if let Some(place) = board.origin.around(usize::from(pc)).filter(|_| from_ram && !self.core.irq) {
+                self.trace.note(self.header + place, u32::from(pc), 0);
+            } else {
+                if from_ram && !self.core.irq {
+                    self.trace.note_outside(u32::from(pc));
                 }
+                self.trace.cut();
             }
         }
         self.core.step(board);

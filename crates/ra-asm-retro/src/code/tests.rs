@@ -92,7 +92,7 @@ fn change(out: &Path, rom: &[u8]) {
 
     std::fs::write(&path, text.replace("    C = 0;\n", "")).unwrap();
     let (_, new, report) = rebuild(out, &[table(Kind::Nmos)]).unwrap();
-    assert!(report.moved.is_empty());
+    assert_eq!(report.moved.len(), 0);
     assert_eq!(new[0x40..0x48], [0xe6, 0x10, 0x69, 0x01, 0x60, 0xea, 0xea, 0xea]);
 }
 

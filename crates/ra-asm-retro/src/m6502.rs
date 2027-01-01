@@ -269,16 +269,13 @@ impl Isa for C6502 {
             operand(i);
             i.holes.truncate(holes);
             let place = std::mem::take(&mut i.text);
-            match plain.filter(|_| !loud(N | Z | C)) {
-                Some(plain) => {
-                    operand(i);
-                    i.push(plain);
-                }
-                None => {
-                    i.push(function).push("(");
-                    operand(i);
-                    i.push(")");
-                }
+            if let Some(plain) = plain.filter(|_| !loud(N | Z | C)) {
+                operand(i);
+                i.push(plain);
+            } else {
+                i.push(function).push("(");
+                operand(i);
+                i.push(")");
             }
             if place == "A" {
                 i.tells = Some("A");

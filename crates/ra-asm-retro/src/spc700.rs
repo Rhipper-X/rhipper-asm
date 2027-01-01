@@ -313,7 +313,7 @@ impl Isa for Spc700 {
                         Do::DAA | Do::DAS => C,
                         _ => 0,
                     });
-                i.tells = Some("A").filter(|_| !matches!(what, Do::MUL));
+                i.tells = (!matches!(what, Do::MUL)).then_some("A");
             }
             Do::PUSH => {
                 call(&mut i, "PUSH");
@@ -655,12 +655,11 @@ impl Core {
             Do::NOP => {}
             Do::MOV | Do::MOVE => {
                 let value = self.get(bus, from);
-                match self.register(to) {
-                    Some(register) => *register = value,
-                    None => {
-                        let place = self.place(bus, to);
-                        bus.write(place, value);
-                    }
+                if let Some(register) = self.register(to) {
+                    *register = value;
+                } else {
+                    let place = self.place(bus, to);
+                    bus.write(place, value);
                 }
                 if what == Do::MOV {
                     self.told(value);

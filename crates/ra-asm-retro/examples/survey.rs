@@ -3,6 +3,9 @@
 //!
 //! `survey FOLDER OUT [--bios FILE] [--frames N] [--at N,N,..] [--only TEXT] [--no-c]`
 
+// A share is a float of two counts.
+#![allow(clippy::cast_precision_loss)]
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -42,7 +45,7 @@ fn main() -> Result<(), String> {
             if !name.to_lowercase().contains(&only.to_lowercase()) || console_of(&path).is_none() {
                 continue;
             }
-            let short: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
+            let short: String = name.chars().filter(char::is_ascii_alphanumeric).take(24).collect();
             match one(&path, &short, out, bios.clone(), frames, &at, with_c) {
                 Ok(line) => println!("{short:<28} {line}"),
                 Err(error) => println!("{short:<28} {error}"),
@@ -87,14 +90,14 @@ fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64,
     let started = Instant::now();
     let (mut ran, mut heard, mut rate) = (0, Vec::new(), 0);
     // Without buttons, for the pictures.
-    for n in 0..at.last().copied().unwrap_or(0) + 1 {
+    for n in 0..=at.last().copied().unwrap_or(0) {
         if !machine.frame() {
             println!("{short:<28} stopped at picture {n}");
             break;
         }
         ran += 1;
         let (sound, of) = machine.sound();
-        (rate, _) = (of, heard.extend(sound));
+        (rate, ()) = (of, heard.extend(sound));
         if at.contains(&n) {
             let _ = std::fs::write(out.join(format!("{short}-{n}.png")), png::encode(&machine.picture()));
         }
@@ -104,7 +107,7 @@ fn one(path: &Path, short: &str, out: &Path, bios: Option<Vec<u8>>, frames: u64,
     let loud = level(&heard);
     let _ = std::fs::write(out.join(format!("{short}.wav")), wave(&heard, rate));
     if !with_c {
-        return Ok(format!("{speed:>4.0}x {:>66.0}", loud));
+        return Ok(format!("{speed:>4.0}x {loud:>66.0}"));
     }
     let mut machine = (console.open)(rom.clone(), Beside { bios, save: None })?;
     let played = explore(&mut *machine, rom.len(), frames);

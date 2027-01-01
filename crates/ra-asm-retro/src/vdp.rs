@@ -166,7 +166,7 @@ impl Vdp {
     }
 
     fn mode_four(&mut self, y: usize, out: &mut [u32; WIDTH]) {
-        let names = usize::from(self.regs[2] & 14) << 10;
+        let names = usize::from(self.regs[2] & 0x0e) << 10;
         let across = if self.regs[0] & 0x40 != 0 && y < 16 { 0 } else { usize::from(self.regs[8]) };
         let mut front = [false; WIDTH];
         for x in 0..WIDTH {

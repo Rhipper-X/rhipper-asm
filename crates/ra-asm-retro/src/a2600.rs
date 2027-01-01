@@ -148,7 +148,7 @@ impl Object {
     }
 
     /// Which of the copies the beam is in, as how far it is into it.
-    fn within(&self, copies: u8, width: u8) -> Option<u8> {
+    fn within(self, copies: u8, width: u8) -> Option<u8> {
         let starts: &[u8] = match copies & 7 {
             1 => &[0, 16],
             2 => &[0, 32],

@@ -323,7 +323,7 @@ impl Isa for W65816 {
             }
             Do::INC | Do::DEC => {
                 step(&mut i, if what == Do::INC { "++" } else { "--" }, &place);
-                i.tells = Some(a).filter(|_| how == Mode::acc);
+                i.tells = (how == Mode::acc).then_some(a);
             }
             Do::INX | Do::DEX => {
                 step(&mut i, if what == Do::INX { "++" } else { "--" }, &named(x));
@@ -346,7 +346,7 @@ impl Isa for W65816 {
                     place(&mut i);
                     i.push(plain);
                 }
-                i.tells = Some(a).filter(|_| how == Mode::acc);
+                i.tells = (how == Mode::acc).then_some(a);
                 i.reads = if plain.is_empty() { u16::from(C) } else { 0 };
                 i.writes = nz | u16::from(C);
             }

@@ -152,7 +152,7 @@ fn extended(bytes: &[u8], live: u16) -> Option<Insn> {
         0x40..=0x7f => match opcode & 7 {
             0 => {
                 i.writes = u16::from(ALL & !C);
-                i.tells = Some(REGISTERS[row]).filter(|_| row != 6);
+                i.tells = (row != 6).then_some(REGISTERS[row]);
                 match (row, loud(ALL & !C)) {
                     (6, _) => i.push("IN_FLAGS()"),
                     (_, true) => i.push("IN_TO(").push(REGISTERS[row]).push(")"),

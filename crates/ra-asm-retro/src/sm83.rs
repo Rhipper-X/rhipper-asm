@@ -173,7 +173,7 @@ impl Isa for Sm83 {
                 } else {
                     i.push(REGISTERS[row]).push(if up { "++" } else { "--" });
                 }
-                i.tells = Some(REGISTERS[row]).filter(|_| row != 6);
+                i.tells = (row != 6).then_some(REGISTERS[row]);
             }
             0x76 => _ = i.push("HALT()"),
             0x40..=0x7f => _ = i.push(REGISTERS[row]).push(" = ").push(REGISTERS[column]),
@@ -715,7 +715,7 @@ mod tests {
     fn every_instruction_reads_back() {
         let table = table();
         for (mut bytes, _) in SM83.shapes() {
-            if bytes[0] != 0xcb && !(bytes[0] & 0xf7 == 0xe8 && bytes[1] == 0xff) {
+            if bytes[0] != 0xcb {
                 bytes[1..].copy_from_slice(&[0x34, 0x12]);
             }
             for live in SM83.lives() {

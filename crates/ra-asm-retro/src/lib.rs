@@ -9,11 +9,25 @@
 // register decode keeps the arms of two registers apart though they do the same, and a sample's
 // level goes through a float on every line.
 #![allow(clippy::precedence, clippy::match_same_arms, clippy::cast_precision_loss, clippy::many_single_char_names)]
+// A test of bits is a mask, as the chip has it; a decoder's arms are tried in their order, and a
+// later one may take in an earlier one's; a register that is one of several is a number.
+#![allow(clippy::verbose_bit_mask, clippy::match_overlapping_arm, clippy::needless_range_loop, clippy::manual_midpoint)]
+// One arm of a match is how a chip's one register of many is written, with the others beside it
+// in the chip's document.
+#![allow(clippy::single_match, clippy::doc_markdown)]
+// A colour is six digits, red, green and blue.
+#![allow(clippy::unreadable_literal)]
+// What a processor does is its method, whether or not it needs a register for it, and its flags
+// are set by name.
+#![allow(clippy::unused_self, clippy::fn_params_excessive_bools)]
 
 pub mod a2600;
+pub mod arm;
 pub mod code;
 pub mod coleco;
 pub mod gb;
+pub mod gba;
+pub mod gba_video;
 pub mod lynx;
 pub mod m6502;
 pub mod m68k;
@@ -72,11 +86,13 @@ pub struct Beside {
 }
 
 /// A console by the files its ROMs are in.
+pub type Open = fn(Vec<u8>, Beside) -> Result<Box<dyn Machine>, String>;
+
 pub struct Console {
     pub name: &'static str,
     pub title: &'static str,
     pub extensions: &'static [&'static str],
-    pub open: fn(Vec<u8>, Beside) -> Result<Box<dyn Machine>, String>,
+    pub open: Open,
     /// The processors of its C.
     pub cpus: fn() -> Vec<&'static Table>,
     /// Works out again what the ROM says of itself (its checksum) after its C was changed.
@@ -166,6 +182,14 @@ pub static CONSOLES: &[Console] = &[
         open: |rom, beside| Ok(Box::new(md::MegaDrive::new(rom, beside)?)),
         cpus: || vec![m68k::table(), z80::table()],
         mend: md::mend,
+    },
+    Console {
+        name: "gba",
+        title: "Game Boy Advance",
+        extensions: &["gba"],
+        open: |rom, beside| Ok(Box::new(gba::Advance::new(rom, beside)?)),
+        cpus: || vec![arm::table()],
+        mend: gba::mend,
     },
 ];
 

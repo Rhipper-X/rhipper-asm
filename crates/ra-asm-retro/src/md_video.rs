@@ -364,10 +364,11 @@ impl Video {
                     under = dot;
                 }
             }
-            let wins = solid(s) && (first(s) || !(solid(a) && first(a)) && !(solid(b) && first(b)));
+            let over = |dot: u8| solid(dot) && first(dot);
+            let wins = solid(s) && (first(s) || !over(a) && !over(b));
             // With lights, what no tile before the others covers is in shadow, and two of the
             // sprites' colours are no dots but light and shadow on what is under them.
-            let base = if !lights || first(a) || first(b) { 1 } else { 0 };
+            let base = usize::from(!lights || first(a) || first(b));
             let (dot, light) = match (wins, lights, s & 0x3f) {
                 (false, ..) => (under, base),
                 (true, true, 0x3e) => (under, base + 1),
@@ -395,7 +396,9 @@ mod tests {
         for (first, second, words) in [(0x4020, 0, vec![0x1111; 16]), (0xc002, 0, vec![0x00e]), (0x4000, 3, vec![0x0001])] {
             video.control(first);
             video.control(second);
-            words.into_iter().for_each(|word| video.data(word));
+            for word in words {
+                video.data(word);
+            }
         }
         video
     }

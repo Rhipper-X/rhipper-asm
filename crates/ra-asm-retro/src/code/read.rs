@@ -146,7 +146,7 @@ pub fn read(folder: &Path, cpus: &[&'static Table]) -> Result<Source> {
         }
         let text = without_comments(&std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?);
         defines(&text, &mut names);
-        if name.ends_with(".c") {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("c")) {
             texts.push((name, text));
         }
     }

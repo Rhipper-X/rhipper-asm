@@ -161,6 +161,17 @@ pub trait Isa: Sync {
     fn sets(&self) -> &'static [&'static str] {
         &[""]
     }
+
+    /// The instruction that does nothing in a set.
+    fn nop_in(&self, _set: &str) -> &'static [u8] {
+        self.nop()
+    }
+
+    /// Puts an instruction of a set under a condition, where the condition is a field that every
+    /// instruction has: such a processor's [`Isa::shapes`] need not have each one under each.
+    fn under(&self, _set: &str, _cond: &str, _bytes: &mut [u8]) -> bool {
+        false
+    }
 }
 
 /// The contrary of a condition.
@@ -234,10 +245,8 @@ pub fn compare(text: &str) -> Option<(&str, &str, &str)> {
                     return None;
                 }
             }
-            b'<' | b'>' => {
-                if found.replace((i, 1)).is_some() {
-                    return None;
-                }
+            b'<' | b'>' if found.replace((i, 1)).is_some() => {
+                return None;
             }
             _ => {}
         }
@@ -267,30 +276,27 @@ pub fn key(registers: &[&str], text: &str) -> (String, Vec<(u32, usize)>) {
             let end = bytes[i..].iter().position(|b| !word(*b)).map_or(bytes.len(), |n| i + n);
             let token = &text[i..end];
             let digits = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"));
-            match digits.and_then(|d| u32::from_str_radix(d, 16).ok().map(|v| (v, d.len()))) {
-                Some((value, digits)) => {
-                    numbers.push((value, digits));
-                    out.push('#');
-                    out.push(char::from_digit(digits as u32, 16).unwrap_or('8'));
-                }
-                None => {
-                    // The part of a register that is meant may follow its number: `D3w`.
-                    let register = registers.iter().find_map(|name| {
-                        let rest = token.strip_prefix(name)?;
-                        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-                        let (number, part) = rest.split_at(end);
-                        let plain = (number.len() == 1 || !number.starts_with('0')) && part.bytes().all(|b| b.is_ascii_lowercase());
-                        Some((*name, number.parse().ok().filter(|_| plain)?, part))
-                    });
-                    match register {
-                        Some((name, number, part)) => {
-                            numbers.push((number, 0));
-                            out.push_str(name);
-                            out.push('%');
-                            out.push_str(part);
-                        }
-                        None => out.push_str(token),
+            if let Some((value, digits)) = digits.and_then(|d| u32::from_str_radix(d, 16).ok().map(|v| (v, d.len()))) {
+                numbers.push((value, digits));
+                out.push('#');
+                out.push(char::from_digit(digits as u32, 16).unwrap_or('8'));
+            } else {
+                // The part of a register that is meant may follow its number: `D3w`.
+                let register = registers.iter().find_map(|name| {
+                    let rest = token.strip_prefix(name)?;
+                    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                    let (number, part) = rest.split_at(end);
+                    let plain = (number.len() == 1 || !number.starts_with('0')) && part.bytes().all(|b| b.is_ascii_lowercase());
+                    Some((*name, number.parse().ok().filter(|_| plain)?, part))
+                });
+                match register {
+                    Some((name, number, part)) => {
+                        numbers.push((number, 0));
+                        out.push_str(name);
+                        out.push('%');
+                        out.push_str(part);
                     }
+                    None => out.push_str(token),
                 }
             }
             i = end;
@@ -364,6 +370,19 @@ impl Table {
     /// The encodings of a statement at the address `at`, the best first; `target` is where a jump
     /// or a call goes.
     pub fn make(&self, set: &str, flow: Flow, cond: Option<&str>, text: &str, target: Option<u32>, at: u32) -> Vec<Made> {
+        let made = self.make_as_is(set, flow, cond, text, target, at);
+        match cond {
+            // The condition may be a field of the instruction that has none.
+            Some(cond) if made.is_empty() => {
+                let mut made = self.make_as_is(set, flow, None, text, target, at);
+                made.retain_mut(|m| self.isa.under(set, cond, &mut m.bytes));
+                made
+            }
+            _ => made,
+        }
+    }
+
+    fn make_as_is(&self, set: &str, flow: Flow, cond: Option<&str>, text: &str, target: Option<u32>, at: u32) -> Vec<Made> {
         let start = prefix(self.isa.registers(), set, if target.is_some() { flow } else { Flow::On }, cond);
         let (name, numbers) = self.key(text);
         let of_cond = cond.map(|c| self.key(c).1).unwrap_or_default();
@@ -423,7 +442,8 @@ impl Table {
 
     /// Whether there is an instruction for such a jump, call or return under the condition.
     pub fn has(&self, set: &str, flow: Flow, cond: Option<&str>, text: &str) -> bool {
-        self.shapes.contains_key(&(prefix(self.isa.registers(), set, flow, cond) + &self.key(text).0))
+        let has = |cond: Option<&str>| self.shapes.contains_key(&(prefix(self.isa.registers(), set, flow, cond) + &self.key(text).0));
+        has(cond) || cond.is_some_and(|c| self.isa.under(set, c, &mut [0; 8]) && has(None))
     }
 
     /// The statements that begin as `text` does, for a message about one there is no instruction for.
