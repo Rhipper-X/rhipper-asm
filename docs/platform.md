@@ -257,11 +257,10 @@ same bytes from the unchanged C, and how much of the code a run executed is in a
 The second measure is a change: a number that a function loads is made another one in the C, the
 ROM is built of it, and the built ROM is run to see whether its picture differs and it still
 plays. That showed on 1 of 1 for the NES, 38 of 44 for the Atari 2600 (the other six were not
-measured), 15 of 15 for the Lynx, 2 of 3 for the PC Engine, 5 of 5 for the Game Boy and its Color,
-2 of 2 for the ColecoVision, 4 of 4 for the Master System's own ROMs, 2 of 3 for the Super
-Nintendo, 2 of 3 for the Mega Drive and 2 of 2 for the Game Boy Advance. Where it did not show,
-none of the forty numbers tried changed a picture in the frames that were run; nothing failed to
-build.
+measured), 15 of 15 for the Lynx, 3 of 3 for the PC Engine, 5 of 5 for the Game Boy and its Color,
+2 of 2 for the ColecoVision, 4 of 4 for the Master System's own ROMs, 3 of 3 for the Super
+Nintendo, 3 of 3 for the Mega Drive and 2 of 2 for the Game Boy Advance. A change may take half a
+minute of play to reach the screen: three of these showed only when 1800 frames were run.
 
 "Run code" is what a minute of play with random buttons reached, which is a part of a game: what
 nothing ran and no jump leads to stays data in the C, and is still rebuilt as it was.
