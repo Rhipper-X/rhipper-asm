@@ -11,7 +11,13 @@
 //! could not fill in. A branch to a label of the same section is filled in; an absolute address,
 //! or a symbol of another section or of no section, is left to the linker. [`Object::image`]
 //! fills in the rest for a program that is one file, and [`Object::to_elf`] writes the object as
-//! the relocatable ELF file a linker reads.
+//! the relocatable ELF file a linker reads ([`Object::to_elf64`] for the 64-bit PowerPC, whose
+//! objects are of 64 bits).
+//!
+//! On the 64-bit PowerPC a `.quad` may name a symbol, `.quad .TOC.@tocbase` is the base of the
+//! table of contents as a function's descriptor has it, and `name@toc@ha` and `name@toc@l` are
+//! the halves of a symbol's distance from that base. [`Object::image`] puts the base 0x8000
+//! past the start of `.toc`, and sends a call of a descriptor in `.opd` to the code it names.
 //!
 //! A source line is labels (`name:`), then a directive or an instruction, then a comment (`//` or
 //! `;` on both machines, `#` on MIPS, `!` on the SH). The directives:

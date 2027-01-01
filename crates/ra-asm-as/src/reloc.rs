@@ -50,6 +50,18 @@ pub enum RelocKind {
     /// PowerPC `S@l` in `ld`, `std` and their kin: the 14 bits above the low two hold the lower
     /// half of `S`, a multiple of four, without its low two bits.
     PpcLo16Ds,
+    /// Eight bytes of data: `S`.
+    Abs64,
+    /// 64-bit PowerPC `S@toc@ha`: as [`RelocKind::PpcHa16`], of how far `S` is from the base of
+    /// the table of contents, which register 2 holds.
+    PpcToc16Ha,
+    /// `S@toc@l`: the lower half of that distance.
+    PpcToc16Lo,
+    /// `S@toc@l` in `ld`, `std` and their kin: as [`RelocKind::PpcLo16Ds`], of that distance.
+    PpcToc16LoDs,
+    /// `.TOC.@tocbase`, eight bytes of data: the base of the table of contents, the second
+    /// doubleword of a function's descriptor.
+    PpcTocBase,
     /// ARM `b` and `bl`: the low 24 bits hold `(S - (P + 8)) / 4`, signed.
     ArmBranch24,
     /// ARM `blx` to Thumb code: the low 24 bits hold `(S - (P + 8)) / 4`, signed, and bit 24 the
@@ -86,9 +98,12 @@ pub(crate) struct Fixup {
 }
 
 impl RelocKind {
-    /// The bytes at the place: four, or the two of an SH instruction.
+    /// The bytes at the place: four, the two of an SH instruction, or the eight of a doubleword
+    /// of data.
     pub fn size(self) -> usize {
         match self {
+            RelocKind::Abs64 | RelocKind::PpcTocBase => 8,
+            RelocKind::PpcToc16Ha | RelocKind::PpcToc16Lo | RelocKind::PpcToc16LoDs => 4,
             RelocKind::ShBranch8
             | RelocKind::ShBranch12
             | RelocKind::ShWord8
@@ -130,8 +145,15 @@ impl RelocKind {
             )
     }
 
+    /// Whether the place holds a distance from the base of the table of contents.
+    pub fn from_toc(self) -> bool {
+        matches!(self, RelocKind::PpcToc16Ha | RelocKind::PpcToc16Lo | RelocKind::PpcToc16LoDs)
+    }
+
     /// `word`, the bytes at the address `place`, holding the address `value`: the symbol's with the
-    /// addend added. Refused when the address is out of reach or off the form's alignment.
+    /// addend added, or for a kind that is [`RelocKind::from_toc`] how far that is from the
+    /// table's base. Refused when the address is out of reach or off the form's alignment, and for
+    /// a doubleword of data, which is no word: its eight bytes are the value.
     pub fn apply(self, word: u32, place: u64, value: u64) -> Result<u32, Error> {
         // A distance in the 32 bits of either machine's space.
         let from = |origin: u64| i64::from(value.wrapping_sub(origin) as u32 as i32);
@@ -159,8 +181,13 @@ impl RelocKind {
                 }
                 Ok((word & 0xfc00_0000) | ((value >> 2) as u32 & 0x03ff_ffff))
             }
-            RelocKind::MipsHi16 | RelocKind::PpcHa16 => Ok((word & 0xffff_0000) | ((value.wrapping_add(0x8000) >> 16) as u32 & 0xffff)),
-            RelocKind::MipsLo16 | RelocKind::PpcLo16 => Ok((word & 0xffff_0000) | (value as u32 & 0xffff)),
+            RelocKind::Abs64 | RelocKind::PpcTocBase => {
+                Err(Error::Range(format!("{value:#x} is a doubleword of data, and no word holds it")))
+            }
+            RelocKind::MipsHi16 | RelocKind::PpcHa16 | RelocKind::PpcToc16Ha => {
+                Ok((word & 0xffff_0000) | ((value.wrapping_add(0x8000) >> 16) as u32 & 0xffff))
+            }
+            RelocKind::MipsLo16 | RelocKind::PpcLo16 | RelocKind::PpcToc16Lo => Ok((word & 0xffff_0000) | (value as u32 & 0xffff)),
             RelocKind::ShBranch8 | RelocKind::ThumbBranch8 => field(word, 8, from(place.wrapping_add(4)), 2, true),
             RelocKind::ShBranch12 => field(word, 12, from(place.wrapping_add(4)), 2, true),
             RelocKind::ShWord8 => field(word, 8, from(place.wrapping_add(4)), 2, false),
@@ -172,7 +199,7 @@ impl RelocKind {
                 Ok((word & !(((1 << bits) - 1) << 2)) | (field(0, bits, from(origin), 4, true)? << 2))
             }
             RelocKind::PpcHi16 => Ok((word & 0xffff_0000) | ((value >> 16) as u32 & 0xffff)),
-            RelocKind::PpcLo16Ds => {
+            RelocKind::PpcLo16Ds | RelocKind::PpcToc16LoDs => {
                 if value & 3 != 0 {
                     return Err(Error::Range(format!("{value:#x} is no multiple of four")));
                 }

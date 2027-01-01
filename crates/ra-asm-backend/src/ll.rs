@@ -83,6 +83,8 @@ struct Names {
     labels: HashMap<String, u32>,
     /// The block each label number names, once its block is met.
     blocks: Vec<Option<u32>>,
+    /// The locals that are the result of an `asm`.
+    assembled: std::collections::HashSet<u32>,
 }
 
 impl Names {
@@ -347,6 +349,11 @@ impl Parser {
                 #[allow(clippy::cast_precision_loss)]
                 Type::Float | Type::Double => Const::Float(value as f64),
                 Type::Int(bits) if *bits < 64 => Const::Int(value as u64 & ((1u64 << bits) - 1)),
+                // A constant keeps 64 bits: one of a wider type is taken where those hold it
+                // with nothing but zeros above.
+                Type::Int(bits) if *bits > 64 && !(0..=i128::from(u64::MAX)).contains(&value) => {
+                    return Err(Error::at(line, format!("a constant of type i{bits} that 64 bits without a sign do not hold")));
+                }
                 _ => Const::Int(value as u64),
             },
             Tok::Fp(value) => Const::Float(value),
@@ -419,9 +426,12 @@ impl Parser {
                     self.expect_word("to")?;
                     let to = self.ty()?;
                     self.expect(')')?;
-                    let word_sized = |ty: &Type| matches!(ty, Type::Ptr | Type::Int(32));
+                    // Between a pointer and an integer of its size, which is 32 bits unless the
+                    // layout before this line says 64.
+                    let bits = 8 * self.module.layout.ptr_bytes as u32;
+                    let word_sized = |ty: &Type| *ty == Type::Ptr || *ty == Type::Int(bits);
                     if !word_sized(&from) || !word_sized(&to) {
-                        return Err(Error::at(line, format!("a constant `{word}` between types that are not of 32 bits")));
+                        return Err(Error::at(line, format!("a constant `{word}` between types that are not of {bits} bits")));
                     }
                     Const::Cast(Box::new(inner))
                 }
@@ -763,13 +773,32 @@ impl Parser {
                     self.flags(&["ccc", "fastcc", "coldcc"]);
                     let ret_attrs = self.attrs()?;
                     let ret = self.ty()?;
+                    // The type of the function, which a call of one with a variable number of
+                    // arguments states.
+                    let mut variadic = false;
                     if self.eat('(') {
-                        self.skip_group('(', ')')?;
+                        let mut depth = 1;
+                        while depth > 0 {
+                            match self.next() {
+                                Tok::Punct('(') => depth += 1,
+                                Tok::Punct(')') => depth -= 1,
+                                Tok::Ellipsis => variadic = true,
+                                Tok::Eof => return self.err("`(` with no `)`"),
+                                _ => {}
+                            }
+                        }
                     }
                     let callee = match self.next() {
                         Tok::Global(name) => Value::Const(Const::Global(name)),
                         Tok::Local(name) => Value::Local(self.names.local(&name)),
-                        Tok::Ident(word) if word == "asm" => return Err(Error::at(line, "inline assembly")),
+                        Tok::Ident(word) if word == "asm" => {
+                            let kind = self.assembly(line, ret)?;
+                            if let Some(dst) = dst {
+                                self.names.assembled.insert(dst);
+                            }
+                            self.trailer(self.last_line())?;
+                            return Ok(Inst { dst, kind, line });
+                        }
                         tok => return Err(Error::at(line, format!("a call of {}", Self::describe(&tok)))),
                     };
                     self.expect('(')?;
@@ -799,13 +828,56 @@ impl Parser {
                             }
                         }
                     }
-                    InstKind::Call { ret, ret_attrs, callee, args }
+                    InstKind::Call { ret, ret_attrs, callee, args, variadic }
+                }
+                "extractvalue" => {
+                    // Of what an `asm` wrote, and of nothing else: no other instruction here
+                    // makes a struct.
+                    let (_, agg) = self.typed_value()?;
+                    if !matches!(agg, Value::Local(id) if self.names.assembled.contains(&id)) {
+                        return Err(Error::at(line, "the instruction `extractvalue` of what is no result of an `asm`"));
+                    }
+                    self.expect(',')?;
+                    let index = self.int()? as u32;
+                    InstKind::Extract { agg, index }
                 }
                 _ => return Err(Error::at(line, format!("the instruction `{op}`"))),
             }
         };
         self.trailer(self.last_line())?;
         Ok(Inst { dst, kind, line })
+    }
+
+    /// An inline assembly after its `asm`: the words that say how it is run, the text, the
+    /// constraints and the operands.
+    fn assembly(&mut self, line: u32, ret: Type) -> Res<InstKind> {
+        while let Some(word) = self.word() {
+            match word {
+                "sideeffect" | "alignstack" | "unwind" => {
+                    self.next();
+                }
+                _ => return Err(Error::at(line, format!("inline assembly with `{word}`"))),
+            }
+        }
+        let (Tok::Str(text), Tok::Punct(','), Tok::Str(constraints)) = (self.next(), self.next(), self.next()) else {
+            return Err(Error::at(line, "inline assembly with no text or no constraints"));
+        };
+        self.expect('(')?;
+        let mut args = Vec::new();
+        if !self.eat(')') {
+            loop {
+                let ty = self.ty()?;
+                self.attrs()?;
+                let value = self.value(&ty)?;
+                args.push((ty, value));
+                if !self.eat(',') {
+                    self.expect(')')?;
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&text).into_owned();
+        Ok(InstKind::Asm { ret, text, constraints: String::from_utf8_lossy(&constraints).into_owned(), args })
     }
 
     fn function(&mut self) -> Res<()> {
@@ -991,8 +1063,9 @@ impl Parser {
     }
 
     fn layout(&mut self, text: &str) -> Res<()> {
-        let mut layout = Layout { big_endian: false, i64_align: 4, f64_align: 8 };
-        let mut pointer = None;
+        let mut layout = Layout { big_endian: false, i64_align: 4, f64_align: 8, ptr_bytes: 8 };
+        // A layout that says nothing of pointers has them of 64 bits.
+        let mut pointer = Some(64);
         for part in text.split('-') {
             let mut fields = part.split(':');
             let head = fields.next().unwrap_or("");
@@ -1006,11 +1079,15 @@ impl Parser {
                 _ => {}
             }
         }
-        if pointer != Some(32) {
-            return self.err("a data layout whose pointers are not of 32 bits");
+        // Whether the pointers are the processor's is for the one who knows the processor.
+        match pointer {
+            Some(32) => layout.ptr_bytes = 4,
+            Some(64) => layout.ptr_bytes = 8,
+            _ => return self.err("a data layout whose pointers are not of 32 bits or of 64"),
         }
         self.module.layout = layout;
         self.module.layout_given = true;
+        self.module.layout_line = self.last_line();
         Ok(())
     }
 
@@ -1058,8 +1135,9 @@ impl Parser {
 /// Reads a module. What the reader does not take is refused with its line.
 pub fn parse(source: &str) -> Result<Module, Error> {
     let module = Module {
-        layout: Layout { big_endian: false, i64_align: 4, f64_align: 4 },
+        layout: Layout { big_endian: false, i64_align: 4, f64_align: 4, ptr_bytes: 4 },
         layout_given: false,
+        layout_line: 0,
         types: HashMap::new(),
         globals: Vec::new(),
         functions: Vec::new(),

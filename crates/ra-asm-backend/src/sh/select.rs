@@ -267,6 +267,7 @@ impl Sel {
             Mem::I8 => "mov.b",
             Mem::I16 => "mov.w",
             Mem::I32 => "mov.l",
+            Mem::I64 => unreachable!("a 64-bit word on a 32-bit machine"),
             Mem::F32 | Mem::F64 => "fmov",
         };
         let regs = [(v(addr), Use), (v(value), if load { Def } else { Use })];
@@ -444,7 +445,17 @@ impl Sel {
                 let text = "lds\t{0},fpul\nfsts\tfpul,{2h}\nlds\t{1},fpul\nfsts\tfpul,{2l}";
                 self.push(plain(text, &[(v(*hi), Use), (v(*lo), Use), (v(*dst), Def)]));
             }
-            Inst::Call { callee, args, ret } => self.call(callee, args, *ret),
+            Inst::Call { callee, args, ret, .. } => self.call(callee, args, *ret),
+            // What the legalizer makes only for a processor that says it has them.
+            Inst::Const64(..)
+            | Inst::Div { .. }
+            | Inst::Clz { .. }
+            | Inst::Fma { .. }
+            | Inst::EntrySp(_)
+            | Inst::Trap
+            | Inst::Asm { .. } => {
+                return Err(Error::at(0, "an operation SuperH has no selection for"));
+            }
         }
         Ok(())
     }

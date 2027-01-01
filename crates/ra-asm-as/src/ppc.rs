@@ -7,7 +7,8 @@
 //! its letter: `r3`, `f1`, `v2`, `cr7`, each with a `%` before it or without, and `sp` and `rtoc`
 //! for registers one and two. A bit of the condition register is its number, or `eq`, or
 //! `4*cr7+eq`. A 16-bit operand may be a half of an address: `name@ha`, `name@h`, `name@l`, with
-//! `name+8@l` and `(name+8)@l` for a sum.
+//! `name+8@l` and `(name+8)@l` for a sum, and `name@toc@ha` and `name@toc@l` for the halves of
+//! its distance from a 64-bit program's table of contents.
 //!
 //! A name may end in `.` where the instruction has a form that records in the condition
 //! register, and in `o` before it where it has one that records an overflow.
@@ -187,12 +188,20 @@ fn half(operand: &str, range: Range<i64>, quad: bool, late: &mut Late) -> Result
     if let Some((inner, which)) = operand.rsplit_once('@') {
         let inner = inner.trim();
         let inner = inner.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')).unwrap_or(inner);
+        // `name@toc@ha`: the half is of the distance from the table of contents.
+        let (inner, toc) = match inner.strip_suffix("@toc") {
+            Some(inner) => (inner.trim(), true),
+            None => (inner, false),
+        };
         let expr = text::expr(inner).ok_or_else(|| bad(operand))?;
-        let kind = match (which.trim(), quad) {
-            ("ha", false) => RelocKind::PpcHa16,
-            ("h", false) => RelocKind::PpcHi16,
-            ("l", false) => RelocKind::PpcLo16,
-            ("l", true) => RelocKind::PpcLo16Ds,
+        let kind = match (which.trim(), quad, toc) {
+            ("ha", false, false) => RelocKind::PpcHa16,
+            ("h", false, false) => RelocKind::PpcHi16,
+            ("l", false, false) => RelocKind::PpcLo16,
+            ("l", true, false) => RelocKind::PpcLo16Ds,
+            ("ha", false, true) => RelocKind::PpcToc16Ha,
+            ("l", false, true) => RelocKind::PpcToc16Lo,
+            ("l", true, true) => RelocKind::PpcToc16LoDs,
             _ => return Err(bad(operand)),
         };
         return if late.replace((kind, expr)).is_some() { Err(bad(operand)) } else { Ok(0) };
@@ -521,6 +530,8 @@ const GROUPS: &[Group] = &[
             ("stdux", x(31, 181)),
             ("ldarx", x(31, 84)),
             ("stdcx.", x(31, 214) | 1),
+            ("ldbrx", x(31, 532)),
+            ("stdbrx", x(31, 660)),
         ],
     ),
     group(Base, &[G(21), G(16), U(11, 5)], &[("lswi", x(31, 597)), ("stswi", x(31, 725))]),
@@ -1361,6 +1372,43 @@ mod tests {
         assert_eq!(fixup("bla start"), Ok((0x4800_0003, Some((RelocKind::PpcAbs24, "start".to_owned(), 0)))));
         assert_eq!(fixup("addi 3, 3, table"), Err(Error::Symbol("table".to_owned())));
         assert!(matches!(fixup("ld 4, table@ha(3)"), Err(Error::Operands(_))));
+    }
+
+    #[test]
+    fn a_half_of_a_distance_from_the_table_of_contents() {
+        let fixup = |line: &str| encode(ALL, line, 0).map(|(word, fixup)| (word, fixup.map(|f| (f.kind, f.symbol, f.addend))));
+        assert_eq!(fixup("addis 3, 2, entry@toc@ha"), Ok((0x3c62_0000, Some((RelocKind::PpcToc16Ha, "entry".to_owned(), 0)))));
+        assert_eq!(fixup("ld 3, entry@toc@l(3)"), Ok((0xe863_0000, Some((RelocKind::PpcToc16LoDs, "entry".to_owned(), 0)))));
+        assert_eq!(fixup("addi 3, 3, entry+8@toc@l"), Ok((0x3863_0000, Some((RelocKind::PpcToc16Lo, "entry".to_owned(), 8)))));
+        assert!(matches!(fixup("lis 3, entry@toc@h"), Err(Error::Operands(_))));
+    }
+
+    #[test]
+    fn the_doubleword_machine() {
+        assert_eq!(word("cmpd 3, 4", 0), Ok(0x7c23_2000));
+        assert_eq!(word("cmpld 3, 4", 0), Ok(0x7c23_2040));
+        assert_eq!(word("cmpldi 3, 9", 0), Ok(0x2823_0009));
+        assert_eq!(word("mulld 3, 4, 5", 0), Ok(0x7c64_29d2));
+        assert_eq!(word("mulhd 3, 4, 5", 0), Ok(0x7c64_2892));
+        assert_eq!(word("mulhdu 3, 4, 5", 0), Ok(0x7c64_2812));
+        assert_eq!(word("divd 3, 4, 5", 0), Ok(0x7c64_2bd2));
+        assert_eq!(word("divdu 3, 4, 5", 0), Ok(0x7c64_2b92));
+        assert_eq!(word("sld 3, 4, 5", 0), Ok(0x7c83_2836));
+        assert_eq!(word("srd 3, 4, 5", 0), Ok(0x7c83_2c36));
+        assert_eq!(word("srad 3, 4, 5", 0), Ok(0x7c83_2e34));
+        assert_eq!(word("sradi 3, 4, 33", 0), Ok(0x7c83_0e76));
+        assert_eq!(word("clrldi 3, 4, 32", 0), Ok(0x7883_0020));
+        assert_eq!(word("extsw 3, 4", 0), Ok(0x7c83_07b4));
+        assert_eq!(word("cntlzd 3, 4", 0), Ok(0x7c83_0074));
+        assert_eq!(word("ldx 3, 4, 5", 0), Ok(0x7c64_282a));
+        assert_eq!(word("stdx 3, 4, 5", 0), Ok(0x7c64_292a));
+        assert_eq!(word("stdux 1, 1, 0", 0), Ok(0x7c21_016a));
+        assert_eq!(word("ldbrx 3, 4, 5", 0), Ok(0x7c64_2c28));
+        assert_eq!(word("stdbrx 3, 4, 5", 0), Ok(0x7c64_2d28));
+        assert_eq!(word("fcfid 1, 2", 0), Ok(0xfc20_169c));
+        assert_eq!(word("fctidz 1, 2", 0), Ok(0xfc20_165e));
+        assert_eq!(word("fmadd 1, 2, 3, 4", 0), Ok(0xfc22_20fa));
+        assert_eq!(encode(Ppc::default(), "ldbrx 3, 4, 5", 0), Err(Error::Mnemonic("ldbrx".to_owned())));
     }
 
     #[test]

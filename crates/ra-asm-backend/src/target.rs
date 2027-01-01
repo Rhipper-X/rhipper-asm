@@ -15,8 +15,21 @@ pub struct Caps {
     pub double: bool,
     /// It shifts by a count in a register.
     pub variable_shift: bool,
-    /// It divides 32-bit integers.
+    /// It divides integers of a register.
     pub divide: bool,
+    /// The bits of a general register, and of a pointer: 32 or 64. An integer of twice that is
+    /// two registers.
+    pub word: u32,
+    /// It reads and writes memory at any address, whatever the alignment of what is there.
+    pub unaligned: bool,
+    /// A load of fewer bits than a register has leaves the rest of the register zero.
+    pub loads_zero: bool,
+    /// The most a slot of the frame is aligned to, in bytes.
+    pub stack_align: u32,
+    /// It has selections for what only some processors have an instruction for: a count of
+    /// leading zeros, a fused multiplication and addition, a trap, the stack pointer a function
+    /// was entered with, and inline assembly.
+    pub extras: bool,
 }
 
 /// A processor the back end writes code for. Everything before instruction selection asks it
