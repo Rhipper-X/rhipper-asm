@@ -31,6 +31,8 @@ mod project;
 mod ps2;
 mod ps2_c;
 mod ps3;
+mod ps3_back;
+mod ps3_c;
 mod psp;
 mod psp_c;
 mod real_c;
@@ -1131,11 +1133,17 @@ fn command() -> anyhow::Result<()> {
             psp_c::decompile(&pe, &out)?;
             stamp::decompiled(&pe, &out)
         }
+        Command::Decompile { pe, out, .. } if ps3::is_firmware(&pe) || ps3::program(&pe).is_some() => {
+            ps3_c::decompile(&pe, &out)?;
+            stamp::decompiled(&pe, &out)
+        }
         Command::Status { folder, original } => stamp::status(&folder, original.as_deref(), json),
         Command::Report { folder } => made::run(&folder, json),
         Command::Rebuild { from, original, out } => {
             if retro::is_c(&from) {
                 retro::rebuild(&from, &original, &out)?;
+            } else if ps3_c::is_c(&from) {
+                ps3_back::rebuild(&from, &original, &out)?;
             } else if psp_c::is_c(&from) {
                 psp_c::rebuild(&from, &original, &out)?;
             } else if n64_c::is_c(&from) {

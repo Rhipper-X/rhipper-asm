@@ -322,6 +322,68 @@ for all of them.
   PSP with no input stops at the notice that its settings are gone, not at the menu, so that is
   how far a firmware is compared by default.
 
+### The PlayStation 3's programs and modules
+
+`ras decompile` of a PlayStation 3 program, a module or an unpacked firmware's folder writes each
+one's functions as C (`apps/ras/src/ps3_c.rs`, against `ps3.h`), and `ras rebuild` compiles that
+and puts it back (`apps/ras/src/ps3_back.rs`). The C is at the level of the registers: a function
+of the processor is a function of C that takes the same registers, in the order of the
+processor's own convention, so that a function of C and one that stayed machine code call each
+other either way.
+
+- A function's registers are locals, and those its code reads before it writes them are its
+  parameters. What it keeps below the stack pointer it was entered with is in a buffer of its own
+  (`FRAME`); what it reads above that, where a caller passes more than the registers hold, it
+  reads where it is (`ENTRY_SP`).
+- A `switch` is found by its shape: the entry of the table right after the jump, loaded by an
+  index, made an address and moved to the count register. It becomes a `switch` of the index.
+- A module is moved by its loader, which writes halves of addresses into its code. The C has no
+  such halves: it finds each segment from the table of contents in `r2` (`SEG0`, `SEG1` in the
+  module's header) and adds what the loader would have written. The relocations of code that was
+  replaced are made harmless in the rebuilt module.
+- A call through a pointer is made by the instructions themselves (`CALLR`), and so is a call
+  whose result is a number with a fraction (`CALLF`), so that both of a function's results are
+  had. A compiler reads a function's descriptor before the C has written it. Such a call is made
+  in a frame of its own: what is called may write its arguments into the room its caller's
+  frame has for them, and the compiler leaves that room only for the calls it knows of.
+- A call with arguments in memory is made by the instructions too (`CALLS`), which copy those
+  arguments into the frame the call is made in. A compiler that sees the function called
+  would make the call its own way, with the arguments where that function's C has them.
+- A call of the kernel (`SC`) leaves in all eight registers of the arguments what the kernel
+  left there: some calls give more than one result.
+- A function that reads or writes its caller's frame is never made part of another by the
+  compiler (`noinline`): the frame it would find there is that one's caller's.
+- Code that a jump of another function goes to, and that reads a register nothing set or takes
+  one back from a frame it did not put it in, is no function but a piece of the one before it:
+  compilers share the ends of functions. It is written as part of that one, which then never
+  goes over its original (`apart` in `functions.txt`), so that the other's jump still finds it.
+- A function stays machine code, and `functions.txt` says why, when it has an instruction the
+  writer has no words for (the vector unit, the kernel's own registers), moves its stack pointer
+  by what a register holds, is entered in its middle from another function, reads a register as
+  a call left it, or calls through a pointer with arguments in memory. Stubs of other modules'
+  functions and numbers taken for code are counted apart.
+- A compiled function goes over its original if it is no longer. If it is longer it goes after
+  the code, with a jump where the original starts: a module's code segment grows, and the
+  segments linked after it are linked that much further on; a program gets a segment more. The
+  kernel's own programs, linked high, get no room: only what fits goes back.
+
+The compiler that `ras rebuild` runs is the stock `clang` for the 64-bit PowerPC, in the Linux
+beside Windows. This project's own compiler has no PowerPC back end yet; the placing of the
+functions, the calls between them and the module's format are this project's own.
+
+`RAS_PS3_ONLY` (parts of paths, with commas) decompiles only some of a firmware's modules.
+`RAS_PS3_BACK` (parts of folder names) and `RAS_PS3_FUNCTIONS` (a file of function names) put
+back only some of what was compiled, which is how a function of C that does other than its
+original is found: half of them at a time. `RAS_PS3_WATCH` (an address) has a run say what the
+function there is called with and gives, `RAS_PS3_CALLS` every call of the kernel with where it
+was made, and `RAS_PS3_LOADS` where each module is loaded; `RAS_PS3_MAP` has a rebuild say where
+each function went. A compiled function may leave other values than its original in the
+registers no function has to keep, so two runs are compared by their calls of the kernel.
+
+A program is entered with the registers its console gives it, whatever the kernel's library left
+in them when it had set itself up: the library goes on to the kernel's own code, which enters
+the program.
+
 ## Carriers
 
 **The interpreter** (`crates/ra-asm-lift/src/run/console.rs`). `ras run` on an image of a

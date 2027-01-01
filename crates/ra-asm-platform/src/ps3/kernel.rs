@@ -69,6 +69,12 @@ const STACKS: (u32, u32) = (0xd000_0000, 0xe000_0000);
 const OWN: u32 = 0xf000_0000;
 /// The kernel's instructions a thread returns to when its function does: the call that ends it.
 const ENDS: u32 = OWN;
+/// Where the kernel's library goes on to when it has set itself up: the kernel's own code, which
+/// asks to be let into the program. Its descriptor is 16 bytes on, and 48 bytes on is what the
+/// program is entered with: the eight registers of its arguments, then its own entry.
+pub(super) const ENTERS: u32 = OWN + 0x10;
+/// The call that code makes. No call of the console has the number.
+pub(super) const ENTER: u64 = 1022;
 /// One descriptor and one trap for each function no module exports yet.
 const ABSENT: u32 = OWN + 0x1_0000;
 const ABSENT_EACH: u32 = 16;
@@ -270,6 +276,10 @@ impl Process {
         // li r11, 41; sc: the call that ends a thread, with what its function gave.
         memory.set_u32(ENDS, 0x3960_0029);
         memory.set_u32(ENDS + 4, 0x4400_0002);
+        // li r11, 1022; sc, and the descriptor of that.
+        memory.set_u32(ENTERS, 0x3960_0000 | ENTER as u32);
+        memory.set_u32(ENTERS + 4, 0x4400_0002);
+        memory.set_u32(ENTERS + 16, ENTERS);
         Self {
             id,
             parent,
@@ -517,6 +527,11 @@ impl Kernel {
         }
         let (parts, module) = module.placed(&bytes, &to).map_err(|error| format!("{path}: {error:#}"))?;
         let base = to.first().copied().unwrap_or(0) as u32;
+        // `RAS_PS3_LOADS` has a run say what it loads and where: the addresses of a module's
+        // functions are those of its file from there on.
+        if std::env::var_os("RAS_PS3_LOADS").is_some() {
+            eprintln!("loads: {path} at {base:#x}");
+        }
         let loaded: Vec<(u32, u32, u32)> = module
             .segments
             .iter()
@@ -720,8 +735,7 @@ impl Kernel {
         let thread = self.spawn(start, "main", priority, 0x10_0000, true)?;
         let tls = self.modules[program].tls;
         let id = self.threads[thread].id;
-        let ppu = &mut self.threads[thread].ppu;
-        ppu.r[3..11].copy_from_slice(&[
+        let given = [
             count as u64,
             u64::from(argv),
             u64::from(envp),
@@ -730,8 +744,17 @@ impl Kernel {
             u64::from(tls.0),
             u64::from(tls.1),
             u64::from(tls.2),
-        ]);
-        ppu.r[11] = entry;
+        ];
+        // The library is entered with what the program will be, and goes on to the kernel's
+        // own code, which enters the program with all of it again: the library keeps only
+        // some of those registers through what it does first.
+        for (n, value) in given.iter().enumerate() {
+            self.memory.set_u64(ENTERS + 48 + 8 * n as u32, *value);
+        }
+        self.memory.set_u64(ENTERS + 48 + 64, entry);
+        let ppu = &mut self.threads[thread].ppu;
+        ppu.r[3..11].copy_from_slice(&given);
+        ppu.r[11] = u64::from(ENTERS + 16);
         // The size of the pages the program's heap is made of.
         ppu.r[12] = 0x10_0000;
         self.threads[thread].state = State::Ready;

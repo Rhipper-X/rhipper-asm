@@ -1,0 +1,1963 @@
+//! The functions of a `PlayStation 3` program or module as functions of C.
+//!
+//! A function of the processor's code becomes one of C with the same registers for its arguments
+//! and its result, so that either may call the other: the registers are locals, the arguments the
+//! processor's convention passes in registers are parameters, and what the code kept below the
+//! stack pointer it was entered with is kept in a buffer of the function's own. What it reads
+//! above that, where a caller passes the arguments past the eighth, is read where it really is.
+//!
+//! The C is at the level of the registers: an instruction is a statement, a branch a `goto`. A
+//! function that does what this has no words for stays as its machine code, and is said with why
+//! in `functions.txt` ([`Kept`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use ra_asm_format::ps3::module::{LOAD, Module};
+
+/// The header the C is written against.
+const HEADER: &str = include_str!("ps3.h");
+
+/// The registers by number: the general ones, those of numbers with fractions, the fields of the
+/// condition register, and the rest.
+const F: u32 = 32;
+const CR: u32 = 64;
+const LR: u32 = 72;
+const CTR: u32 = 73;
+const CA: u32 = 74;
+const VRSAVE: u32 = 75;
+
+type Set = u128;
+
+fn bit(register: u32) -> Set {
+    1 << register
+}
+
+fn name(register: u32) -> String {
+    match register {
+        0..32 => format!("r{register}"),
+        32..64 => format!("f{}", register - F),
+        64..72 => format!("cr{}", register - CR),
+        LR => "lr".to_owned(),
+        CTR => "ctr".to_owned(),
+        CA => "ca".to_owned(),
+        _ => "vrsave".to_owned(),
+    }
+}
+
+/// Why a function stays as its machine code.
+type Kept = String;
+
+/// What a function takes: how many of the registers of whole numbers from `r3` on, how many of
+/// those of numbers with fractions from `f1` on, and how many words of its caller's stack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Takes {
+    whole: u8,
+    fractions: u8,
+    stack: u8,
+    /// It may read any number of words of its caller's stack.
+    open: bool,
+}
+
+/// Whom a call is of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Callee {
+    At(u32),
+    /// Through the register named: the count register, as a call through a pointer is made.
+    Through(&'static str),
+}
+
+/// Where control goes after an instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Flow {
+    Next,
+    Jump(u32),
+    /// To an address if a condition holds.
+    Branch(u32, String),
+    /// Back to the caller, always or if a condition holds.
+    Return(Option<String>),
+    Call(Callee),
+    /// A call made if a condition holds.
+    CallIf(Callee, String),
+    /// A jump through a register, which leaves the function.
+    Leave(Callee),
+    /// A jump through a table of places in the function: the register that has four times the
+    /// number of the place, and the places.
+    Switch(u32, Vec<u32>),
+    Stop,
+}
+
+/// What is known and kept while a function's instructions are read in their order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    /// The registers that hold the stack pointer of the entry plus a constant.
+    sp: [Option<i32>; 32],
+    /// The words for a callee's arguments in memory that were written since the last call.
+    slots: u32,
+    /// The registers of arguments that have what may be one: all as the function is entered,
+    /// and after a call those of its results and what was written since. Of numbers with
+    /// fractions by the register's number, of whole ones from `r3` on.
+    fractions: u16,
+    ints: u8,
+    /// No call was made since the function was entered: its arguments are where they were.
+    fresh: bool,
+    /// The registers a call left as it pleased and nothing wrote since: all that a function
+    /// need not keep but the two of its result.
+    stale: Set,
+    /// The registers a function keeps for its caller that nothing wrote since the entry, and
+    /// those of them (and the link register) that were put in the function's frame.
+    unset: Set,
+    saved: Set,
+}
+
+/// The registers a function keeps for its caller.
+fn kept_for_caller() -> Set {
+    (14..32).fold(0, |all, n| all | bit(n) | bit(F + n))
+}
+
+/// The registers that have nothing a function may read as it is entered: those it keeps for
+/// its caller, but to put them away, and those that are nobody's.
+fn unset() -> Set {
+    kept_for_caller() | bit(0) | bit(11) | bit(12) | bit(CTR) | bit(CA) | bit(F)
+}
+
+/// The registers that have nothing of use after a call.
+fn stale() -> Set {
+    let mut all = bit(0) | bit(CTR) | bit(CA) | bit(F);
+    for n in 4..13 {
+        all |= bit(n);
+    }
+    for n in 2..14 {
+        all |= bit(F + n);
+    }
+    all
+}
+
+impl State {
+    fn meet(&mut self, other: &Self) -> bool {
+        let before = self.clone();
+        for (mine, theirs) in self.sp.iter_mut().zip(&other.sp) {
+            if mine != theirs {
+                *mine = None;
+            }
+        }
+        self.slots |= other.slots;
+        self.fractions |= other.fractions;
+        self.ints |= other.ints;
+        self.fresh &= other.fresh;
+        self.stale |= other.stale;
+        self.unset &= other.unset;
+        self.saved &= other.saved;
+        *self != before
+    }
+}
+
+/// One instruction, read: its statements, and what it reads and writes.
+#[derive(Debug, Clone)]
+struct Ctx {
+    state: State,
+    reads: Set,
+    writes: Set,
+    out: Vec<String>,
+    /// The lowest place below the entry's stack pointer that is named.
+    low: i32,
+    link: bool,
+    above: bool,
+    /// How many words of the caller's arguments in memory are read.
+    stack: u8,
+    /// The address of the caller's arguments in memory is taken.
+    open: bool,
+    /// The entry's stack pointer is named as a value.
+    frame: bool,
+    /// The address the loader writes a half of into this instruction, and which half.
+    moved: Option<(u8, String)>,
+    /// The registers read only to be put in the function's frame.
+    saves: Set,
+    /// What shows that this is no function's start but code of the middle of one.
+    piece: Option<String>,
+}
+
+impl Ctx {
+    fn new(state: State) -> Self {
+        Self {
+            state,
+            reads: 0,
+            writes: 0,
+            out: Vec::new(),
+            low: 0,
+            link: false,
+            above: false,
+            stack: 0,
+            open: false,
+            frame: false,
+            moved: None,
+            saves: 0,
+            piece: None,
+        }
+    }
+
+    fn g(&mut self, n: u32) -> String {
+        self.reads |= bit(n);
+        name(n)
+    }
+
+    fn gw(&mut self, n: u32) -> String {
+        self.writes |= bit(n);
+        if n < 32 {
+            self.state.sp[n as usize] = None;
+        }
+        if (F + 1..F + 14).contains(&n) {
+            self.state.fractions |= 1 << (n - F);
+        }
+        if (3..11).contains(&n) {
+            self.state.ints |= 1 << (n - 3);
+        }
+        name(n)
+    }
+
+    fn say(&mut self, text: String) {
+        self.out.push(text);
+    }
+
+    /// The address that is the entry's stack pointer plus a constant.
+    fn place(&mut self, o: i32) -> String {
+        if o < 0 {
+            self.low = self.low.min(o);
+            format!("sp - {}", -i64::from(o))
+        } else if o < 48 {
+            self.link = true;
+            format!("link + {o}")
+        } else {
+            self.above = true;
+            format!("above + {o}")
+        }
+    }
+
+    /// The entry's stack pointer plus a constant as a value a register holds.
+    fn value(&mut self, o: i32) -> String {
+        if o == 0 {
+            self.frame = true;
+            "sp".to_owned()
+        } else {
+            self.place(o)
+        }
+    }
+
+    /// The address a register and a displacement make, and what is known of it.
+    fn ea(&mut self, ra: u32, d: i32) -> (String, Option<i32>) {
+        if let Some((4 | 57, whole)) = &self.moved {
+            let half = format!("LO({whole})");
+            self.moved = None;
+            return (if ra == 0 { half } else { format!("{} + {half}", self.g(ra)) }, None);
+        }
+        if ra != 0 {
+            if let Some(k) = self.state.sp[ra as usize] {
+                let o = k + d;
+                return (self.place(o), Some(o));
+            }
+        }
+        if ra == 0 {
+            return (format!("{}", i64::from(d) as u32), None);
+        }
+        let r = self.g(ra);
+        (offset(&r, i64::from(d)), None)
+    }
+
+    /// The address two registers make.
+    fn eax(&mut self, ra: u32, rb: u32) -> String {
+        let b = self.g(rb);
+        if ra == 0 { b } else { format!("{} + {b}", self.g(ra)) }
+    }
+
+    fn loaded(&mut self, known: Option<i32>) {
+        if let Some(o) = known.filter(|&o| o >= 112) {
+            self.stack = self.stack.max(((o - 112) / 8 + 1).min(32) as u8);
+        }
+    }
+
+    fn stored(&mut self, known: Option<i32>) {
+        if let (Some(o), Some(k)) = (known, self.state.sp[1]) {
+            let from = o - k;
+            if (112..112 + 8 * 16).contains(&from) {
+                self.state.slots |= 1 << ((from - 112) / 8);
+            }
+        }
+    }
+
+    /// `cr0` as the result of an instruction that records compares with zero.
+    fn record(&mut self, result: &str, rc: bool) {
+        if rc {
+            let cr = self.gw(CR);
+            self.say(format!("{cr} = CMP((s64){result}, 0);"));
+        }
+    }
+}
+
+/// A register's name with a constant added.
+fn offset(r: &str, d: i64) -> String {
+    match d {
+        0 => r.to_owned(),
+        d if d > 0 => format!("{r} + {d}"),
+        d => format!("{r} - {}", -d),
+    }
+}
+
+/// A constant as C writes it.
+fn constant(value: i64) -> String {
+    if (-0x8000..0x1_0000).contains(&value) { format!("{value}") } else { format!("{:#x}ull", value as u64) }
+}
+
+/// The mask of the bits from `mb` to `me`, the first being the highest of 64, around the end if
+/// `mb` is past `me`.
+fn mask(mb: u32, me: u32) -> u64 {
+    let (from, to) = (!0u64 >> mb, !0u64 << (63 - me));
+    if mb <= me { from & to } else { from | to }
+}
+
+/// The condition a branch is taken under; none if it always is.
+fn condition(w: u32, c: &mut Ctx) -> Option<String> {
+    let (bo, bi) = ((w >> 21) & 31, (w >> 16) & 31);
+    let mut parts = Vec::new();
+    if bo & 4 == 0 {
+        c.reads |= bit(CTR);
+        c.writes |= bit(CTR);
+        parts.push(format!("--ctr {} 0", if bo & 2 != 0 { "==" } else { "!=" }));
+    }
+    if bo & 16 == 0 {
+        let field = c.g(CR + bi / 4);
+        let holds = format!("{field} & {}", 8 >> (bi & 3));
+        parts.push(if bo & 8 != 0 { format!("({holds})") } else { format!("!({holds})") });
+    }
+    (!parts.is_empty()).then(|| parts.join(" && "))
+}
+
+/// What a trap compares for.
+fn trap(to: u32, a: &str, b: &str, wide: bool) -> String {
+    let (signed, unsigned) = if wide { ("s64", "u64") } else { ("s32", "u32") };
+    let mut parts = Vec::new();
+    for (flag, how, ty) in [(16, "<", signed), (8, ">", signed), (4, "==", unsigned), (2, "<", unsigned), (1, ">", unsigned)] {
+        if to & flag != 0 {
+            parts.push(format!("({ty}){a} {how} ({ty}){b}"));
+        }
+    }
+    if parts.is_empty() { "0".to_owned() } else { parts.join(" || ") }
+}
+
+/// Reads one instruction: its statements go to the context, and where control goes is given.
+#[expect(clippy::too_many_lines, reason = "one arm an instruction")]
+fn step(w: u32, pc: u32, c: &mut Ctx) -> Result<Flow, Kept> {
+    let op = w >> 26;
+    let (rt, ra, rb) = ((w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31);
+    let rs = rt;
+    let simm = i32::from(w as u16 as i16);
+    let uimm = u64::from(w & 0xffff);
+    let rc = w & 1 != 0;
+    let xo = (w >> 1) & 0x3ff;
+    let unknown = || Err(format!("an instruction this has no words for, {w:#010x}"));
+    match op {
+        2 | 3 => {
+            let a = c.g(ra);
+            if rt == 31 && ra == 0 && simm == 0 {
+                c.say("TRAP();".to_owned());
+                return Ok(Flow::Stop);
+            }
+            c.say(format!("if ({}) TRAP();", trap(rt, &a, &simm.to_string(), op == 2)));
+        }
+        7 => {
+            let a = c.g(ra);
+            let d = c.gw(rt);
+            c.say(format!("{d} = {a} * (u64){simm};"));
+        }
+        8 | 12 | 13 => {
+            let a = c.g(ra);
+            c.writes |= bit(CA);
+            let d = c.gw(rt);
+            let (a, carry) = if op == 8 { (format!("~{a}"), 1) } else { (a, 0) };
+            c.say(format!("{d} = ADD3({a}, (u64){simm}, {carry}, &ca);"));
+            c.record(&d, op == 13);
+        }
+        10 | 11 => {
+            let wide = w >> 21 & 1 != 0;
+            let a = c.g(ra);
+            let field = c.gw(CR + (w >> 23 & 7));
+            let ty = match (op, wide) {
+                (10, false) => "u32",
+                (10, true) => "u64",
+                (_, false) => "s32",
+                (_, true) => "s64",
+            };
+            let b = if op == 10 { format!("({ty}){uimm}") } else { format!("({ty}){simm}") };
+            c.say(format!("{field} = CMP(({ty}){a}, {b});"));
+        }
+        14 | 15 if c.moved.is_some() => {
+            let half = match (op, c.moved.take()) {
+                (14, Some((4, whole))) => format!("LO({whole})"),
+                (15, Some((6, whole))) => format!("HA({whole})"),
+                (15, Some((5, whole))) => format!("HI({whole})"),
+                _ => return Err("an address in its code that the loader changes".to_owned()),
+            };
+            let text = if ra == 0 { half } else { format!("{} + {half}", c.g(ra)) };
+            let d = c.gw(rt);
+            c.say(format!("{d} = {text};"));
+        }
+        24 if matches!(c.moved, Some((4, _))) => {
+            let Some((_, whole)) = c.moved.take() else { return unknown() };
+            let s = c.g(rs);
+            let d = c.gw(ra);
+            c.say(format!("{d} = {s} | LO16({whole});"));
+        }
+        25 if matches!(c.moved, Some((5 | 6, _))) => {
+            let Some((kind, whole)) = c.moved.take() else { return unknown() };
+            let s = c.g(rs);
+            let d = c.gw(ra);
+            c.say(format!("{d} = {s} | ({}({whole}) & 0xffff0000ull);", if kind == 6 { "HA" } else { "HI" }));
+        }
+        14 | 15 => {
+            let value = if op == 14 { i64::from(simm) } else { i64::from(simm) << 16 };
+            let known = if ra == 0 || op == 15 { None } else { c.state.sp[ra as usize] };
+            if let Some(k) = known {
+                let o = k + simm;
+                let text = c.value(o);
+                // The address of what a caller passed in memory: it may read any number of them.
+                c.open |= o >= 48;
+                let d = c.gw(rt);
+                c.say(format!("{d} = {text};"));
+                c.state.sp[rt as usize] = Some(o);
+            } else if ra == 0 {
+                let d = c.gw(rt);
+                c.say(format!("{d} = {};", constant(value)));
+            } else {
+                let a = c.g(ra);
+                let d = c.gw(rt);
+                c.say(format!("{d} = {};", offset(&a, value)));
+            }
+        }
+        16 => {
+            if w & 2 != 0 {
+                return Err("a branch to a fixed address".to_owned());
+            }
+            let target = pc.wrapping_add_signed(i32::from((w & 0xfffc) as u16 as i16));
+            if w & 1 != 0 {
+                return match condition(w, c) {
+                    Some(holds) if target != pc + 4 => Ok(Flow::CallIf(Callee::At(target), holds)),
+                    _ => Err("a call that only reads where it is".to_owned()),
+                };
+            }
+            return Ok(match condition(w, c) {
+                Some(holds) => Flow::Branch(target, holds),
+                None => Flow::Jump(target),
+            });
+        }
+        17 => {
+            let number = c.g(11);
+            let arguments: Vec<String> = (3..11).map(|n| c.g(n)).collect();
+            // The kernel gives its results in the registers of the arguments.
+            for n in 3..11 {
+                c.gw(n);
+            }
+            c.say(format!("SC({number}, {});", arguments.join(", ")));
+        }
+        18 => {
+            if w & 2 != 0 {
+                return Err("a branch to a fixed address".to_owned());
+            }
+            let target = pc.wrapping_add_signed(((w & 0x03ff_fffc) as i32) << 6 >> 6);
+            if w & 1 == 0 {
+                return Ok(Flow::Jump(target));
+            }
+            if target == pc + 4 {
+                return Err("a call that only reads where it is".to_owned());
+            }
+            return Ok(Flow::Call(Callee::At(target)));
+        }
+        19 => match xo {
+            16 | 528 => {
+                let through = if xo == 16 { "lr" } else { "ctr" };
+                let holds = condition(w, c);
+                return match (xo, rc, holds) {
+                    (16, false, holds) => Ok(Flow::Return(holds)),
+                    (528, false, None) => {
+                        c.reads |= bit(CTR);
+                        Ok(Flow::Leave(Callee::Through(through)))
+                    }
+                    (528, true, None) => {
+                        c.reads |= bit(CTR);
+                        Ok(Flow::Call(Callee::Through(through)))
+                    }
+                    _ => Err("a call through a register under a condition, or back through the link".to_owned()),
+                };
+            }
+            0 => {
+                let from = c.g(CR + (w >> 18 & 7));
+                let to = c.gw(CR + (w >> 23 & 7));
+                c.say(format!("{to} = {from};"));
+            }
+            33 | 129 | 193 | 225 | 257 | 289 | 417 | 449 => {
+                let part = |c: &mut Ctx, b: u32| format!("!!({} & {})", c.g(CR + b / 4), 8 >> (b & 3));
+                let (a, b) = (part(c, ra), part(c, rb));
+                let holds = match xo {
+                    33 => format!("!({a} | {b})"),
+                    129 => format!("{a} & !{b}"),
+                    193 => format!("{a} ^ {b}"),
+                    225 => format!("!({a} & {b})"),
+                    257 => format!("{a} & {b}"),
+                    289 => format!("!({a} ^ {b})"),
+                    417 => format!("{a} | !{b}"),
+                    _ => format!("{a} | {b}"),
+                };
+                c.reads |= bit(CR + rt / 4);
+                let field = c.gw(CR + rt / 4);
+                c.say(format!("CRBIT({field}, {}, {holds});", 8 >> (rt & 3)));
+            }
+            150 => c.say("ISYNC();".to_owned()),
+            _ => return unknown(),
+        },
+        20 | 21 | 23 => {
+            let (mb, me) = ((w >> 6) & 31, (w >> 1) & 31);
+            let m = mask(mb + 32, me + 32);
+            let s = c.g(rs);
+            let text = match op {
+                21 if mb <= me && rb == 0 => format!("{s} & {m:#x}"),
+                21 if mb == 0 && me == 31 - rb => format!("Z32({s} << {rb})"),
+                21 if me == 31 && mb == 32 - rb => format!("Z32({s}) >> {mb}"),
+                21 if mb <= me => format!("ROTL32({s}, {rb}) & {m:#x}"),
+                21 => format!("ROTW({s}, {rb}) & {m:#x}ull"),
+                20 => {
+                    let old = c.g(ra);
+                    format!("({old} & ~{m:#x}ull) | (ROTW({s}, {rb}) & {m:#x}ull)")
+                }
+                _ => {
+                    let by = c.g(rb);
+                    format!("ROTW({s}, {by}) & {m:#x}ull")
+                }
+            };
+            let d = c.gw(ra);
+            c.say(format!("{d} = {text};"));
+            c.record(&d, rc);
+        }
+        24..=29 => {
+            if op == 24 && rs == 0 && ra == 0 && uimm == 0 {
+                return Ok(Flow::Next);
+            }
+            let s = c.g(rs);
+            let value = if op % 2 == 1 { uimm << 16 } else { uimm };
+            let how = ["|", "|", "^", "^", "&", "&"][(op - 24) as usize];
+            let known = c.state.sp[rs as usize];
+            let d = c.gw(ra);
+            if value == 0 && op < 28 {
+                c.say(format!("{d} = {s};"));
+                c.state.sp[ra as usize] = known;
+            } else {
+                c.say(format!("{d} = {s} {how} {value:#x};"));
+            }
+            c.record(&d, op >= 28);
+        }
+        30 => {
+            let sh = rb | (w >> 1 & 1) << 5;
+            let m6 = (w >> 6 & 31) | (w >> 5 & 1) << 5;
+            let s = c.g(rs);
+            let text = match (w >> 2 & 7, w >> 1 & 15) {
+                (0, _) if sh == 0 => format!("{s} & {:#x}ull", mask(m6, 63)),
+                (0, _) if m6 == 64 - sh => format!("{s} >> {m6}"),
+                (0, _) => format!("ROTL64({s}, {sh}) & {:#x}ull", mask(m6, 63)),
+                (1, _) if m6 == 63 - sh => format!("{s} << {sh}"),
+                (1, _) => format!("ROTL64({s}, {sh}) & {:#x}ull", mask(0, m6)),
+                (2, _) => format!("ROTL64({s}, {sh}) & {:#x}ull", mask(m6, 63 - sh)),
+                (3, _) => {
+                    let (old, m) = (c.g(ra), mask(m6, 63 - sh));
+                    format!("({old} & ~{m:#x}ull) | (ROTL64({s}, {sh}) & {m:#x}ull)")
+                }
+                (_, 8) => format!("ROTL64({s}, {}) & {:#x}ull", c.g(rb), mask(m6, 63)),
+                (_, 9) => format!("ROTL64({s}, {}) & {:#x}ull", c.g(rb), mask(0, m6)),
+                _ => return unknown(),
+            };
+            let d = c.gw(ra);
+            c.say(format!("{d} = {text};"));
+            c.record(&d, rc);
+        }
+        31 => return extended(w, c),
+        32..=45 | 48..=55 => {
+            // The loads and stores with a displacement: the kind, whether it stores, whether it
+            // moves the base.
+            let (kind, stores, moves) = match op {
+                32 | 33 => ("U32", false, op == 33),
+                34 | 35 => ("U8", false, op == 35),
+                36 | 37 => ("U32", true, op == 37),
+                38 | 39 => ("U8", true, op == 39),
+                40 | 41 => ("U16", false, op == 41),
+                42 | 43 => ("(u64)(s64)(s16)U16", false, op == 43),
+                44 | 45 => ("U16", true, op == 45),
+                48 | 49 => ("F32", false, op == 49),
+                50 | 51 => ("F64", false, op == 51),
+                52 | 53 => ("F32", true, op == 53),
+                54 | 55 => ("F64", true, op == 55),
+                _ => return unknown(),
+            };
+            let register = if op >= 48 { F + rt } else { rt };
+            access(c, kind, register, ra, simm, stores, moves);
+        }
+        46 | 47 => {
+            let (at, _) = c.ea(ra, simm);
+            for n in rt..32 {
+                let place = format!("U32({at} + {})", 4 * (n - rt));
+                if op == 46 {
+                    let d = c.gw(n);
+                    c.say(format!("{d} = {place};"));
+                } else {
+                    let s = c.g(n);
+                    c.say(format!("{place} = {s};"));
+                }
+            }
+        }
+        58 | 62 => {
+            let d = simm & !3;
+            match (op, w & 3) {
+                (58, 0 | 1) => access(c, "U64", rt, ra, d, false, w & 3 == 1),
+                (58, 2) => access(c, "(u64)(s64)(s32)U32", rt, ra, d, false, false),
+                (62, 0 | 1) => access(c, "U64", rt, ra, d, true, w & 3 == 1),
+                _ => return unknown(),
+            }
+        }
+        59 | 63 => return fractions(w, c),
+        _ => return unknown(),
+    }
+    Ok(Flow::Next)
+}
+
+/// A load or a store at a register and a displacement.
+fn access(c: &mut Ctx, kind: &str, register: u32, ra: u32, d: i32, stores: bool, moves: bool) {
+    // What is stored is read before the base moves: the stack pointer stores itself.
+    let value = if stores { c.g(register) } else { String::new() };
+    let (at, known) = c.ea(ra, d);
+    // A register kept for the caller is put in the frame and taken back from it; what takes one
+    // back that was never put there is the end of a function whose start is elsewhere.
+    let kept = kept_for_caller() & bit(register) != 0 && known.is_some();
+    if stores && kept {
+        c.saves |= bit(register);
+        c.state.saved |= bit(register);
+    }
+    if stores && known == Some(16) {
+        c.state.saved |= bit(LR);
+    }
+    if !stores && kept && c.state.saved & bit(register) == 0 {
+        c.piece = Some(format!("it takes {} back from a frame it did not put it in", name(register)));
+    }
+    if !stores && known == Some(16) && c.state.saved & bit(LR) == 0 {
+        c.piece = Some("it takes back where it returns to from a frame it did not put that in".to_owned());
+    }
+    if stores {
+        c.stored(known);
+        let value = if kind == "F32" { format!("(float){value}") } else { value };
+        c.say(format!("{kind}({at}) = {value};"));
+    } else {
+        c.loaded(known);
+        // The stack pointer read back from where the function's own frame starts is the one
+        // the function was entered with, which it stored there.
+        let back = register < 32 && known.is_some() && known == c.state.sp[1] && matches!(kind, "U64" | "U32");
+        // The table of contents read back after a call of another module's function: that
+        // one kept it in the frame the call was really made from, which is the compiler's.
+        let contents = register == 2 && known.is_some() && known == c.state.sp[1].map(|k| k + 40);
+        let into = c.gw(register);
+        c.say(if contents { format!("{into} = TOC();") } else { format!("{into} = {kind}({at});") });
+        if back {
+            c.state.sp[register as usize] = Some(0);
+        }
+    }
+    if moves && ra != 0 {
+        let to = known.map_or(at, |o| c.value(o));
+        let base = c.gw(ra);
+        c.say(format!("{base} = {to};"));
+        c.state.sp[ra as usize] = known;
+    }
+}
+
+/// The instructions of the extended group.
+#[expect(clippy::too_many_lines, reason = "one arm an instruction")]
+fn extended(w: u32, c: &mut Ctx) -> Result<Flow, Kept> {
+    let (rt, ra, rb) = ((w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31);
+    let rs = rt;
+    let rc = w & 1 != 0;
+    let xo = (w >> 1) & 0x3ff;
+    let unknown = || Err(format!("an instruction this has no words for, {w:#010x}"));
+    // The loads and stores by two registers.
+    let by_two = match xo {
+        87 | 119 => Some(("U8", false, xo == 119, rt)),
+        279 | 311 => Some(("U16", false, xo == 311, rt)),
+        343 | 375 => Some(("(u64)(s64)(s16)U16", false, xo == 375, rt)),
+        23 | 55 => Some(("U32", false, xo == 55, rt)),
+        341 | 373 => Some(("(u64)(s64)(s32)U32", false, xo == 373, rt)),
+        21 | 53 => Some(("U64", false, xo == 53, rt)),
+        215 | 247 => Some(("U8", true, xo == 247, rt)),
+        407 | 439 => Some(("U16", true, xo == 439, rt)),
+        151 | 183 => Some(("U32", true, xo == 183, rt)),
+        149 | 181 => Some(("U64", true, xo == 181, rt)),
+        535 | 567 => Some(("F32", false, xo == 567, F + rt)),
+        599 | 631 => Some(("F64", false, xo == 631, F + rt)),
+        663 | 695 => Some(("F32", true, xo == 695, F + rt)),
+        727 | 759 => Some(("F64", true, xo == 759, F + rt)),
+        _ => None,
+    };
+    if let Some((kind, stores, moves, register)) = by_two {
+        if moves && ra == 1 {
+            return Err("a stack that grows by what a register says".to_owned());
+        }
+        let value = if stores { c.g(register) } else { String::new() };
+        let at = c.eax(ra, rb);
+        if stores {
+            let value = if kind == "F32" { format!("(float){value}") } else { value };
+            c.say(format!("{kind}({at}) = {value};"));
+        } else {
+            let into = c.gw(register);
+            c.say(format!("{into} = {kind}({at});"));
+        }
+        if moves && ra != 0 {
+            let base = c.gw(ra);
+            c.say(format!("{base} = {at};"));
+        }
+        return Ok(Flow::Next);
+    }
+    // The arithmetic of two registers, whose overflow is not kept.
+    let sum = match xo & 0x1ff {
+        _ if xo & 0x200 != 0
+            && matches!(xo & 0x1ff, 8 | 10 | 40 | 104 | 136 | 138 | 200 | 202 | 232 | 234 | 233 | 235 | 266 | 457 | 459 | 489 | 491) =>
+        {
+            return Err("arithmetic that keeps its overflow".to_owned());
+        }
+        266 => Some("{a} + {b}"),
+        40 => Some("{b} - {a}"),
+        104 => Some("-{a}"),
+        235 => Some("(u64)(S32({a}) * S32({b}))"),
+        233 => Some("{a} * {b}"),
+        75 => Some("(u64)((S32({a}) * S32({b})) >> 32)"),
+        11 => Some("(Z32({a}) * Z32({b})) >> 32"),
+        73 => Some("MULHD({a}, {b})"),
+        9 => Some("MULHDU({a}, {b})"),
+        491 => Some("DIVW({a}, {b})"),
+        459 => Some("DIVWU({a}, {b})"),
+        489 => Some("DIVD({a}, {b})"),
+        457 => Some("DIVDU({a}, {b})"),
+        10 => Some("ADD3({a}, {b}, 0, &ca)"),
+        8 => Some("ADD3(~{a}, {b}, 1, &ca)"),
+        138 => Some("ADD3({a}, {b}, ca, &ca)"),
+        136 => Some("ADD3(~{a}, {b}, ca, &ca)"),
+        202 => Some("ADD3({a}, 0, ca, &ca)"),
+        200 => Some("ADD3(~{a}, 0, ca, &ca)"),
+        234 => Some("ADD3({a}, ~0ull, ca, &ca)"),
+        232 => Some("ADD3(~{a}, ~0ull, ca, &ca)"),
+        _ => None,
+    };
+    // Those numbers are of nine bits; the others of the group are of ten and must not be taken
+    // for them.
+    let nine =
+        matches!(xo, 266 | 40 | 104 | 235 | 233 | 75 | 11 | 73 | 9 | 491 | 459 | 489 | 457 | 10 | 8 | 138 | 136 | 202 | 200 | 234 | 232);
+    if let Some(form) = sum.filter(|_| nine) {
+        let a = c.g(ra);
+        let b = if form.contains("{b}") { c.g(rb) } else { String::new() };
+        if form.contains("ca,") {
+            c.reads |= bit(CA);
+        }
+        if form.contains("&ca") {
+            c.writes |= bit(CA);
+        }
+        let d = c.gw(rt);
+        c.say(format!("{d} = {};", form.replace("{a}", &a).replace("{b}", &b)));
+        c.record(&d, rc);
+        return Ok(Flow::Next);
+    }
+    // The logic of two registers, which writes the second field.
+    let logic = match xo {
+        28 => Some("{s} & {b}"),
+        60 => Some("{s} & ~{b}"),
+        444 => Some("{s} | {b}"),
+        412 => Some("{s} | ~{b}"),
+        316 => Some("{s} ^ {b}"),
+        476 => Some("~({s} & {b})"),
+        124 => Some("~({s} | {b})"),
+        284 => Some("~({s} ^ {b})"),
+        24 => Some("SLW({s}, {b})"),
+        536 => Some("SRW({s}, {b})"),
+        27 => Some("SLD({s}, {b})"),
+        539 => Some("SRD({s}, {b})"),
+        792 => Some("SRAW({s}, {b}, &ca)"),
+        794 => Some("SRAD({s}, {b}, &ca)"),
+        _ => None,
+    };
+    if let Some(form) = logic {
+        let s = c.g(rs);
+        let known = if xo == 444 && rs == rb { c.state.sp[rs as usize] } else { None };
+        let b = c.g(rb);
+        if form.contains("&ca") {
+            c.writes |= bit(CA);
+        }
+        let d = c.gw(ra);
+        if xo == 444 && rs == rb {
+            c.say(format!("{d} = {s};"));
+            c.state.sp[ra as usize] = known;
+        } else if xo == 124 && rs == rb {
+            c.say(format!("{d} = ~{s};"));
+        } else {
+            c.say(format!("{d} = {};", form.replace("{s}", &s).replace("{b}", &b)));
+        }
+        c.record(&d, rc);
+        return Ok(Flow::Next);
+    }
+    match xo {
+        0 | 32 => {
+            let wide = w >> 21 & 1 != 0;
+            let (a, b) = (c.g(ra), c.g(rb));
+            let field = c.gw(CR + (w >> 23 & 7));
+            let ty = match (xo, wide) {
+                (32, false) => "u32",
+                (32, true) => "u64",
+                (_, false) => "s32",
+                (_, true) => "s64",
+            };
+            c.say(format!("{field} = CMP(({ty}){a}, ({ty}){b});"));
+        }
+        4 | 68 => {
+            if rt == 31 && ra == 0 && rb == 0 {
+                c.say("TRAP();".to_owned());
+                return Ok(Flow::Stop);
+            }
+            let (a, b) = (c.g(ra), c.g(rb));
+            c.say(format!("if ({}) TRAP();", trap(rt, &a, &b, xo == 68)));
+        }
+        954 | 922 | 986 | 26 | 58 => {
+            let s = c.g(rs);
+            let d = c.gw(ra);
+            let text = match xo {
+                954 => format!("(u64)(s64)(s8){s}"),
+                922 => format!("(u64)(s64)(s16){s}"),
+                986 => format!("(u64)S32({s})"),
+                26 => format!("CLZ32({s})"),
+                _ => format!("CLZ64({s})"),
+            };
+            c.say(format!("{d} = {text};"));
+            c.record(&d, rc);
+        }
+        824 => {
+            let s = c.g(rs);
+            c.writes |= bit(CA);
+            let d = c.gw(ra);
+            c.say(format!("{d} = SRAW({s}, {rb}, &ca);"));
+            c.record(&d, rc);
+        }
+        826 | 827 => {
+            let s = c.g(rs);
+            c.writes |= bit(CA);
+            let d = c.gw(ra);
+            c.say(format!("{d} = SRAD({s}, {}, &ca);", rb | (w >> 1 & 1) << 5));
+            c.record(&d, rc);
+        }
+        790 | 534 => {
+            let at = c.eax(ra, rb);
+            let d = c.gw(rt);
+            c.say(if xo == 790 { format!("{d} = SWAP16(U16({at}));") } else { format!("{d} = SWAP32(U32({at}));") });
+        }
+        918 | 662 => {
+            let s = c.g(rs);
+            let at = c.eax(ra, rb);
+            c.say(if xo == 918 { format!("U16({at}) = SWAP16({s});") } else { format!("U32({at}) = SWAP32({s});") });
+        }
+        983 => {
+            let value = c.g(F + rt);
+            let at = c.eax(ra, rb);
+            c.say(format!("U32({at}) = (u32)BITS({value});"));
+        }
+        20 | 84 => {
+            let at = c.eax(ra, rb);
+            let d = c.gw(rt);
+            c.say(format!("{d} = {}({at});", if xo == 20 { "LWARX" } else { "LDARX" }));
+        }
+        150 | 214 => {
+            let s = c.g(rs);
+            let at = c.eax(ra, rb);
+            let field = c.gw(CR);
+            c.say(format!("{field} = {}({s}, {at});", if xo == 150 { "STWCX" } else { "STDCX" }));
+        }
+        1014 => {
+            let at = c.eax(ra, rb);
+            c.say(format!("DCBZ({at});"));
+        }
+        // What only tells the cache.
+        278 | 246 | 86 | 54 | 982 => {}
+        598 => c.say("SYNC();".to_owned()),
+        854 => c.say("EIEIO();".to_owned()),
+        339 | 371 => {
+            let spr = ra | rb << 5;
+            let from = match spr {
+                8 => c.g(LR),
+                9 => c.g(CTR),
+                256 => c.g(VRSAVE),
+                1 => format!("({} << 29)", c.g(CA)),
+                268 | 269 if xo == 371 => "MFTB()".to_owned(),
+                _ => return Err(format!("a register of the processor's own, {spr}")),
+            };
+            let d = c.gw(rt);
+            c.say(format!("{d} = {from};"));
+        }
+        467 => {
+            let spr = ra | rb << 5;
+            let s = c.g(rs);
+            match spr {
+                8 | 9 | 256 => {
+                    let d = c.gw(if spr == 8 {
+                        LR
+                    } else if spr == 9 {
+                        CTR
+                    } else {
+                        VRSAVE
+                    });
+                    c.say(format!("{d} = {s};"));
+                }
+                1 => {
+                    let d = c.gw(CA);
+                    c.say(format!("{d} = {s} >> 29 & 1;"));
+                }
+                _ => return Err(format!("a register of the processor's own, {spr}")),
+            }
+        }
+        19 => {
+            // All the fields, or the one a mask names.
+            let one = w >> 20 & 1 != 0;
+            let fields: Vec<u32> = (0..8).filter(|n| !one || w >> (19 - n) & 1 != 0).collect();
+            let parts: Vec<String> = fields.iter().map(|&n| format!("{} << {}", c.g(CR + n), 28 - 4 * n)).collect();
+            let d = c.gw(rt);
+            c.say(format!("{d} = {};", parts.join(" | ")));
+        }
+        144 => {
+            let s = c.g(rs);
+            for n in (0..8).filter(|n| w >> (19 - n) & 1 != 0) {
+                let field = c.gw(CR + n);
+                c.say(format!("{field} = {s} >> {} & 15;", 28 - 4 * n));
+            }
+        }
+        _ => return unknown(),
+    }
+    Ok(Flow::Next)
+}
+
+/// The instructions of numbers with fractions.
+fn fractions(w: u32, c: &mut Ctx) -> Result<Flow, Kept> {
+    let op = w >> 26;
+    let (frt, fra, frb, frc) = (F + ((w >> 21) & 31), F + ((w >> 16) & 31), F + ((w >> 11) & 31), F + ((w >> 6) & 31));
+    let unknown = || Err(format!("an instruction this has no words for, {w:#010x}"));
+    if w & 1 != 0 {
+        return Err("arithmetic of fractions that records".to_owned());
+    }
+    let single = op == 59;
+    let five = match (w >> 1) & 31 {
+        18 => Some("{a} / {b}"),
+        20 => Some("{a} - {b}"),
+        21 => Some("{a} + {b}"),
+        25 => Some("{a} * {c}"),
+        22 if single => Some("FSQRTS({b})"),
+        22 => Some("FSQRT({b})"),
+        24 if single => Some("FRES({b})"),
+        26 if !single => Some("FRSQRTE({b})"),
+        23 if !single => Some("FSEL({a}, {c}, {b})"),
+        28 => Some("__builtin_fma({a}, {c}, -{b})"),
+        29 => Some("__builtin_fma({a}, {c}, {b})"),
+        30 => Some("-__builtin_fma({a}, {c}, -{b})"),
+        31 => Some("-__builtin_fma({a}, {c}, {b})"),
+        _ => None,
+    };
+    // The numbers of five bits are those whose sixth is set; the others are of ten.
+    if let Some(form) = five.filter(|_| w >> 5 & 1 != 0) {
+        let read = |c: &mut Ctx, key: &str, register: u32| if form.contains(key) { c.g(register) } else { String::new() };
+        let (a, b, cc) = (read(c, "{a}", fra), read(c, "{b}", frb), read(c, "{c}", frc));
+        let d = c.gw(frt);
+        let text = form.replace("{a}", &a).replace("{b}", &b).replace("{c}", &cc);
+        // A single's product and sum in one is rounded once, as a single.
+        let text = if single { text.replace("__builtin_fma(", "__builtin_fmaf(") } else { text };
+        c.say(if single { format!("{d} = (float)({text});") } else { format!("{d} = {text};") });
+        return Ok(Flow::Next);
+    }
+    if single {
+        return unknown();
+    }
+    match (w >> 1) & 0x3ff {
+        0 | 32 => {
+            let (a, b) = (c.g(fra), c.g(frb));
+            let field = c.gw(CR + (w >> 23 & 7));
+            c.say(format!("{field} = FCMP({a}, {b});"));
+        }
+        xo @ (12 | 14 | 15 | 814 | 815 | 846 | 40 | 72 | 136 | 264) => {
+            let b = c.g(frb);
+            let d = c.gw(frt);
+            let text = match xo {
+                12 => format!("(float){b}"),
+                14 => format!("FCTIW({b})"),
+                15 => format!("FCTIWZ({b})"),
+                814 => format!("FCTID({b})"),
+                815 => format!("FCTIDZ({b})"),
+                846 => format!("FCFID({b})"),
+                40 => format!("-{b}"),
+                72 => b,
+                136 => format!("-__builtin_fabs({b})"),
+                _ => format!("__builtin_fabs({b})"),
+            };
+            c.say(format!("{d} = {text};"));
+        }
+        583 => {
+            let d = c.gw(frt);
+            c.say(format!("{d} = MFFS();"));
+        }
+        711 => {
+            let b = c.g(frb);
+            c.say(format!("MTFSF({}, {b});", w >> 17 & 0xff));
+        }
+        134 => c.say(format!("MTFSFI({}, {});", w >> 23 & 7, w >> 12 & 15)),
+        70 => c.say(format!("MTFSB0({});", w >> 21 & 31)),
+        38 => c.say(format!("MTFSB1({});", w >> 21 & 31)),
+        _ => return unknown(),
+    }
+    Ok(Flow::Next)
+}
+
+/// What a module's functions are read against.
+struct Env<'a> {
+    /// The word at an address of the code.
+    word: &'a dyn Fn(u32) -> Option<u32>,
+    /// Where each function starts, with its size.
+    functions: &'a BTreeMap<u32, u32>,
+    /// What each function that is C takes.
+    takes: &'a HashMap<u32, Takes>,
+    /// The words of the code that the loader changes when it moves the module: the kind of the
+    /// change, and the address it writes as C has it.
+    moved: &'a BTreeMap<u32, (u8, String)>,
+    /// Where something says a function starts: a descriptor, a call, what the module exports.
+    declared: &'a BTreeSet<u32>,
+}
+
+/// A function, read to the end.
+struct Read {
+    start: u32,
+    /// Each instruction that is reached: what it says, where it goes, and what was known before.
+    steps: Vec<Option<(Ctx, Flow, State)>>,
+    /// What is read after each instruction.
+    live: Vec<Set>,
+    takes: Takes,
+}
+
+/// The registers a call reads: those of the arguments its callee takes, or all of them if that
+/// is not known.
+fn given(callee: &Callee, env: &Env<'_>, state: &State) -> (Set, u8, u8, u8, bool) {
+    let known = match callee {
+        Callee::At(at) => env.takes.get(at).copied(),
+        Callee::Through(_) => None,
+    };
+    let (whole, fractions, stack) = match match known {
+        Some(takes) if takes.open => (takes.whole, takes.fractions, takes.stack.max(state.slots.trailing_ones() as u8)),
+        Some(takes) => (takes.whole, takes.fractions, takes.stack),
+        None => {
+            // What is passed is what was written since the last call, from the first on with
+            // none left out: above the arguments in memory are the function's own variables.
+            let fractions = (state.fractions >> 1).trailing_ones() as u8;
+            let stack = state.slots.trailing_ones() as u8;
+            (8, fractions, stack)
+        }
+    } {
+        // What is passed in memory is after what all eight registers pass.
+        (_, fractions, stack) if stack > 0 => (8, fractions, stack),
+        other => other,
+    };
+    // Only a register that has what may be an argument is read: another is passed as it is.
+    let mut reads: Set = 0;
+    for n in (0..u32::from(whole)).filter(|n| state.ints >> n & 1 != 0) {
+        reads |= bit(3 + n);
+    }
+    for n in (0..u32::from(fractions)).filter(|n| state.fractions >> (n + 1) & 1 != 0) {
+        reads |= bit(F + 1 + n);
+    }
+    if let Callee::Through(_) = callee {
+        reads |= bit(CTR) | bit(2);
+    }
+    (reads, whole, fractions, stack, known.is_some())
+}
+
+/// The table a jump through the count register at instruction `i` goes by, if the instructions
+/// before it are those of a `switch`: the entry loaded by an index, made an address by adding
+/// the table's own, and moved to the count register. The table is right after the jump, and
+/// ends where the first of its places starts. Given is the register of the index, which counts
+/// in fours, and the places.
+fn table(i: usize, start: u32, size: u32, env: &Env<'_>) -> Option<(u32, Vec<u32>)> {
+    let at = |n: usize| (env.word)(start + 4 * n as u32);
+    if i < 4 {
+        return None;
+    }
+    let to_count = at(i - 1)?;
+    if to_count & 0xfc1f_fffe != 0x7c09_03a6 {
+        return None;
+    }
+    let x = to_count >> 21 & 31;
+    let add = at(i - 2)?;
+    if add >> 26 != 31 || (add >> 1) & 0x3ff != 266 || add >> 21 & 31 != x {
+        return None;
+    }
+    let (a, b) = (add >> 16 & 31, add >> 11 & 31);
+    let t = if a == x {
+        b
+    } else if b == x {
+        a
+    } else {
+        return None;
+    };
+    let mut index = None;
+    for n in (i.saturating_sub(6)..i - 2).rev() {
+        let w = at(n)?;
+        if w >> 26 == 31 && matches!((w >> 1) & 0x3ff, 23 | 341) && w >> 21 & 31 == x {
+            let (a, b) = (w >> 16 & 31, w >> 11 & 31);
+            index = Some(if a == t {
+                b
+            } else if b == t {
+                a
+            } else {
+                return None;
+            });
+            break;
+        }
+    }
+    let index = index.filter(|&index| index != x && index != t)?;
+    let table = start + 4 * (i as u32 + 1);
+    let end = start + size;
+    let (mut places, mut first, mut place) = (Vec::new(), end, table);
+    while place < first {
+        let target = table.wrapping_add_signed((env.word)(place)? as i32);
+        if target % 4 != 0 || target < table + 4 || target >= end {
+            return None;
+        }
+        first = first.min(target);
+        places.push(target);
+        place += 4;
+    }
+    (!places.is_empty()).then_some((index, places))
+}
+
+/// Reads a function: what is known at each instruction, then what is read after each.
+fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
+    let count = (size / 4) as usize;
+    if count == 0 {
+        return Err("no code".to_owned());
+    }
+    let mut sp = [None; 32];
+    sp[1] = Some(0);
+    let entry = State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: unset(), saved: 0 };
+    let mut before: Vec<Option<State>> = vec![None; count];
+    before[0] = Some(entry);
+    let mut steps: Vec<Option<(Ctx, Flow, State)>> = vec![None; count];
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut todo = vec![0usize];
+    let inside = |at: u32| (start..start + size).contains(&at) && at % 4 == 0;
+    let leaves = |state: &State, what: &str| match state.sp[1] {
+        Some(0) => Ok(()),
+        _ => Err(format!("{what} with the stack not put back")),
+    };
+    while let Some(i) = todo.pop() {
+        let pc = start + 4 * i as u32;
+        let Some(state) = before[i].clone() else { continue };
+        let word = (env.word)(pc).ok_or_else(|| format!("code that is not loaded, 0x{:x}", u32::from(i > 0)))?;
+        let mut c = Ctx::new(state.clone());
+        c.moved = env.moved.get(&pc).cloned();
+        let flow = step(word, pc, &mut c)?;
+        if c.writes & bit(13) != 0 {
+            c.say("SET_R13(r13);".to_owned());
+        }
+        // A function of C gives one register of each kind back: what reads another after a
+        // call is not said by a call of C.
+        if c.reads & state.stale != 0 {
+            return Err(format!("a register read as a call left it: {}", name((c.reads & state.stale).trailing_zeros())));
+        }
+        c.state.stale &= !c.writes;
+        if let Some(what) = &c.piece {
+            return Err(format!("a piece of a function: {what}"));
+        }
+        let unset = c.reads & !c.saves & state.unset;
+        if unset != 0 {
+            return Err(format!("a piece of a function: it reads {}, which it did not set", name(unset.trailing_zeros())));
+        }
+        c.state.unset &= !c.writes;
+        if c.moved.is_some() && word >> 26 == 25 {
+            return Err("a stub of another module's function".to_owned());
+        }
+        if let Some((kind, whole)) = &c.moved {
+            return Err(format!("an address in its code that the loader changes: kind {kind} {whole} on instruction {}", word >> 26));
+        }
+        if c.state.sp[1].is_none() {
+            return Err(format!("a stack pointer that is not followed, {word:#010x}"));
+        }
+        let flow = match flow {
+            Flow::Leave(Callee::Through("ctr")) => match table(i, start, size, env) {
+                Some((index, places)) => {
+                    c.reads |= bit(index);
+                    Flow::Switch(index, places)
+                }
+                // A jump to a function through a pointer takes the function's table of contents
+                // from its descriptor just before. Without that it is a `switch` by a table
+                // this does not know the shape of, and goes to the middle of this function.
+                None => {
+                    let contents = |w: u32| w >> 26 == 32 && (w >> 21) & 31 == 2 && w & 0xffff == 4;
+                    let mut before = (i.saturating_sub(8)..i).filter_map(|n| (env.word)(start + 4 * n as u32));
+                    if !before.any(contents) {
+                        return Err("a jump through a table".to_owned());
+                    }
+                    Flow::Leave(Callee::Through("ctr"))
+                }
+            },
+            other => other,
+        };
+        let mut after = c.state.clone();
+        let mut to = Vec::new();
+        match &flow {
+            Flow::Switch(_, places) => to.extend(places.iter().map(|at| ((at - start) / 4) as usize)),
+            Flow::Next => to.push(i + 1),
+            Flow::Jump(at) if inside(*at) => to.push(((at - start) / 4) as usize),
+            Flow::Jump(_) => leaves(&after, "a jump to another function")?,
+            Flow::Branch(at, _) => {
+                to.push(i + 1);
+                if inside(*at) {
+                    to.push(((at - start) / 4) as usize);
+                } else {
+                    leaves(&after, "a jump to another function")?;
+                }
+            }
+            Flow::Return(holds) => {
+                leaves(&after, "a return")?;
+                if holds.is_some() {
+                    to.push(i + 1);
+                }
+            }
+            Flow::Call(_) | Flow::CallIf(..) => {
+                if matches!(flow, Flow::Call(_)) {
+                    after.stale = stale();
+                    // Of the registers of arguments only those of the results have anything.
+                    (after.fractions, after.ints, after.fresh) = (2, 1, false);
+                }
+                after.slots = 0;
+                // What a call may change is not the stack pointer's any more.
+                for n in (0..14).filter(|&n| n != 1) {
+                    after.sp[n] = None;
+                }
+                to.push(i + 1);
+            }
+            Flow::Leave(_) => {
+                if after.sp[1] != Some(0) {
+                    return Err("a jump through a table".to_owned());
+                }
+            }
+            Flow::Stop => {}
+        }
+        for &t in &to {
+            if t >= count {
+                // It runs on into the function after it.
+                leaves(&after, "code that runs on into the next function")?;
+                continue;
+            }
+            let changed = match &mut before[t] {
+                Some(known) => known.meet(&after),
+                none => {
+                    *none = Some(after.clone());
+                    true
+                }
+            };
+            if changed {
+                todo.push(t);
+            }
+        }
+        next[i] = to.into_iter().filter(|&t| t < count).collect();
+        steps[i] = Some((c, flow, state));
+    }
+    // A function of a few instructions that only jumps through a pointer is the stub of
+    // another module's function, which the loader fills.
+    let reached = steps.iter().flatten().count();
+    if reached <= 12 && steps.iter().flatten().any(|(_, flow, _)| matches!(flow, Flow::Leave(_))) {
+        return Err("a stub of another module's function".to_owned());
+    }
+    // What is read after each instruction, from the ends back.
+    let mut uses = vec![0 as Set; count];
+    let mut writes = vec![0 as Set; count];
+    let (mut stack, mut open) = (0u8, false);
+    for (i, step) in steps.iter().enumerate() {
+        let Some((c, flow, _)) = step else { continue };
+        uses[i] = c.reads;
+        writes[i] = c.writes;
+        stack = stack.max(c.stack);
+        open |= c.open;
+        let falls =
+            i + 1 == count && matches!(flow, Flow::Next | Flow::Call(_) | Flow::CallIf(..) | Flow::Branch(..) | Flow::Return(Some(_)));
+        let mut made: Vec<(Callee, bool)> = Vec::new();
+        let mut sure = true;
+        match flow {
+            Flow::Call(callee) => made.push((callee.clone(), false)),
+            Flow::CallIf(callee, _) => {
+                made.push((callee.clone(), false));
+                sure = false;
+            }
+            Flow::Leave(callee) => made.push((callee.clone(), true)),
+            Flow::Jump(at) | Flow::Branch(at, _) if !inside(*at) => made.push((Callee::At(*at), true)),
+            Flow::Return(_) => uses[i] |= bit(3),
+            _ => {}
+        }
+        if falls {
+            made.push((Callee::At(start + size), true));
+        }
+        for (callee, leaves) in made {
+            if let Callee::At(at) = &callee {
+                if !env.functions.contains_key(at) {
+                    return Err(format!("a call of what is no function, {at:#010x}"));
+                }
+            }
+            let (reads, _, _, slots, _) = given(&callee, env, &c.state);
+            uses[i] |= reads;
+            if leaves {
+                // What the function it goes on as takes of the stack, this one takes.
+                stack = stack.max(slots);
+                open |= matches!(&callee, Callee::At(at) if env.takes.get(at).is_some_and(|takes| takes.open));
+            } else if sure {
+                // A call leaves nothing in the registers a function need not keep.
+                writes[i] |= bit(0) | bit(LR) | bit(CTR) | bit(CA) | bit(CR) | bit(CR + 1) | bit(CR + 5) | bit(CR + 6) | bit(CR + 7);
+                for n in 3..13 {
+                    writes[i] |= bit(n);
+                }
+                for n in 0..14 {
+                    writes[i] |= bit(F + n);
+                }
+            }
+        }
+    }
+    let mut live = vec![0 as Set; count];
+    let mut into = vec![0 as Set; count];
+    loop {
+        let mut changed = false;
+        for i in (0..count).rev() {
+            if steps[i].is_none() {
+                continue;
+            }
+            let out = next[i].iter().fold(0, |all, &t| all | into[t]);
+            let new = uses[i] | (out & !writes[i]);
+            if out != live[i] || new != into[i] {
+                (live[i], into[i], changed) = (out, new, true);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let first = into[0];
+    let highest = |from: u32, count: u32| (0..count).rev().find(|n| first & bit(from + n) != 0).map_or(0, |n| n + 1) as u8;
+    let takes = Takes { whole: highest(3, 8), fractions: highest(F + 1, 13), stack, open };
+    Ok(Read { start, steps, live, takes })
+}
+
+fn function_name(at: u32) -> String {
+    format!("F_{at:08x}")
+}
+
+/// The type of a function that takes so many of each.
+fn type_of(gives: &str, whole: u8, stack: u8, fractions: u8) -> String {
+    let mut parts = vec!["u64"; usize::from(whole) + usize::from(stack)];
+    parts.extend(std::iter::repeat_n("double", usize::from(fractions)));
+    format!("{gives} (*)({})", if parts.is_empty() { "void".to_owned() } else { parts.join(", ") })
+}
+
+fn prototype(at: u32, takes: Takes) -> String {
+    let mut parts: Vec<String> = (0..u32::from(takes.whole)).map(|n| format!("u64 r{}", 3 + n)).collect();
+    parts.extend((0..u32::from(takes.fractions)).map(|n| format!("double f{}", 1 + n)));
+    format!("u64 {}({})", function_name(at), if parts.is_empty() { "void".to_owned() } else { parts.join(", ") })
+}
+
+/// A call as C: the callee as a function of the type the call is made with, and its arguments.
+fn call(callee: &Callee, env: &Env<'_>, state: &State, fraction: bool) -> Result<String, Kept> {
+    let (reads, whole, fractions, stack, known) = given(callee, env, state);
+    // A register of an argument by its name, or as nothing in particular if it has none.
+    let passed = |register: u32| match (reads & bit(register) != 0, register < F) {
+        (true, _) => name(register),
+        (false, true) => "UNSET()".to_owned(),
+        (false, false) => "FUNSET()".to_owned(),
+    };
+    let mut arguments: Vec<String> = (0..u32::from(whole)).map(|n| passed(3 + n)).collect();
+    arguments.extend((0..u32::from(fractions)).map(|n| passed(F + 1 + n)));
+    let gives = if fraction { "double" } else { "u64" };
+    let function = match callee {
+        Callee::At(at) if known && stack == 0 && !fraction => function_name(*at),
+        // With arguments in memory the call is made by its instructions, in a frame that has
+        // them where what is called reads them.
+        Callee::At(at) if stack > 0 => {
+            let Some(k) = state.sp[1] else { return Err("a stack pointer that is not followed".to_owned()) };
+            let o = k + 112;
+            let from = if o < 0 { format!("sp - {}", -o) } else { format!("above + {o}") };
+            let size = (112 + 8 * u32::from(stack)).next_multiple_of(16);
+            let mut all: Vec<String> = (0..8).map(|n| passed(3 + n)).collect();
+            all.extend((0..13).map(|n| if n < u32::from(fractions) { passed(F + 1 + n) } else { "FUNSET()".to_owned() }));
+            let gives = if fraction { "&f1" } else { "&(double){0}" };
+            return Ok(format!("CALLS({}, {size}, {stack}, {from}, {}, {gives})", function_name(*at), all.join(", ")));
+        }
+        // What gives a number with a fraction may give a whole one beside it: the call is made
+        // so that both are had.
+        Callee::At(at) if fraction => {
+            let mut all: Vec<String> = (0..8).map(|n| if n < u32::from(whole) { passed(3 + n) } else { "UNSET()".to_owned() }).collect();
+            all.extend((0..13).map(|n| if n < u32::from(fractions) { passed(F + 1 + n) } else { "FUNSET()".to_owned() }));
+            return Ok(format!("CALLF({}, {}, &f1)", function_name(*at), all.join(", ")));
+        }
+        Callee::At(at) => format!("(({}){})", type_of(gives, whole, stack, fractions), function_name(*at)),
+        Callee::Through(_) if stack > 0 => return Err("a call through a pointer with arguments in memory".to_owned()),
+        Callee::Through(_) if fractions == 0 && !fraction => return Ok(format!("CALLR(ctr, r2, {})", arguments.join(", "))),
+        Callee::Through(_) => {
+            arguments.extend((u32::from(fractions)..13).map(|_| "FUNSET()".to_owned()));
+            return Ok(format!("CALLRF(ctr, r2, {}, &f1)", arguments.join(", ")));
+        }
+    };
+    Ok(format!("{function}({})", arguments.join(", ")))
+}
+
+/// Writes a function that was read as C.
+fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Kept> {
+    let start = read.start;
+    let inside = |at: u32| (start..start + size).contains(&at);
+    // Where a branch goes has a label.
+    let mut labels = BTreeSet::new();
+    let (mut all, mut low, mut link, mut above): (Set, i32, bool, bool) = (0, 0, false, false);
+    for (c, flow, state) in read.steps.iter().flatten() {
+        if let Flow::Jump(at) | Flow::Branch(at, _) = flow {
+            if inside(*at) {
+                labels.insert(*at);
+            }
+        }
+        if let Flow::Switch(_, places) = flow {
+            labels.extend(places);
+        }
+        all |= c.reads | c.writes;
+        if let Flow::Call(Callee::Through(_)) | Flow::CallIf(Callee::Through(_), _) | Flow::Leave(Callee::Through(_)) = flow {
+            all |= bit(2) | bit(CTR);
+        }
+        // What a call passes is named, whether or not anything else names it.
+        let callee = match flow {
+            Flow::Call(callee) | Flow::CallIf(callee, _) | Flow::Leave(callee) => Some(callee.clone()),
+            Flow::Jump(at) | Flow::Branch(at, _) if !inside(*at) => Some(Callee::At(*at)),
+            _ => None,
+        };
+        for callee in callee.into_iter().chain([Callee::At(start + size)]) {
+            all |= given(&callee, env, state).0 | given(&callee, env, &c.state).0;
+        }
+        low = low.min(c.low);
+        link |= c.link;
+        above |= c.above;
+    }
+    let mut body = String::new();
+    // Whether `f1` holds what the function gives: written since the entry or the last call.
+    let mut set = vec![false; read.steps.len()];
+    for (i, step) in read.steps.iter().enumerate() {
+        let Some((c, flow, state)) = step else { continue };
+        let pc = start + 4 * i as u32;
+        if labels.contains(&pc) {
+            let _ = writeln!(body, "L_{pc:08x}:;");
+        }
+        for line in &c.out {
+            let _ = writeln!(body, "    {line}");
+        }
+        // What `f1` has is given back beside `r3` if the function wrote it, or took it and
+        // made no call since.
+        let fraction_set = set[i] || c.writes & bit(F + 1) != 0 || (read.takes.fractions > 0 && c.state.fresh);
+        let gives = if fraction_set { "WITH_F1(r3, f1)".to_owned() } else { "r3".to_owned() };
+        let leave = |callee: &Callee, state: &State| -> Result<String, Kept> {
+            // What is jumped to is given the registers of a call's arguments and no more. Code
+            // that stays as it is and that nothing calls may be of this function's middle,
+            // and read any register.
+            if let Callee::At(at) = callee {
+                if !env.takes.contains_key(at) && !env.declared.contains(at) {
+                    return Err("a jump into code that stays machine code".to_owned());
+                }
+            }
+            Ok(format!("return {};", call(callee, env, state, false)?))
+        };
+        let mut carried = fraction_set;
+        match flow {
+            Flow::Next | Flow::Stop => {}
+            Flow::Jump(at) if inside(*at) => {
+                let _ = writeln!(body, "    goto L_{at:08x};");
+            }
+            Flow::Jump(at) => {
+                let _ = writeln!(body, "    {}", leave(&Callee::At(*at), &c.state)?);
+            }
+            Flow::Branch(at, holds) if inside(*at) => {
+                let _ = writeln!(body, "    if ({holds}) goto L_{at:08x};");
+            }
+            Flow::Branch(at, holds) => {
+                let _ = writeln!(body, "    if ({holds}) {}", leave(&Callee::At(*at), &c.state)?);
+            }
+            Flow::Return(None) => {
+                let _ = writeln!(body, "    return {gives};");
+            }
+            Flow::Return(Some(holds)) => {
+                let _ = writeln!(body, "    if ({holds}) return {gives};");
+            }
+            Flow::Call(callee) => {
+                // The call gives a number with a fraction if that is what is read after it.
+                let fraction = read.live[i] & bit(F + 1) != 0;
+                let text = call(callee, env, state, fraction)?;
+                all |= bit(3) | if fraction { bit(F + 1) } else { 0 };
+                // A call through a pointer that has to do with fractions sets `f1` itself.
+                let both = text.starts_with("CALLRF(") || text.starts_with("CALLF(") || text.starts_with("CALLS(");
+                let _ = writeln!(body, "    {} = {text};", if fraction && !both { "f1" } else { "r3" });
+                carried = fraction;
+            }
+            Flow::Switch(index, places) => {
+                let _ = writeln!(body, "    switch ({}) {{", name(*index));
+                let mut seen = BTreeMap::new();
+                for (n, at) in places.iter().enumerate() {
+                    seen.entry(*at).or_insert_with(Vec::new).push(4 * n);
+                }
+                for (at, cases) in seen {
+                    let cases: Vec<String> = cases.iter().map(|case| format!("case {case}:")).collect();
+                    let _ = writeln!(body, "    {} goto L_{at:08x};", cases.join(" "));
+                    set[((at - start) / 4) as usize] |= carried;
+                }
+                let _ = writeln!(body, "    default: TRAP();\n    }}");
+            }
+            Flow::CallIf(callee, holds) => {
+                let text = call(callee, env, state, false)?;
+                all |= bit(3);
+                let _ = writeln!(body, "    if ({holds}) r3 = {text};");
+                carried = false;
+            }
+            Flow::Leave(callee) => {
+                let _ = writeln!(body, "    {}", leave(callee, &c.state)?);
+            }
+        }
+        let falls = matches!(flow, Flow::Next | Flow::Call(_) | Flow::CallIf(..) | Flow::Branch(..) | Flow::Return(Some(_)));
+        if falls {
+            match set.get_mut(i + 1) {
+                Some(next) => *next |= carried,
+                None => {
+                    let _ = writeln!(body, "    {}", leave(&Callee::At(start + size), &c.state)?);
+                }
+            }
+        }
+        if let Flow::Jump(at) | Flow::Branch(at, _) = flow {
+            if inside(*at) && *at > pc {
+                set[((at - start) / 4) as usize] |= carried;
+            }
+        }
+    }
+    // The locals: every register named that is no parameter.
+    let takes = read.takes;
+    let parameter = |n: u32| (3..3 + u32::from(takes.whole)).contains(&n) || (F + 1..F + 1 + u32::from(takes.fractions)).contains(&n);
+    let mut text = String::new();
+    let _ = writeln!(text, "/* {start:#010x}{note} */");
+    // What reads or writes its caller's frame is never made part of another function: the
+    // frame it would find is that one's caller's.
+    if above || body.contains("above + ") {
+        let _ = writeln!(text, "__attribute__((noinline))");
+    }
+    let _ = writeln!(text, "{} {{", prototype(start, takes));
+    if low < 0 || all & bit(1) != 0 {
+        let _ = writeln!(text, "    FRAME({});", (-low + 15) / 16 * 16 + 32);
+    }
+    if link {
+        let _ = writeln!(text, "    LINK();");
+    }
+
+    if above || body.contains("above + ") {
+        let _ = writeln!(text, "    u64 above = ENTRY_SP();");
+    }
+    let mut whole = Vec::new();
+    let mut fraction = Vec::new();
+    for n in (0..76).filter(|&n| all & bit(n) != 0 && !parameter(n)) {
+        match n {
+            1 => whole.push("r1 = sp".to_owned()),
+            2 => whole.push("r2 = TOC()".to_owned()),
+            13 => whole.push("r13 = R13()".to_owned()),
+            32..64 => fraction.push(format!("{} = FUNSET()", name(n))),
+            _ => whole.push(format!("{} = UNSET()", name(n))),
+        }
+    }
+    if !whole.is_empty() {
+        let _ = writeln!(text, "    u64 {};", whole.join(", "));
+    }
+    if !fraction.is_empty() {
+        let _ = writeln!(text, "    double {};", fraction.join(", "));
+    }
+    text.push_str(&body);
+    text.push_str("}\n");
+    Ok(text)
+}
+
+/// How the writing of a module went.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Counts {
+    pub functions: usize,
+    pub written: usize,
+    /// What was taken for a function and is another module's function or no code at all.
+    pub others: usize,
+}
+
+/// Whether what a function is kept for says it is no code of the module's own: a stub the
+/// loader fills, or numbers that were taken for instructions.
+fn other(why: &str) -> bool {
+    let word = why.rsplit_once(", 0x").and_then(|(_, word)| u32::from_str_radix(word, 16).ok());
+    why.starts_with("a stub")
+        || why.starts_with("a branch to a fixed address")
+        || why.starts_with("code that is not loaded")
+        || why.starts_with("no code")
+        || (why.starts_with("an instruction") && word.is_some_and(|word| matches!(word >> 26, 0 | 1 | 5 | 6 | 9 | 22 | 56 | 57 | 60 | 61)))
+}
+
+/// The C of a program's or a module's functions: the text of its header's prototypes, of its
+/// source, and of the list of its functions.
+fn sources(bytes: &[u8]) -> Result<(String, String, String, Counts)> {
+    let module = Module::read(bytes)?;
+    let linked: Vec<u64> = module.segments.iter().map(|segment| segment.address).collect();
+    let memory = module.load(bytes, &linked)?;
+    let found = module.functions(&memory, &linked);
+    let code: Vec<(u32, u32)> = module
+        .segments
+        .iter()
+        .filter(|segment| segment.kind == LOAD && segment.flags & 1 != 0)
+        .map(|segment| (segment.address as u32, (segment.address + segment.file_size as u64) as u32))
+        .collect();
+    // The kernel is linked high in the 64 bits; what is above the low word is the same for all
+    // of a program.
+    let high = module.segments.iter().find(|segment| segment.kind == LOAD).map_or(0, |segment| segment.address & !0xffff_ffff);
+    let word = |at: u32| {
+        code.iter().any(|&(from, to)| (from..to).contains(&at)).then_some(())?;
+        memory.at(high | u64::from(at))?.first_chunk::<4>().map(|bytes| u32::from_be_bytes(*bytes))
+    };
+    // Where each segment is loaded, as the C finds it: the one the table of contents is in by
+    // that, and another by a word of that one which the loader sets to an address of it.
+    let toc = module.contents(&memory).unwrap_or(0);
+    // The table of contents is where the loader says by a word it sets: that word's segment
+    // and what it adds are how far the table is from where the segment is loaded.
+    let home = module.relocations.iter().find_map(|relocation| {
+        let base = usize::from(relocation.base?);
+        let at = module.segments.get(base)?.address.wrapping_add(relocation.addend);
+        (relocation.kind == 1 && at == u64::from(toc)).then_some((base, relocation.addend))
+    });
+    let mut bases = String::new();
+    let mut based = BTreeSet::new();
+    if let Some((home, within)) = home.filter(|_| toc != 0) {
+        let _ = writeln!(bases, "#define SEG{home} (TOC() - {within:#x}ull)");
+        based.insert(home);
+        for relocation in &module.relocations {
+            let Some(base) = relocation.base.map(usize::from) else { continue };
+            if relocation.kind == 1 && usize::from(relocation.segment) == home && based.insert(base) {
+                let _ = writeln!(bases, "#define SEG{base} (Z32(U32(SEG{home} + {:#x})) - {:#x}ull)", relocation.offset, relocation.addend);
+            }
+        }
+    }
+    // The words of the code the loader changes: a half of an address, mostly.
+    let mut moved = BTreeMap::new();
+    for relocation in &module.relocations {
+        let Some(segment) = module.segments.get(usize::from(relocation.segment)) else { continue };
+        if segment.flags & 1 != 0 && !matches!(relocation.kind, 10 | 11) {
+            let whole = match relocation.base.map(usize::from) {
+                Some(base) if based.contains(&base) => (relocation.kind as u8, format!("SEG{base} + {:#x}", relocation.addend)),
+                other => (0, format!("(was {}, of segment {other:?})", relocation.kind)),
+            };
+            moved.insert((segment.address + relocation.offset) as u32 & !3, whole);
+        }
+    }
+    let exported: HashMap<u32, String> = found
+        .iter()
+        .filter_map(|function| {
+            let (library, number) = function.export.as_ref()?;
+            Some((function.address, format!(", {} {number:#010x}", library.as_deref().unwrap_or("its own"))))
+        })
+        .collect();
+    // Where a function starts: where one was found, and where a jump out of another goes.
+    let mut starts: BTreeSet<u32> = found.iter().map(|function| function.address).collect();
+    let end_of = |at: u32| code.iter().find(|&&(from, to)| (from..to).contains(&at)).map_or(at, |&(_, to)| to);
+    for _ in 0..6 {
+        let mut more = Vec::new();
+        let all: Vec<u32> = starts.iter().copied().collect();
+        for (n, &start) in all.iter().enumerate() {
+            let end = all.get(n + 1).copied().unwrap_or(u32::MAX).min(end_of(start));
+            let mut at = start;
+            while at < end {
+                let Some(w) = word(at) else { break };
+                let target = match w >> 26 {
+                    18 if w & 3 == 0 => Some(at.wrapping_add_signed(((w & 0x03ff_fffc) as i32) << 6 >> 6)),
+                    16 if w & 3 == 0 => Some(at.wrapping_add_signed(i32::from((w & 0xfffc) as u16 as i16))),
+                    _ => None,
+                };
+                if let Some(target) = target.filter(|&target| !(start..end).contains(&target) && word(target).is_some()) {
+                    more.push(target);
+                }
+                at += 4;
+            }
+        }
+        let before = starts.len();
+        starts.extend(more);
+        if starts.len() == before {
+            break;
+        }
+    }
+    // Where a jump goes is no start if the code there is of the middle of a function: it uses
+    // what the code before it set up. Such a piece is of the function before it, which other
+    // functions jump into.
+    let declared: BTreeSet<u32> = found.iter().map(|function| function.address).collect();
+    let mut pieces: BTreeSet<u32> = BTreeSet::new();
+    let sized = |starts: &BTreeSet<u32>| -> BTreeMap<u32, u32> {
+        let all: Vec<u32> = starts.iter().copied().collect();
+        all.iter().enumerate().map(|(n, &start)| (start, all.get(n + 1).copied().unwrap_or(u32::MAX).min(end_of(start)) - start)).collect()
+    };
+    for _ in 0..8 {
+        let functions = sized(&starts);
+        let none = HashMap::new();
+        let env = Env { word: &word, functions: &functions, takes: &none, moved: &moved, declared: &declared };
+        let gone: Vec<u32> = functions
+            .iter()
+            .filter(|&(start, _)| !exported.contains_key(start))
+            .filter(|&(&start, &size)| read(start, size, &env).is_err_and(|why| why.starts_with("a piece of a function")))
+            .map(|(&start, _)| start)
+            .collect();
+        if gone.is_empty() {
+            break;
+        }
+        for start in gone {
+            starts.remove(&start);
+            pieces.insert(start);
+        }
+    }
+    let functions = sized(&starts);
+    // What each takes depends on what those it calls take: read until nothing changes.
+    let mut takes: HashMap<u32, Takes> = HashMap::new();
+    let mut kept: BTreeMap<u32, Kept> = BTreeMap::new();
+    for round in 0..400 {
+        let mut changed = false;
+        for (&start, &size) in &functions {
+            if kept.contains_key(&start) {
+                continue;
+            }
+            let env = Env { word: &word, functions: &functions, takes: &takes, moved: &moved, declared: &declared };
+            match read(start, size, &env) {
+                Ok(read) => {
+                    let old = takes.get(&start).copied();
+                    let new = old.map_or(read.takes, |old| Takes {
+                        whole: old.whole.max(read.takes.whole),
+                        fractions: old.fractions.max(read.takes.fractions),
+                        stack: old.stack.max(read.takes.stack),
+                        open: old.open || read.takes.open,
+                    });
+                    if old != Some(new) {
+                        takes.insert(start, new);
+                        changed = true;
+                    }
+                }
+                Err(why) => {
+                    kept.insert(start, why);
+                    changed |= takes.remove(&start).is_some() || round == 0;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Written again until no function that was to be C turns out to stay machine code: what
+    // calls or jumps to one was written for what it then was.
+    loop {
+        let mut late: Vec<(u32, Kept)> = Vec::new();
+        let (mut prototypes, mut source, mut list) = (bases.clone(), String::from("#include \"module.h\"\n"), String::new());
+        let mut counts = Counts { functions: functions.len(), written: 0, others: 0 };
+        for (&start, &size) in &functions {
+            let env = Env { word: &word, functions: &functions, takes: &takes, moved: &moved, declared: &declared };
+            let note = exported.get(&start).map_or("", String::as_str);
+            let written = if kept.contains_key(&start) {
+                Err(kept[&start].clone())
+            } else {
+                read(start, size, &env).and_then(|mut read| {
+                    let settled = takes.get(&start).copied().unwrap_or(read.takes);
+                    // What it takes is what every caller was told: if the reading did not settle,
+                    // a register it reads would be no parameter.
+                    if read.takes.whole > settled.whole || read.takes.fractions > settled.fractions || read.takes.stack > settled.stack {
+                        return Err("what it takes did not settle".to_owned());
+                    }
+                    read.takes = settled;
+                    // The bytes that are the function's code for sure: to the last instruction it
+                    // reaches. After that may be what another reads.
+                    let reached = 4 * read.steps.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
+                    write(&read, size, &env, note).map(|text| (text, reached))
+                })
+            };
+            match written {
+                Ok((text, reached)) => {
+                    let own = takes.get(&start).copied().unwrap_or_default();
+                    let _ = writeln!(prototypes, "{};", prototype(start, own));
+                    let _ = writeln!(source, "\n{text}");
+                    // Another function jumps into this one: the original stays where it is for that.
+                    let apart = if pieces.range(start + 1..start + reached as u32).next().is_some() { " apart" } else { "" };
+                    let _ = writeln!(list, "{start:#010x} {reached} {} {} {}{apart}", function_name(start), own.whole, own.fractions);
+                    counts.written += 1;
+                }
+                Err(why) => {
+                    if !kept.contains_key(&start) {
+                        late.push((start, why.clone()));
+                    }
+                    if std::env::var("RAS_PS3_C_LIST").is_ok_and(|wanted| why.contains(&wanted)) {
+                        let _ = writeln!(list, "; {start:#010x} {why}");
+                        for at in (start..start + size.min(1024)).step_by(4) {
+                            let Some(w) = word(at) else { break };
+                            let text = ra_asm_ppc::disasm::disassemble(w, u64::from(at)).unwrap_or_else(|| format!(".long {w:#010x}"));
+                            let _ = writeln!(list, ";   {at:08x} {w:08x} {text}");
+                        }
+                    }
+                    if other(&why) {
+                        counts.functions -= 1;
+                        counts.others += 1;
+                    }
+                    // What stays machine code takes what each call of it gives.
+                    let _ = writeln!(prototypes, "u64 {}();", function_name(start));
+                    let _ = writeln!(list, "{start:#010x} {size} {} - - {why}", function_name(start));
+                }
+            }
+        }
+        if late.is_empty() {
+            return Ok((prototypes, source, list, counts));
+        }
+        for (start, why) in late {
+            takes.remove(&start);
+            kept.insert(start, why);
+        }
+    }
+}
+
+/// Whether a folder of C was made of a `PlayStation 3` program.
+pub(crate) fn is_c(from: &Path) -> bool {
+    from.join("ps3.h").is_file()
+}
+
+/// `ras decompile` of a program, a module, or every one of an unpacked firmware.
+pub(crate) fn decompile(path: &Path, out: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    let mut folders = vec![path.to_owned()];
+    while let Some(next) = folders.pop() {
+        if next.is_dir() {
+            for entry in std::fs::read_dir(&next).with_context(|| format!("cannot read {}", next.display()))? {
+                folders.push(entry?.path());
+            }
+        } else {
+            files.push(next);
+        }
+    }
+    files.sort();
+    std::fs::create_dir_all(out).with_context(|| format!("cannot make {}", out.display()))?;
+    std::fs::write(out.join("ps3.h"), HEADER.replace("/* prototypes */\n", ""))?;
+    let (mut modules, mut all) = (String::new(), Counts::default());
+    let mut why: BTreeMap<String, usize> = BTreeMap::new();
+    let only = std::env::var("RAS_PS3_ONLY").unwrap_or_default();
+    for file in &files {
+        if !only.is_empty() && !only.split(',').any(|part| file.to_string_lossy().contains(part)) {
+            continue;
+        }
+        let Some(bytes) = crate::ps3::program(file) else { continue };
+        let inner = file.strip_prefix(path).ok().filter(|inner| !inner.as_os_str().is_empty());
+        let folder: String = inner.map_or_else(
+            || file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            |inner| inner.to_string_lossy().replace(['\\', '/'], "_"),
+        );
+        let (prototypes, source, list, counts) = match sources(&bytes) {
+            Ok(made) => made,
+            Err(error) => {
+                println!("{folder}: not read: {error:#}");
+                continue;
+            }
+        };
+        let into = out.join(&folder);
+        std::fs::create_dir_all(&into)?;
+        std::fs::write(into.join("module.h"), format!("#pragma once\n#include \"../ps3.h\"\n\n{prototypes}"))?;
+        std::fs::write(into.join("module.c"), source)?;
+        std::fs::write(into.join("functions.txt"), &list)?;
+        for line in list.lines() {
+            let parts: Vec<&str> = line.splitn(6, ' ').collect();
+            if let Some(reason) = parts.get(5).filter(|reason| !other(reason)) {
+                // The instruction's own bits are not part of the reason.
+                let reason = reason.split(", 0x").next().unwrap_or(reason);
+                let reason = reason.split(": ").next().unwrap_or(reason);
+                *why.entry(reason.to_owned()).or_default() += 1;
+            }
+        }
+        let _ = writeln!(modules, "{folder} {} {} {}", counts.functions, counts.written, counts.others);
+        println!("{folder}: {} of {} functions are C", counts.written, counts.functions);
+        all.functions += counts.functions;
+        all.written += counts.written;
+        all.others += counts.others;
+    }
+    std::fs::write(out.join("modules.txt"), modules)?;
+    println!("{}: {} of {} functions are C; {} more are stubs or no code", out.display(), all.written, all.functions, all.others);
+    let mut reasons: Vec<(usize, String)> = why.into_iter().map(|(reason, count)| (count, reason)).collect();
+    reasons.sort_by(|a, b| b.cmp(a));
+    for (count, reason) in reasons {
+        println!("  {count} kept: {reason}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The statements of one instruction at the start of a function.
+    fn said(word: u32) -> Vec<String> {
+        let mut sp = [None; 32];
+        sp[1] = Some(0);
+        let mut c = Ctx::new(State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: 0, saved: 0 });
+        step(word, 0x1000, &mut c).expect("an instruction the writer has words for");
+        c.out
+    }
+
+    /// A function of the words given, read at `0x1000` with one more function after it.
+    fn function(words: &[u32]) -> Result<(Read, String), Kept> {
+        let word = |at: u32| words.get((at.checked_sub(0x1000)? / 4) as usize).copied();
+        let size = 4 * words.len() as u32;
+        let functions = BTreeMap::from([(0x1000, size), (0x2000, 4)]);
+        let (takes, moved) = (HashMap::new(), BTreeMap::new());
+        let declared = BTreeSet::from([0x1000, 0x2000]);
+        let env = Env { word: &word, functions: &functions, takes: &takes, moved: &moved, declared: &declared };
+        let read = read(0x1000, size, &env)?;
+        let text = write(&read, size, &env, "")?;
+        Ok((read, text))
+    }
+
+    #[test]
+    fn an_instruction_is_a_statement_of_its_registers() {
+        assert_eq!(said(0x3864_0005), ["r3 = r4 + 5;"], "addi r3, r4, 5");
+        assert_eq!(said(0x8123_0008), ["r9 = U32(r3 + 8);"], "lwz r9, 8(r3)");
+        assert_eq!(said(0x2f83_0000), ["cr7 = CMP((s32)r3, (s32)0);"], "cmpwi cr7, r3, 0");
+        assert_eq!(said(0x7c63_2214), ["r3 = r3 + r4;"], "add r3, r3, r4");
+        assert_eq!(said(0x5463_103a), ["r3 = Z32(r3 << 2);"], "slwi r3, r3, 2");
+    }
+
+    #[test]
+    fn what_a_function_keeps_below_its_stack_pointer_is_in_its_own_buffer() {
+        // stdu r1, -112(r1); std r31, 104(r1); addi r1, r1, 112; blr
+        let (read, text) = function(&[0xf821_ff91, 0xfbe1_0068, 0x3821_0070, 0x4e80_0020]).expect("a function of C");
+        assert_eq!(read.takes, Takes::default());
+        assert!(text.contains("FRAME(144);"), "{text}");
+        assert!(text.contains("U64(sp - 8) = r31;"), "{text}");
+        assert!(text.contains("r1 = sp;"), "{text}");
+    }
+
+    #[test]
+    fn a_jump_through_the_table_after_it_is_a_switch() {
+        // lwzx r0, r9, r11; extsw r0, r0; add r0, r0, r11; mtctr r0; bctr; the table of two
+        // places; li r3, 1; blr.
+        let words = [0x7c09_582e, 0x7c00_07b4, 0x7c00_5a14, 0x7c09_03a6, 0x4e80_0420, 8, 12, 0x3860_0001, 0x4e80_0020];
+        let (read, text) = function(&words).expect("a function of C");
+        assert!(matches!(&read.steps[4], Some((_, Flow::Switch(9, places), _)) if places == &[0x101c, 0x1020]));
+        assert!(text.contains("switch (r9) {"), "{text}");
+        assert!(text.contains("case 0: goto L_0000101c;") && text.contains("case 4: goto L_00001020;"), "{text}");
+        assert_eq!(read.takes.whole, 7, "the index and the table are read before they are written");
+    }
+
+    #[test]
+    fn a_function_that_reads_what_a_call_left_stays_machine_code() {
+        // bl 0x2000; mr r3, r4; blr
+        let why = function(&[0x4800_1001, 0x7c83_2378, 0x4e80_0020]).err().expect("a function that stays");
+        assert!(why.starts_with("a register read as a call left it"), "{why}");
+        // A call of what is no function is not written either: b 0x3000.
+        let why = function(&[0x4800_2000]).err().expect("a function that stays");
+        assert!(why.starts_with("a call of what is no function"), "{why}");
+    }
+}

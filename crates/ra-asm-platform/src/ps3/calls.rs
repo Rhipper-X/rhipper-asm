@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 #[allow(clippy::wildcard_imports)]
 use super::kernel::errors::*;
-use super::kernel::{Kernel, State, TIME_BASE, Wait, failed};
+use super::kernel::{ENTER, ENTERS, Kernel, State, TIME_BASE, Wait, failed};
 use super::memory::PAGE;
 use super::objects::{Object, kind};
 
@@ -138,7 +138,28 @@ impl Kernel {
         let a: [u64; 8] = std::array::from_fn(|n| self.arg(n));
         let id = a[0] as u32;
         let timeout = a[1];
+        // `RAS_PS3_CALLS` has a run say every call of the kernel: the process, the thread, the
+        // call and its first four arguments, then where it was made and where that returns
+        // to. Two runs are compared by it.
+        if std::env::var_os("RAS_PS3_CALLS").is_some() {
+            let ppu = &self.threads[thread].ppu;
+            eprintln!(
+                "call: {} {thread} {number} {:x} {:x} {:x} {:x} at {:x} < {:x}",
+                self.process, a[0], a[1], a[2], a[3], ppu.pc, ppu.lr
+            );
+        }
         let value: Option<u64> = match number {
+            // The kernel's library has set itself up and goes on to the program: it is entered
+            // with the registers a program starts with, whatever the library left in them.
+            ENTER => {
+                let entry = self.memory.u64(ENTERS + 48 + 64).unwrap_or(0);
+                let Some(code) = self.memory.u32(entry as u32) else { return Err("the program's entry is not mapped".to_owned()) };
+                let given: [u64; 8] = std::array::from_fn(|n| self.memory.u64(ENTERS + 48 + 8 * n as u32).unwrap_or(0));
+                let ppu = &mut self.threads[thread].ppu;
+                ppu.r[3..11].copy_from_slice(&given);
+                (ppu.r[2], ppu.r[11], ppu.r[12], ppu.pc) = (entry, entry, 0x10_0000, code);
+                return Ok(());
+            }
             1 => Some(u64::from(self.process)),
             18 => Some(u64::from(self.parent)),
             3 | 22 | 26 => {

@@ -34,6 +34,14 @@ const NAN: u64 = 0x7ff8_0000_0000_0000;
 /// The size of what `dcbz` clears.
 const LINE: u32 = 128;
 
+/// The address of the function `RAS_PS3_WATCH` names in hexadecimal, or zero.
+fn watched() -> u32 {
+    static WATCHED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *WATCHED.get_or_init(|| {
+        std::env::var("RAS_PS3_WATCH").ok().and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()).unwrap_or(0)
+    })
+}
+
 pub struct Ppu {
     pub r: [u64; 32],
     pub f: [f64; 32],
@@ -241,9 +249,41 @@ impl Ppu {
         self.so |= yes;
     }
 
+    /// Says what a watched function is called with and what it gives, for comparing a function
+    /// of a rebuilt program with its original: its arguments, the text its third points at, and
+    /// on its return its result and the numbers in the first registers of fractions.
+    fn watch(&mut self, memory: &Memory, watched: u32) {
+        static CALLS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+        let mut calls = CALLS.lock().expect("the watch's calls");
+        if self.pc == watched {
+            let text: Vec<u8> = (0..48).map_while(|n| memory.u8(self.r[5] as u32 + n)).take_while(|&byte| byte != 0).collect();
+            eprintln!(
+                "watch: in {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} f1 {} {:?}",
+                self.r[3],
+                self.r[4],
+                self.r[5],
+                self.r[6],
+                self.r[7],
+                self.r[8],
+                self.r[9],
+                self.r[10],
+                self.f[1],
+                String::from_utf8_lossy(&text)
+            );
+            calls.push((self.lr as u32, self.r[1]));
+        } else if calls.last() == Some(&(self.pc, self.r[1])) {
+            calls.pop();
+            eprintln!("watch: out {:x} {:x} f1 {}", self.r[3], self.r[4], self.f[1]);
+        }
+    }
+
     /// Runs at most `budget` instructions.
     pub fn run(&mut self, memory: &mut Memory, budget: u64) -> Stop {
+        let watched = watched();
         for _ in 0..budget {
+            if watched != 0 {
+                self.watch(memory, watched);
+            }
             let Some(word) = memory.u32(self.pc) else { return Stop::Fault(self.pc) };
             if let Err(stop) = self.step(memory, word) {
                 return stop;
