@@ -383,6 +383,7 @@ pub mod play;
 pub mod png;
 pub mod printf;
 pub mod ps2;
+pub mod ps3;
 pub mod psp;
 pub mod psx;
 pub mod raster;

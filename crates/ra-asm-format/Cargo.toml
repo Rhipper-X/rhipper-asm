@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
+flate2 = "1.1"

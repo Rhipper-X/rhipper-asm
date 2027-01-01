@@ -2246,6 +2246,7 @@ name = "ra-asm-format"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "thiserror 2.0.21",
 ]
 
@@ -2361,6 +2362,7 @@ dependencies = [
  "flate2",
  "lzma-rs",
  "naga",
+ "ra-asm-format",
 ]
 
 [[package]]
@@ -2379,6 +2381,7 @@ dependencies = [
 name = "ra-asm-ppc"
 version = "0.2.0"
 dependencies = [
+ "ra-asm-arch",
  "ra-asm-emit",
  "ra-asm-ir",
  "ra-asm-testing",

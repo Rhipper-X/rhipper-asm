@@ -7,6 +7,7 @@
 //! is held to what it did under an emulator. [`disasm`] writes an instruction as the
 //! disassembler does, which the fixture's listing holds it to.
 
+pub mod arch;
 pub mod disasm;
 pub mod lift;
 pub mod lift64;

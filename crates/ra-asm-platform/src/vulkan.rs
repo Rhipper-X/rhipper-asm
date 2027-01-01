@@ -1,6 +1,9 @@
 //! The little of Vulkan the consoles' renderers need: a device, buffers, compute shaders over
-//! storage buffers, and command buffers that are given one after the other. Nothing is linked to:
-//! a host without a Vulkan loader is told so when a renderer is asked for.
+//! storage buffers, and command buffers that are given one after the other; and, in [`raster`],
+//! what it takes to have it draw triangles. Nothing is linked to: a host without a Vulkan loader
+//! is told so when a renderer is asked for.
+
+pub(crate) mod raster;
 
 use std::ffi::CStr;
 use std::sync::Arc;
@@ -14,6 +17,8 @@ pub(crate) struct Device {
     pub(crate) raw: ash::Device,
     pub(crate) queue: vk::Queue,
     family: u32,
+    /// Whether the queue draws as well as computes.
+    draws: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) name: String,
 }
@@ -33,7 +38,7 @@ impl Device {
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
             .map_err(failed("Vulkan does not start"))?;
         match Self::pick(&instance) {
-            Ok((physical, family, name)) => {
+            Ok((physical, family, draws, name)) => {
                 let priorities = [1.0];
                 let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
                 let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
@@ -43,7 +48,7 @@ impl Device {
                         // SAFETY: as above; the device has the one queue asked for.
                         let (queue, memory) =
                             unsafe { (raw.get_device_queue(family, 0), instance.get_physical_device_memory_properties(physical)) };
-                        Ok(Arc::new(Self { _entry: entry, instance, raw, queue, family, memory, name }))
+                        Ok(Arc::new(Self { _entry: entry, instance, raw, queue, family, draws, memory, name }))
                     }
                     Err(why) => {
                         // SAFETY: nothing was made of it.
@@ -60,7 +65,7 @@ impl Device {
         }
     }
 
-    fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32, String), String> {
+    fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32, bool, String), String> {
         // SAFETY: the instance is there, and each device is one it named.
         unsafe {
             let all = instance.enumerate_physical_devices().map_err(failed("no graphics processors"))?;
@@ -71,14 +76,18 @@ impl Device {
                         return None;
                     }
                     let families = instance.get_physical_device_queue_family_properties(physical);
-                    let family = families.iter().position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE))?;
+                    // A queue that draws as well is taken before one that only computes.
+                    let both = vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS;
+                    let drawing = families.iter().position(|family| family.queue_flags.contains(both));
+                    let family =
+                        drawing.or_else(|| families.iter().position(|family| family.queue_flags.contains(vk::QueueFlags::COMPUTE)))?;
                     let rank = match about.device_type {
                         vk::PhysicalDeviceType::DISCRETE_GPU => 0,
                         vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
                         _ => 2,
                     };
                     let name = about.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
-                    Some((rank, (physical, family as u32, name)))
+                    Some((rank, (physical, family as u32, drawing.is_some(), name)))
                 })
                 .min_by_key(|(rank, _)| *rank)
                 .map(|(_, picked)| picked)
@@ -129,8 +138,14 @@ unsafe impl Sync for Buffer {}
 
 impl Buffer {
     pub(crate) fn new(device: &Arc<Device>, size: usize, for_whom: Use) -> Result<Self, String> {
+        use vk::BufferUsageFlags as Usage;
         use vk::MemoryPropertyFlags as Kind;
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = Usage::STORAGE_BUFFER
+            | Usage::TRANSFER_SRC
+            | Usage::TRANSFER_DST
+            | Usage::UNIFORM_BUFFER
+            | Usage::VERTEX_BUFFER
+            | Usage::INDEX_BUFFER;
         let shared = Kind::HOST_VISIBLE | Kind::HOST_COHERENT;
         let kinds = match for_whom {
             Use::Shaders => [Kind::DEVICE_LOCAL, Kind::empty()],
@@ -169,6 +184,13 @@ impl Buffer {
         assert!(!self.mapped.is_null() && at + bytes.len() <= self.size, "{} bytes at {at} of {}", bytes.len(), self.size);
         // SAFETY: the part is in the buffer, which the host sees.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.mapped.add(at), bytes.len()) };
+    }
+
+    /// The `count` bytes at the byte `at`. The graphics processor is to be done with them.
+    pub(crate) fn bytes(&self, at: usize, count: usize) -> &[u8] {
+        assert!(!self.mapped.is_null() && at + count <= self.size, "{count} bytes at {at} of {}", self.size);
+        // SAFETY: the part is in the buffer, which the host sees.
+        unsafe { std::slice::from_raw_parts(self.mapped.add(at), count) }
     }
 
     /// The `count` words at the byte `at`. The graphics processor is to be done with them.
