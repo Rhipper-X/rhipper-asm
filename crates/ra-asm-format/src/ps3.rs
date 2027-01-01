@@ -12,6 +12,7 @@ use anyhow::{Result, bail, ensure};
 use crate::{ByteOrder, Reader};
 
 mod aes;
+pub mod module;
 pub mod sealed;
 
 /// The identifier at the start of the package.

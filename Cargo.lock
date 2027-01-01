@@ -2308,6 +2308,7 @@ dependencies = [
  "flate2",
  "lzma-rs",
  "naga",
+ "ra-asm-format",
 ]
 
 [[package]]
@@ -2326,6 +2327,7 @@ dependencies = [
 name = "ra-asm-ppc"
 version = "0.2.0"
 dependencies = [
+ "ra-asm-arch",
  "ra-asm-emit",
  "ra-asm-ir",
  "ra-asm-testing",

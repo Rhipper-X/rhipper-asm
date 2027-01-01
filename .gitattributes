@@ -39,3 +39,8 @@ testdata/msp430/build.sh eol=lf
 testdata/java/**/*.class binary
 testdata/java/**/*.txt -text
 testdata/java/**/*.out -text
+# the PlayStation 3 processor's test: the program and what a reference processor wrote are bytes
+testdata/ps3/ppu.elf binary
+testdata/ps3/ppu.expected binary
+testdata/ps3/build.sh eol=lf
+testdata/ps3/ppu.S eol=lf

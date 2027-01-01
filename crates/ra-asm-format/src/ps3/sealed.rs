@@ -166,6 +166,12 @@ fn layout(bytes: &[u8]) -> Result<Layout> {
     })
 }
 
+/// The authority the sealed program `bytes` runs with: what the kernel lets it ask for goes by
+/// it, and a program's ELF file does not say it.
+pub fn authority(bytes: &[u8]) -> Result<u64> {
+    Reader::new(bytes).with_order(ByteOrder::Big).u64(layout(bytes)?.identity, "the program's authority")
+}
+
 /// Whose the sealed program `bytes` is.
 pub fn owner(bytes: &[u8]) -> Result<Owner> {
     let kind = Reader::new(bytes).with_order(ByteOrder::Big).u32(layout(bytes)?.identity + 12, "the program's kind")?;

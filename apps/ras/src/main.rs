@@ -434,6 +434,16 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Makes the shaders of a PlayStation 3 program before it runs: of the vertices' and pixels'
+    /// programs in a file, or in every file of a folder, such as an unpacked firmware's. A run
+    /// that draws with the host's graphics processor then finds them made.
+    Shaders {
+        /// The file or the folder to look in.
+        from: PathBuf,
+        /// The folder the shaders are kept in; without it, the one a run of this firmware reads.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Writes a port as a folder that runs by itself: the program, its library and the disc's data
     /// as files, so that it needs no disc; and with `--source` what it is made from.
     Export {
@@ -974,6 +984,8 @@ fn command() -> anyhow::Result<()> {
     match options.command {
         Command::Info { pe } if ps2::rom(&pe).is_some() => ps2::info(&pe, ps2::rom(&pe).unwrap_or_default(), json),
         Command::Info { pe } if ps3::package(&pe).is_some() => ps3::info(&pe, &ps3::package(&pe).unwrap_or_default(), json),
+        Command::Info { pe } if ps3::is_firmware(&pe) => ps3::firmware_info(&pe, json),
+        Command::Info { pe } if ps3::program(&pe).is_some() => ps3::program_info(&pe, &ps3::program(&pe).unwrap_or_default(), json),
         Command::Info { pe } if pe.is_dir() => match psp::firmware(&pe) {
             Some(firmware) => psp::info(&firmware?, json),
             None => anyhow::bail!("{} is a folder with no firmware in it", pe.display()),
@@ -1082,6 +1094,7 @@ fn command() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Unpack { package, keys, out } => ps3::unpack(&package, &keys, &out),
+        Command::Shaders { from, out } => ps3::shaders(&from, out.as_deref()),
         Command::Disc { disc, program, out } => {
             println!("{}", disc_with::write(&disc, &program, &out)?.display());
             Ok(())
@@ -1153,6 +1166,11 @@ fn command() -> anyhow::Result<()> {
                 let options =
                     psp::Run { frames, frame_dir: frame_dir.as_deref(), wav: wav.as_deref(), pads: &pad, files: files.as_deref() };
                 return psp::run(&pe, &options);
+            }
+            if pe.is_dir() && ps3::is_firmware(&pe) {
+                let frames = frames.or_else(|| (headless || frame_dir.is_some() || wav.is_some()).then_some(600));
+                let play = psp::Run { frames, frame_dir: frame_dir.as_deref(), wav: wav.as_deref(), pads: &pad, files: None };
+                return ps3::run(&pe, &ps3::Run { files: files.as_deref(), trace, play });
             }
             let mut image = load(&pe, sigs)?;
             if let Some(bios) = bios {
