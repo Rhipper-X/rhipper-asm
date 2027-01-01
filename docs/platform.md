@@ -357,8 +357,22 @@ other either way.
   one back from a frame it did not put it in, is no function but a piece of the one before it:
   compilers share the ends of functions. It is written as part of that one, which then never
   goes over its original (`apart` in `functions.txt`), so that the other's jump still finds it.
+- The vector unit's registers are locals of sixteen bytes (`ra_v`), and each of its instructions
+  is a word of the header written in C over the bytes, halfwords and words, doing what the
+  machine's own (`ps3/ppu.rs`) does: what is kept within its limits sets the unit's status
+  (`RA_SAT`, by an instruction of the unit that does), the numbers with fractions round to the
+  nearest whatever the mode of the others says, and what the unit only estimates (`vrefp`,
+  `vrsqrtefp`, `vexptefp`, `vlogefp`) and its status register are the unit's own instructions.
+  The compiler is told not to use the unit, so the unit's own registers are left as they are
+  between the functions: a vector that a caller passes is taken from there where the function
+  first reads it (`VGET`), what the function wrote to the registers of the arguments is put
+  there before a call, a jump out and, for the one of the result, a return (`VPUT`), and what
+  goes through a function untouched goes through. The registers the function keeps for its
+  caller it never writes. The unit's mode that takes the smallest numbers for nought is not
+  followed: the C does what the unit does with that mode off, as the machine's own does.
 - A function stays machine code, and `functions.txt` says why, when it has an instruction the
-  writer has no words for (the vector unit, the kernel's own registers), moves its stack pointer
+  writer has no words for (the kernel's own registers), reads a register of the vector unit
+  other than the result's as a call left it, moves its stack pointer
   by what a register holds, is entered in its middle from another function, reads a register as
   a call left it, or calls through a pointer with arguments in memory. Stubs of other modules'
   functions and numbers taken for code are counted apart.
