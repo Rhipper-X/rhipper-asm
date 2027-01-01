@@ -1,9 +1,15 @@
-//! The legalized form a target selects from: operations a 32-bit machine has, over virtual
-//! registers of three classes, with nothing of any one processor in it.
+//! The legalized form a target selects from: operations a machine of one word size has, over
+//! virtual registers of three classes, with nothing of any one processor in it.
 //!
-//! A value of 64 bits is two registers; a value narrower than 32 bits is in a register whose
-//! upper bits are not defined, and is widened where an operation reads them. A phi is gone:
-//! the moves it stands for are at the ends of the blocks before it.
+//! The word is the processor's ([`crate::Caps::word`]): 32 bits or 64. An integer register
+//! holds a word, and every operation is on whole words. A value of two words is two registers;
+//! a value narrower than a word is in a register whose upper bits are not defined, and is
+//! widened where an operation reads them. A phi is gone: the moves it stands for are at the
+//! ends of the blocks before it.
+//!
+//! On a 64-bit machine an [`Rhs::Imm`] is its 32 bits with their sign carried up, a number is
+//! an [`Inst::Const64`] and never an [`Inst::Const`], the shifts count below 64, and the
+//! conversions between integers and floating point are of 64-bit integers.
 
 use std::collections::HashSet;
 
@@ -12,7 +18,7 @@ pub type V = u32;
 /// A block, by its place in [`Func::blocks`].
 pub type B = usize;
 
-/// What a virtual register holds: 32 bits of integer, a single or a double.
+/// What a virtual register holds: a word of integer, a single or a double.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
     I,
@@ -69,8 +75,35 @@ pub enum Mem {
     I8,
     I16,
     I32,
+    /// On a 64-bit machine only.
+    I64,
     F32,
     F64,
+}
+
+/// Where an operand of an inline assembly is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsmPlace {
+    /// The register the constraint names.
+    Fixed(String),
+    /// Any register of the class of the operand's value.
+    Any,
+    /// A number written into the text.
+    Number(i64),
+    /// Where the operand of this number is: an input the text reads in the place it writes.
+    Tied(usize),
+}
+
+/// An operand of an inline assembly, in the order the text numbers them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsmOperand {
+    pub place: AsmPlace,
+    /// The register whose value the place has before the text runs, and the one that takes
+    /// what the place has after it.
+    pub read: Option<V>,
+    pub written: Option<V>,
+    /// The text writes the place before it has read all it reads.
+    pub early: bool,
 }
 
 /// The conversions a floating-point unit does; the classes of the two registers say between what.
@@ -112,6 +145,8 @@ pub enum Callee {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inst {
     Const(V, u32),
+    /// A number of a 64-bit machine.
+    Const64(V, u64),
     /// The bits of a single, and of a double.
     FConst(V, u32),
     DConst(V, u64),
@@ -131,7 +166,7 @@ pub enum Inst {
         blo: V,
         bhi: V,
     },
-    /// The 64-bit product of two registers.
+    /// The product of two registers, of two words.
     MulWide {
         signed: bool,
         lo: V,
@@ -139,7 +174,40 @@ pub enum Inst {
         a: V,
         b: V,
     },
-    /// The low 8 or 16 bits widened to 32.
+    /// The quotient of two registers, on a processor that divides. Where the divisor is zero,
+    /// or the quotient does not fit, the result is whatever the processor leaves.
+    Div {
+        signed: bool,
+        dst: V,
+        a: V,
+        b: V,
+    },
+    /// How many of the low `bits` bits of a register, 32 or 64, are zero above its highest one:
+    /// `bits` where all are.
+    Clz {
+        dst: V,
+        src: V,
+        bits: u8,
+    },
+    /// `a * b + c`, rounded once.
+    Fma {
+        dst: V,
+        a: V,
+        b: V,
+        c: V,
+    },
+    /// The stack pointer the function was entered with.
+    EntrySp(V),
+    /// The instruction that stops the program.
+    Trap,
+    /// The text of an inline assembly, in the source's own syntax for its operands, and the
+    /// registers the constraints say it destroys.
+    Asm {
+        text: String,
+        operands: Vec<AsmOperand>,
+        clobbers: Vec<String>,
+    },
+    /// The low 8 or 16 bits widened to a word; on a 64-bit machine the low 32 as well.
     Ext {
         dst: V,
         src: V,
@@ -193,6 +261,8 @@ pub enum Inst {
         callee: Callee,
         args: Vec<AbiVal>,
         ret: Option<AbiVal>,
+        /// The function called takes a variable number of arguments.
+        variadic: bool,
     },
 }
 
@@ -253,8 +323,32 @@ impl Inst {
             }
         };
         match self {
-            Inst::Const(d, _) | Inst::FConst(d, _) | Inst::DConst(d, _) | Inst::Addr(d, ..) | Inst::Frame(d, ..) => defined(*d),
-            Inst::Copy(d, s) | Inst::FNeg(d, s) | Inst::FAbs(d, s) | Inst::Conv(_, d, s) => {
+            Inst::Const(d, _)
+            | Inst::Const64(d, _)
+            | Inst::FConst(d, _)
+            | Inst::DConst(d, _)
+            | Inst::Addr(d, ..)
+            | Inst::Frame(d, ..)
+            | Inst::EntrySp(d) => defined(*d),
+            Inst::Trap => {}
+            Inst::Asm { operands, .. } => {
+                for operand in operands {
+                    operand.read.into_iter().for_each(&mut *used);
+                    operand.written.into_iter().for_each(&mut *defined);
+                }
+            }
+            Inst::Div { dst, a, b, .. } => {
+                used(*a);
+                used(*b);
+                defined(*dst);
+            }
+            Inst::Fma { dst, a, b, c } => {
+                used(*a);
+                used(*b);
+                used(*c);
+                defined(*dst);
+            }
+            Inst::Copy(d, s) | Inst::FNeg(d, s) | Inst::FAbs(d, s) | Inst::Conv(_, d, s) | Inst::Clz { dst: d, src: s, .. } => {
                 used(*s);
                 defined(*d);
             }
@@ -309,7 +403,7 @@ impl Inst {
                 used(*hi);
                 defined(*dst);
             }
-            Inst::Call { callee, args, ret } => {
+            Inst::Call { callee, args, ret, .. } => {
                 if let Callee::Register(v) = callee {
                     used(*v);
                 }
@@ -324,7 +418,7 @@ impl Inst {
     }
 
     fn has_effect(&self) -> bool {
-        matches!(self, Inst::Store { .. } | Inst::Load { .. } | Inst::Call { .. })
+        matches!(self, Inst::Store { .. } | Inst::Load { .. } | Inst::Call { .. } | Inst::Trap | Inst::Asm { .. })
     }
 }
 
@@ -339,8 +433,23 @@ impl Inst {
             }
         };
         match self {
-            Inst::Const(d, _) | Inst::FConst(d, _) | Inst::DConst(d, _) | Inst::Addr(d, ..) | Inst::Frame(d, ..) => f(d),
-            Inst::Copy(d, s) | Inst::FNeg(d, s) | Inst::FAbs(d, s) | Inst::Conv(_, d, s) => {
+            Inst::Const(d, _)
+            | Inst::Const64(d, _)
+            | Inst::FConst(d, _)
+            | Inst::DConst(d, _)
+            | Inst::Addr(d, ..)
+            | Inst::Frame(d, ..)
+            | Inst::EntrySp(d) => f(d),
+            Inst::Trap => {}
+            Inst::Asm { operands, .. } => {
+                for operand in operands {
+                    operand.read.iter_mut().for_each(&mut *f);
+                    operand.written.iter_mut().for_each(&mut *f);
+                }
+            }
+            Inst::Div { dst, a, b, .. } => [dst, a, b].into_iter().for_each(f),
+            Inst::Fma { dst, a, b, c } => [dst, a, b, c].into_iter().for_each(f),
+            Inst::Copy(d, s) | Inst::FNeg(d, s) | Inst::FAbs(d, s) | Inst::Conv(_, d, s) | Inst::Clz { dst: d, src: s, .. } => {
                 f(d);
                 f(s);
             }
@@ -360,7 +469,7 @@ impl Inst {
             Inst::Store { src, addr, .. } => [src, addr].into_iter().for_each(f),
             Inst::DBits { lo, hi, src } => [lo, hi, src].into_iter().for_each(f),
             Inst::BitsD { dst, lo, hi } => [dst, lo, hi].into_iter().for_each(f),
-            Inst::Call { callee, args, ret } => {
+            Inst::Call { callee, args, ret, .. } => {
                 if let Callee::Register(v) = callee {
                     f(v);
                 }

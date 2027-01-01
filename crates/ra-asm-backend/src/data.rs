@@ -58,10 +58,12 @@ impl Data<'_> {
             (Type::Int(_), Const::Int(value)) => self.number(*value, size),
             (Type::Float, Const::Float(value)) => self.number(u64::from((*value as f32).to_bits()), 4),
             (Type::Double, Const::Float(value)) => self.number(value.to_bits(), 8),
-            (Type::Ptr | Type::Int(32), Const::Global(_) | Const::Gep { .. } | Const::Cast(_) | Const::Int(_)) => {
+            (Type::Ptr | Type::Int(32 | 64), Const::Global(_) | Const::Gep { .. } | Const::Cast(_) | Const::Int(_))
+                if size == self.module.layout.ptr_bytes =>
+            {
                 match self.module.address(value)? {
                     (Some(symbol), offset) => self.chunks.push(Chunk::Symbol(mangle(&symbol), offset)),
-                    (None, offset) => self.number(offset as u64, 4),
+                    (None, offset) => self.number(offset as u64, size),
                 }
             }
             (Type::Array(..), Const::Bytes(bytes)) => self.bytes(bytes),
@@ -128,6 +130,8 @@ pub(crate) fn globals(module: &Module, out: &mut String) -> Result<(), Error> {
             let _ = writeln!(out, "\t.global\t{name}");
         }
         let _ = writeln!(out, "{name}:");
+        // An address is a word of the machine's pointers.
+        let word = if module.layout.ptr_bytes == 8 { ".quad" } else { ".long" };
         for chunk in &data.chunks {
             match chunk {
                 Chunk::Bytes(bytes) => {
@@ -137,10 +141,10 @@ pub(crate) fn globals(module: &Module, out: &mut String) -> Result<(), Error> {
                     }
                 }
                 Chunk::Symbol(symbol, 0) => {
-                    let _ = writeln!(out, "\t.long\t{symbol}");
+                    let _ = writeln!(out, "\t{word}\t{symbol}");
                 }
                 Chunk::Symbol(symbol, offset) => {
-                    let _ = writeln!(out, "\t.long\t{symbol}{offset:+}");
+                    let _ = writeln!(out, "\t{word}\t{symbol}{offset:+}");
                 }
                 Chunk::Zero(count) => {
                     let _ = writeln!(out, "\t.space\t{count}");

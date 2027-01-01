@@ -252,11 +252,22 @@ impl SuperH {
 
 impl Target for SuperH {
     fn caps(&self) -> Caps {
-        Caps { big_endian: self.big_endian(), float: self.fpu(), double: self.fpu(), variable_shift: *self == SuperH::Sh4, divide: false }
+        Caps {
+            big_endian: self.big_endian(),
+            float: self.fpu(),
+            double: self.fpu(),
+            variable_shift: *self == SuperH::Sh4,
+            divide: false,
+            word: 32,
+            unaligned: false,
+            loads_zero: false,
+            stack_align: 8,
+            extras: false,
+        }
     }
 
     fn layout(&self) -> Layout {
-        Layout { big_endian: self.big_endian(), i64_align: 4, f64_align: 4 }
+        Layout { big_endian: self.big_endian(), i64_align: 4, f64_align: 4, ptr_bytes: 4 }
     }
 
     fn function(&self, func: &Func, out: &mut String) -> Result<(), Error> {

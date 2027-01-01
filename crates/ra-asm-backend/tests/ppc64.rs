@@ -1,0 +1,840 @@
+//! The 64-bit PowerPC: small modules compiled, and run on the repository's interpreter or read
+//! back as a listing.
+
+#[path = "support/ppc64.rs"]
+mod support;
+
+use support::{assembly, check, check_in, listing, refusal};
+
+const HEAD: &str = "target datalayout = \"E-m:e-Fi64-i64:64-n32:64-S128\"\n";
+
+fn module(body: &str) -> String {
+    format!("{HEAD}{body}")
+}
+
+#[test]
+fn arithmetic_of_a_register() {
+    let m = module(
+        "define i64 @f(i64 %a, i64 %b) {
+  %s = add i64 %a, %b
+  %d = sub i64 %s, 7
+  %m = mul i64 %d, %b
+  %x = xor i64 %m, -6148914691236517206
+  %o = or i64 %x, 4294967296
+  %n = and i64 %o, -256
+  ret i64 %n
+}
+",
+    );
+    let f = |a: u64, b: u64| ((a.wrapping_add(b).wrapping_sub(7).wrapping_mul(b) ^ 0xaaaa_aaaa_aaaa_aaaa) | 0x1_0000_0000) & !0xff;
+    check(&m, "f", &[(&[1, 2], f(1, 2)), (&[u64::MAX, 0x1234_5678_9abc_def0], f(u64::MAX, 0x1234_5678_9abc_def0)), (&[0, 0], f(0, 0))]);
+}
+
+#[test]
+fn narrow_integers_are_widened_where_they_are_read() {
+    let m = module(
+        "define i64 @f(i32 %a, i32 %b) {
+  %s = add i32 %a, %b
+  %h = lshr i32 %s, 4
+  %z = zext i32 %h to i64
+  ret i64 %z
+}
+define i64 @g(i8 %a, i16 %b) {
+  %x = sext i8 %a to i64
+  %y = zext i16 %b to i64
+  %m = mul i64 %x, %y
+  ret i64 %m
+}
+define signext i32 @h(i32 signext %a, i32 signext %b) {
+  %d = sdiv i32 %a, %b
+  %r = srem i32 %a, %b
+  %s = ashr i32 %d, 1
+  %t = add i32 %s, %r
+  ret i32 %t
+}
+define zeroext i16 @k(i64 %a) {
+  %t = trunc i64 %a to i16
+  %u = add i16 %t, 1
+  ret i16 %u
+}
+",
+    );
+    check(&m, "f", &[(&[0xffff_ffff, 1], 0), (&[0xdead_beef_8000_0000, 0x1_7000_0000], 0x0f00_0000)]);
+    check(&m, "g", &[(&[0x1ff, 0x1_0003], (-3i64) as u64), (&[0x7f, 0xffff], 127 * 65535)]);
+    check(&m, "h", &[(&[(-7i64) as u64, 2], (-3i64) as u64), (&[100, 7], 9)]);
+    check(&m, "k", &[(&[0x1_ffff], 0), (&[0xabcd_0041], 0x42)]);
+}
+
+#[test]
+fn shifts_and_division() {
+    let m = module(
+        "define i64 @f(i64 %a, i64 %n) {
+  %l = shl i64 %a, %n
+  %r = lshr i64 %a, %n
+  %s = ashr i64 %a, 3
+  %x = xor i64 %l, %r
+  %y = add i64 %x, %s
+  ret i64 %y
+}
+define i64 @d(i64 %a, i64 %b) {
+  %q = udiv i64 %a, %b
+  %r = urem i64 %a, %b
+  %s = sdiv i64 %a, %b
+  %t = srem i64 %a, %b
+  %x = add i64 %q, %r
+  %y = mul i64 %s, 1000
+  %z = add i64 %y, %t
+  %w = xor i64 %x, %z
+  ret i64 %w
+}
+",
+    );
+    let f = |a: u64, n: u32| ((a << n) ^ (a >> n)).wrapping_add(((a as i64) >> 3) as u64);
+    check(&m, "f", &[(&[0x8000_0000_0000_00f1, 4], f(0x8000_0000_0000_00f1, 4)), (&[0x1234, 63], f(0x1234, 63))]);
+    let d = |a: u64, b: u64| {
+        let (s, t) = ((a as i64).wrapping_div(b as i64), (a as i64).wrapping_rem(b as i64));
+        (a / b).wrapping_add(a % b) ^ (s.wrapping_mul(1000).wrapping_add(t) as u64)
+    };
+    check(&m, "d", &[(&[100, 7], d(100, 7)), (&[(-100i64) as u64, 7], d((-100i64) as u64, 7)), (&[u64::MAX, 3], d(u64::MAX, 3))]);
+}
+
+#[test]
+fn compares_branches_and_a_switch() {
+    let m = module(
+        "define i64 @f(i64 %a, i64 %b) {
+entry:
+  %lt = icmp slt i64 %a, %b
+  br i1 %lt, label %less, label %more
+less:
+  %u = icmp ult i64 %a, %b
+  %z = zext i1 %u to i64
+  ret i64 %z
+more:
+  %e = icmp eq i64 %a, 70000
+  %s = select i1 %e, i64 11, i64 22
+  ret i64 %s
+}
+define i64 @s(i64 %a) {
+entry:
+  switch i64 %a, label %other [
+    i64 1, label %one
+    i64 4096, label %big
+    i64 -5, label %neg
+    i64 81985529216486895, label %wide
+  ]
+one:
+  ret i64 10
+big:
+  ret i64 20
+neg:
+  ret i64 30
+wide:
+  ret i64 40
+other:
+  ret i64 50
+}
+define i64 @w(i32 %a, i32 %b) {
+  %c = icmp ugt i32 %a, %b
+  %d = icmp sgt i32 %a, %b
+  %x = zext i1 %c to i64
+  %y = zext i1 %d to i64
+  %z = shl i64 %y, 1
+  %r = or i64 %x, %z
+  ret i64 %r
+}
+define i64 @count(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %u, %loop ]
+  %u = add i64 %t, %i
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %u
+}
+",
+    );
+    check(&m, "f", &[(&[1, 2], 1), (&[(-1i64) as u64, 2], 0), (&[70000, 5], 11), (&[9, 5], 22)]);
+    check(&m, "s", &[(&[1], 10), (&[4096], 20), (&[(-5i64) as u64], 30), (&[0x0123_4567_89ab_cdef], 40), (&[2], 50)]);
+    check(&m, "w", &[(&[0xffff_ffff, 1], 1), (&[1, 0xffff_ffff], 2), (&[0x1_0000_0005, 3], 3), (&[3, 3], 0)]);
+    check(&m, "count", &[(&[10], 45), (&[1], 0)]);
+}
+
+#[test]
+fn memory_of_every_width() {
+    let m = module(
+        "@g = global i64 81985529216486895, align 8
+@bytes = constant [8 x i8] c\"\\01\\02\\03\\04\\05\\06\\07\\08\", align 1
+@where = global ptr getelementptr inbounds ([8 x i8], ptr @bytes, i64 0, i64 2), align 8
+
+define i64 @f(i64 %a) {
+  %slot = alloca [4 x i64], align 16
+  %p = getelementptr inbounds [4 x i64], ptr %slot, i64 0, i64 2
+  store i64 %a, ptr %p, align 8
+  %b = load i8, ptr %p, align 1
+  %q = getelementptr inbounds i8, ptr %p, i64 2
+  %h = load i16, ptr %q, align 2
+  %r = getelementptr inbounds i8, ptr %p, i64 3
+  %w = load i32, ptr %r, align 1
+  %bz = zext i8 %b to i64
+  %hz = sext i16 %h to i64
+  %wz = zext i32 %w to i64
+  %x = add i64 %bz, %hz
+  %y = xor i64 %x, %wz
+  ret i64 %y
+}
+define i64 @global(i64 %a) {
+  %old = load i64, ptr @g, align 8
+  store i64 %a, ptr @g, align 8
+  %p = load ptr, ptr @where, align 8
+  %b = load i8, ptr %p, align 1
+  %z = zext i8 %b to i64
+  %r = add i64 %old, %z
+  ret i64 %r
+}
+define i64 @odd(ptr %unused, i64 %a) {
+  %slot = alloca [24 x i8], align 1
+  %p = getelementptr inbounds i8, ptr %slot, i64 5
+  store i64 %a, ptr %p, align 1
+  %q = getelementptr inbounds i8, ptr %slot, i64 9
+  %v = load i32, ptr %q, align 1
+  %z = zext i32 %v to i64
+  ret i64 %z
+}
+",
+    );
+    let a = 0x1181_2233_8455_6677u64;
+    let f = 0x11u64.wrapping_add(0x2233) ^ 0x3384_5566;
+    check(&m, "f", &[(&[a], f)]);
+    check(&m, "global", &[(&[5], 0x0123_4567_89ab_cdef + 3), (&[6], 5 + 3)]);
+    check(&m, "odd", &[(&[0, a], 0x8455_6677)]);
+}
+
+#[test]
+fn calls_direct_through_a_descriptor_and_with_arguments_in_memory() {
+    let m = module(
+        "define i64 @ten(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h, i64 %i, i32 signext %j) {
+  %x = mul i64 %i, 100
+  %k = sext i32 %j to i64
+  %y = add i64 %x, %k
+  %z = add i64 %y, %a
+  %w = add i64 %z, %h
+  ret i64 %w
+}
+define i64 @direct(i64 %a) {
+  %r = call i64 @ten(i64 %a, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7, i64 8, i64 9, i32 signext -10)
+  %s = add i64 %r, %a
+  ret i64 %s
+}
+define i64 @twice(ptr %f, i64 %a) {
+  %x = call i64 %f(i64 %a)
+  %y = call i64 %f(i64 %x)
+  %z = add i64 %y, %a
+  ret i64 %z
+}
+define i64 @through(i64 %a) {
+  %r = call i64 @twice(ptr @direct, i64 %a)
+  ret i64 %r
+}
+define i64 @fact(i64 %n) {
+entry:
+  %base = icmp ult i64 %n, 2
+  br i1 %base, label %one, label %more
+one:
+  ret i64 1
+more:
+  %m = sub i64 %n, 1
+  %r = call i64 @fact(i64 %m)
+  %p = mul i64 %r, %n
+  ret i64 %p
+}
+",
+    );
+    let direct = |a: u64| 900 - 10 + a + 8 + a;
+    check(&m, "ten", &[(&[1, 0, 0, 0, 0, 0, 0, 8, 9, (-10i64) as u64], 900 - 10 + 1 + 8)]);
+    check(&m, "direct", &[(&[1], direct(1)), (&[1000], direct(1000))]);
+    check(&m, "through", &[(&[3], direct(direct(3)) + 3)]);
+    check(&m, "fact", &[(&[10], 3_628_800), (&[0], 1)]);
+}
+
+#[test]
+fn floating_point() {
+    let m = module(
+        "define i64 @f(i64 %a, i64 %b) {
+  %x = bitcast i64 %a to double
+  %y = bitcast i64 %b to double
+  %s = fadd double %x, %y
+  %p = fmul double %s, %y
+  %d = fdiv double %p, %x
+  %m = fsub double %d, 1.5
+  %n = fneg double %m
+  %r = bitcast double %n to i64
+  ret i64 %r
+}
+define i64 @single(i32 %a, i32 %b) {
+  %x = bitcast i32 %a to float
+  %y = bitcast i32 %b to float
+  %s = fadd float %x, %y
+  %p = fmul float %s, 3.0
+  %w = fpext float %p to double
+  %t = fptrunc double %w to float
+  %r = bitcast float %t to i32
+  %z = zext i32 %r to i64
+  ret i64 %z
+}
+define i64 @cmp(i64 %a, i64 %b) {
+  %x = bitcast i64 %a to double
+  %y = bitcast i64 %b to double
+  %lt = fcmp olt double %x, %y
+  %ge = fcmp uge double %x, %y
+  %eq = fcmp oeq double %x, %y
+  %un = fcmp uno double %x, %y
+  %l = zext i1 %lt to i64
+  %g = zext i1 %ge to i64
+  %e = zext i1 %eq to i64
+  %u = zext i1 %un to i64
+  %g2 = shl i64 %g, 1
+  %e2 = shl i64 %e, 2
+  %u2 = shl i64 %u, 3
+  %r0 = or i64 %l, %g2
+  %r1 = or i64 %r0, %e2
+  %r2 = or i64 %r1, %u2
+  ret i64 %r2
+}
+define i64 @conv(i64 %a, i32 signext %b) {
+  %x = sitofp i64 %a to double
+  %y = sitofp i32 %b to double
+  %s = fmul double %x, %y
+  %i = fptosi double %s to i64
+  %u = uitofp i64 %a to double
+  %h = fmul double %u, 5.000000e-01
+  %j = fptoui double %h to i64
+  %k = fptosi double %y to i32
+  %l = sext i32 %k to i64
+  %r0 = add i64 %i, %j
+  %r1 = add i64 %r0, %l
+  ret i64 %r1
+}
+declare double @llvm.fma.f64(double, double, double)
+declare double @llvm.fabs.f64(double)
+define i64 @fma(i64 %a, i64 %b, i64 %c) {
+  %x = bitcast i64 %a to double
+  %y = bitcast i64 %b to double
+  %z = bitcast i64 %c to double
+  %m = call double @llvm.fma.f64(double %x, double %y, double %z)
+  %n = call double @llvm.fabs.f64(double %m)
+  %r = bitcast double %n to i64
+  ret i64 %r
+}
+",
+    );
+    let bits = f64::to_bits;
+    let f = |x: f64, y: f64| bits(-(((x + y) * y) / x - 1.5));
+    check(&m, "f", &[(&[bits(2.0), bits(3.0)], f(2.0, 3.0)), (&[bits(-0.25), bits(1e10)], f(-0.25, 1e10))]);
+    let single = |x: f32, y: f32| u64::from(((x + y) * 3.0).to_bits());
+    check(&m, "single", &[(&[u64::from(1.5f32.to_bits()), u64::from(2.25f32.to_bits())], single(1.5, 2.25))]);
+    let nan = bits(f64::NAN);
+    check(&m, "cmp", &[(&[bits(1.0), bits(2.0)], 1), (&[bits(2.0), bits(1.0)], 2), (&[bits(2.0), bits(2.0)], 6), (&[nan, bits(2.0)], 10)]);
+    let conv = |a: u64, b: i32| {
+        let i = ((a as i64) as f64 * f64::from(b)) as i64;
+        let j = ((a as f64) * 0.5) as u64;
+        (i as u64).wrapping_add(j).wrapping_add(i64::from(b) as u64)
+    };
+    check(
+        &m,
+        "conv",
+        &[
+            (&[1000, (-3i64) as u64], conv(1000, -3)),
+            (&[(-77i64) as u64, 2], conv((-77i64) as u64, 2)),
+            (&[0x8000_0000_0000_0800, 1], conv(0x8000_0000_0000_0800, 1)),
+        ],
+    );
+    check(&m, "fma", &[(&[bits(3.0), bits(-4.0), bits(2.0)], bits(10.0))]);
+}
+
+#[test]
+fn floating_point_arguments() {
+    let m = module(
+        "define double @mix(i64 %a, double %x, float %y, i64 %b, double %f3, double %f4, double %f5, double %f6, double %f7, double %f8, double %f9, double %f10, double %f11, double %f12, double %f13, double %m, float %n) {
+  %ai = sitofp i64 %a to double
+  %bi = sitofp i64 %b to double
+  %ye = fpext float %y to double
+  %ne = fpext float %n to double
+  %s0 = fadd double %ai, %x
+  %s1 = fadd double %s0, %ye
+  %s2 = fadd double %s1, %bi
+  %s3 = fadd double %s2, %f13
+  %s4 = fadd double %s3, %m
+  %s5 = fadd double %s4, %ne
+  ret double %s5
+}
+define i64 @f(i64 %a) {
+  %r = call double @mix(i64 %a, double 1.0, float 2.0, i64 4, double 0.0, double 0.0, double 0.0, double 0.0, double 0.0, double 0.0, double 0.0, double 0.0, double 0.0, double 0.0, double 8.0, double 16.0, float 32.0)
+  %i = fptosi double %r to i64
+  ret i64 %i
+}
+",
+    );
+    check(&m, "f", &[(&[100], 163), (&[(-63i64) as u64], 0)]);
+    // A function of any number of arguments gets a double in the list as well: the second
+    // doubleword of the list is `r4`.
+    let any = module(
+        "declare double @any(i64, ...)
+define i64 @listed(i64 %a) {
+  %x = sitofp i64 %a to double
+  %r = call double (i64, ...) @any(i64 %a, double %x, i64 7)
+  %i = fptosi double %r to i64
+  ret i64 %i
+}
+",
+    );
+    let listed = listing(&any, "listed").join("\n");
+    assert!(listed.contains("stfd 1, 56(1)\nld 4, 56(1)\nbl "), "{listed}");
+}
+
+#[test]
+fn the_intrinsics_of_a_register() {
+    let m = module(
+        "declare i32 @llvm.ctlz.i32(i32, i1)
+declare i64 @llvm.ctlz.i64(i64, i1)
+declare i32 @llvm.cttz.i32(i32, i1)
+declare i64 @llvm.cttz.i64(i64, i1)
+declare i16 @llvm.bswap.i16(i16)
+declare i32 @llvm.bswap.i32(i32)
+declare i64 @llvm.bswap.i64(i64)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+declare ptr @llvm.eh.dwarf.cfa(i32)
+declare void @llvm.trap()
+
+define i64 @zeros(i64 %a) {
+  %t = trunc i64 %a to i32
+  %c = call i32 @llvm.ctlz.i32(i32 %t, i1 false)
+  %d = call i64 @llvm.ctlz.i64(i64 %a, i1 false)
+  %z = zext i32 %c to i64
+  %s = shl i64 %z, 8
+  %r = or i64 %s, %d
+  ret i64 %r
+}
+define i64 @low(i64 %a) {
+  %t = trunc i64 %a to i32
+  %c = call i32 @llvm.cttz.i32(i32 %t, i1 false)
+  %d = call i64 @llvm.cttz.i64(i64 %a, i1 false)
+  %z = zext i32 %c to i64
+  %s = shl i64 %z, 8
+  %r = or i64 %s, %d
+  ret i64 %r
+}
+define i64 @swap(i64 %a) {
+  %t = trunc i64 %a to i32
+  %h = trunc i64 %a to i16
+  %x = call i16 @llvm.bswap.i16(i16 %h)
+  %y = call i32 @llvm.bswap.i32(i32 %t)
+  %z = call i64 @llvm.bswap.i64(i64 %a)
+  %xe = zext i16 %x to i64
+  %ye = zext i32 %y to i64
+  %s = add i64 %xe, %ye
+  %r = xor i64 %s, %z
+  ret i64 %r
+}
+define i64 @turn(i64 %a, i64 %n) {
+  %x = call i64 @llvm.fshl.i64(i64 %a, i64 %a, i64 %n)
+  %y = call i64 @llvm.fshl.i64(i64 %a, i64 %a, i64 12)
+  %t = trunc i64 %a to i32
+  %z = call i32 @llvm.fshl.i32(i32 %t, i32 %t, i32 5)
+  %ze = zext i32 %z to i64
+  %s = xor i64 %x, %y
+  %r = add i64 %s, %ze
+  ret i64 %r
+}
+define i64 @high(i64 %a, i64 %b) {
+  %x = zext i64 %a to i128
+  %y = zext i64 %b to i128
+  %p = mul nuw i128 %x, %y
+  %h = lshr i128 %p, 64
+  %u = trunc i128 %h to i64
+  %sx = sext i64 %a to i128
+  %sy = sext i64 %b to i128
+  %sp = mul nsw i128 %sx, %sy
+  %sh = lshr i128 %sp, 64
+  %s = trunc i128 %sh to i64
+  %r = xor i64 %u, %s
+  ret i64 %r
+}
+define i64 @entry(i64 %a) {
+  %slot = alloca [64 x i8], align 16
+  %top = getelementptr inbounds i8, ptr %slot, i64 64
+  store i64 %a, ptr %slot, align 8
+  %cfa = call ptr @llvm.eh.dwarf.cfa(i32 0)
+  %c = ptrtoint ptr %cfa to i64
+  %t = ptrtoint ptr %top to i64
+  %d = sub i64 %c, %t
+  %stop = icmp eq i64 %a, 99
+  br i1 %stop, label %bad, label %good
+bad:
+  call void @llvm.trap()
+  unreachable
+good:
+  ret i64 %d
+}
+",
+    );
+    let zeros = |a: u64| u64::from((a as u32).leading_zeros()) << 8 | u64::from(a.leading_zeros());
+    check(&m, "zeros", &[(&[0], 32 << 8 | 64), (&[0xffff_0000_0000_1000], zeros(0xffff_0000_0000_1000)), (&[1 << 40], zeros(1 << 40))]);
+    let low = |a: u64| u64::from((a as u32).trailing_zeros()) << 8 | u64::from(a.trailing_zeros());
+    check(
+        &m,
+        "low",
+        &[(&[0], 32 << 8 | 64), (&[0xffff_0000_0000_1000], low(0xffff_0000_0000_1000)), (&[1 << 40], low(1 << 40)), (&[1], 0)],
+    );
+    let a = 0x0123_4567_89ab_cdefu64;
+    let swap = (u64::from((a as u16).swap_bytes()) + u64::from((a as u32).swap_bytes())) ^ a.swap_bytes();
+    check(&m, "swap", &[(&[a], swap)]);
+    let turn = |a: u64, n: u32| (a.rotate_left(n) ^ a.rotate_left(12)).wrapping_add(u64::from((a as u32).rotate_left(5)));
+    check(&m, "turn", &[(&[a, 0], turn(a, 0)), (&[a, 7], turn(a, 7)), (&[a, 63], turn(a, 63))]);
+    let high = |a: u64, b: u64| {
+        let u = (u128::from(a) * u128::from(b) >> 64) as u64;
+        let s = ((i128::from(a as i64) * i128::from(b as i64)) >> 64) as u64;
+        u ^ s
+    };
+    check(&m, "high", &[(&[a, u64::MAX - 5], high(a, u64::MAX - 5)), (&[1 << 63, 1 << 63], high(1 << 63, 1 << 63))]);
+    // The slot is the frame's top: the frame is the linkage and the slot, and nothing more.
+    check(&m, "entry", &[(&[1], 0)]);
+}
+
+#[test]
+fn inline_assembly() {
+    let m = module(
+        "define i64 @toc() {
+  %t = call i64 asm \"mr $0,2\", \"=r\"()
+  ret i64 %t
+}
+define i64 @sum(i64 %a, i64 %b) {
+  %s = call i64 asm sideeffect \"add $0,$1,$2\\0A\\09addi ${0},$0,$3\", \"=&r,r,b,i,~{cr0},~{memory}\"(i64 %a, i64 %b, i32 -2)
+  ret i64 %s
+}
+define i64 @named(i64 %a, i64 %b) {
+  %r = call { i64, i64, i64 } asm sideeffect \"add 5,3,4\\0A\\09mr 3,4\\0A\\09li 4,0\\0A\\09li 30,0\", \"={r3},={r4},={r5},{r3},{r4},~{r0},~{r30},~{ctr},~{xer}\"(i64 %a, i64 %b)
+  %x = extractvalue { i64, i64, i64 } %r, 0
+  %z = extractvalue { i64, i64, i64 } %r, 2
+  %s = shl i64 %z, 8
+  %t = or i64 %s, %x
+  ret i64 %t
+}
+define i64 @loop(i64 %p, i64 %n) {
+  %slot = alloca [4 x i64], align 8
+  store i64 3, ptr %slot, align 8
+  %q = getelementptr inbounds i64, ptr %slot, i64 1
+  store i64 5, ptr %q, align 8
+  %r = getelementptr inbounds i64, ptr %slot, i64 2
+  store i64 9, ptr %r, align 8
+  %a = ptrtoint ptr %slot to i64
+  %s = call i64 asm sideeffect \"mtctr $2\\0A\\09addi 12,$1,-8\\0A\\09li $0,0\\0A1:\\09ldu 0,8(12)\\0A\\09add $0,$0,0\\0A\\09bdnz 1b\", \"=&r,b,r,~{r0},~{r12},~{ctr},~{memory}\"(i64 %a, i64 %n)
+  ret i64 %s
+}
+define i64 @callee(i64 %a) {
+  %r = mul i64 %a, 3
+  ret i64 %r
+}
+define i64 @calls(i64 %a) {
+  %r = call { i64, double } asm sideeffect \"stdu 1,-112(1)\\0A\\09bl callee\\0A\\09nop\\0A\\09addi 1,1,112\", \"={r3},={f1},{r3},{f1},~{r0},~{r4},~{r5},~{r6},~{r7},~{r8},~{r9},~{r10},~{r11},~{r12},~{lr},~{ctr},~{xer},~{cr0},~{cr1},~{cr5},~{cr6},~{cr7},~{f0},~{memory}\"(i64 %a, double 2.5)
+  %x = extractvalue { i64, double } %r, 0
+  %f = extractvalue { i64, double } %r, 1
+  %i = fptosi double %f to i64
+  %s = add i64 %x, %i
+  %t = add i64 %s, %a
+  ret i64 %t
+}
+define i64 @tied(i64 %a, i64 %b) {
+  %r = call i64 asm \"add $0,$0,$1\", \"=r,r,0\"(i64 %b, i64 %a)
+  ret i64 %r
+}
+define i64 @round(i64 %a) {
+  %x = bitcast i64 %a to double
+  %y = call double asm \"fctiwz $0,$1\", \"=f,f\"(double %x)
+  %r = bitcast double %y to i64
+  %l = and i64 %r, 4294967295
+  ret i64 %l
+}
+",
+    );
+    check(&m, "sum", &[(&[5, 9], 12)]);
+    check(&m, "named", &[(&[5, 9], 14 << 8 | 9)]);
+    check(&m, "loop", &[(&[0, 3], 17), (&[0, 2], 8)]);
+    check(&m, "calls", &[(&[7], 21 + 2 + 7)]);
+    check(&m, "tied", &[(&[40, 2], 42)]);
+    check(&m, "round", &[(&[f64::to_bits(-7.9)], 0xffff_fff9)]);
+    // The table of contents is the stub's check as well: here it is only read.
+    let toc = support::call(&[&m], &[("toc", &[])])[0];
+    assert_eq!(toc & 0xffff, 0x8000 + (toc - 0x8000 & 0xffff), "{toc:#x}");
+}
+
+#[test]
+fn a_function_as_it_is_written() {
+    let m = module(
+        "declare i64 @F_other(i64)
+define i64 @F_leaf(i64 %a, i64 %b) {
+  %s = add i64 %a, %b
+  %t = shl i64 %s, 3
+  ret i64 %t
+}
+define i64 @F_caller(i64 %a) {
+  %r = call i64 @F_other(i64 %a)
+  %s = add i64 %r, %a
+  ret i64 %s
+}
+",
+    );
+    assert_eq!(listing(&m, "F_leaf"), ["add 3, 3, 4", "sldi 3, 3, 3", "blr"]);
+    assert_eq!(
+        listing(&m, "F_caller"),
+        [
+            "mflr 0",
+            "std 0, 16(1)",
+            "stdu 1, -128(1)",
+            "std 31, 112(1)",
+            "mr 31, 3",
+            "mr 3, 31",
+            "bl 0x18",
+            "nop",
+            "add 3, 3, 31",
+            "ld 31, 112(1)",
+            "addi 1, 1, 128",
+            "ld 0, 16(1)",
+            "mtlr 0",
+            "blr",
+        ]
+    );
+    let text = assembly(&[&m]);
+    assert!(text.contains("\t.section\t.opd\n\t.align\t3\n\t.global\tF_leaf\nF_leaf:\n\t.quad\t.L.F_leaf,.TOC.@tocbase,0\n"), "{text}");
+}
+
+#[test]
+fn the_object_is_one_a_linker_of_64_bit_programs_reads() {
+    let m = module(
+        "@G_x = external global i64
+declare i64 @F_other(i64)
+define i64 @F_caller(i64 %a) {
+  %g = load i64, ptr @G_x, align 8
+  %r = call i64 @F_other(i64 %g)
+  ret i64 %r
+}
+",
+    );
+    let object = support::object(&assembly(&[&m]));
+    let elf = object.to_elf64().expect("a 64-bit object");
+    assert_eq!(elf[..6], [0x7f, b'E', b'L', b'F', 2, 2]);
+    let half = |at: usize| usize::from(u16::from_be_bytes([elf[at], elf[at + 1]]));
+    let word = |at: usize| u32::from_be_bytes(elf[at..at + 4].try_into().expect("four bytes"));
+    let long = |at: usize| u64::from_be_bytes(elf[at..at + 8].try_into().expect("eight bytes")) as usize;
+    assert_eq!((half(16), half(18), word(48)), (1, 21, 1), "relocatable, PowerPC64, the first ABI");
+    let (start, count, names) = (long(40), half(60), half(62));
+    let header = |n: usize, field: usize| long(start + 64 * n + 8 * field);
+    let titles = header(names, 3);
+    let title = |n: usize| {
+        let from = titles + word(start + 64 * n) as usize;
+        String::from_utf8_lossy(&elf[from..from + elf[from..].iter().position(|&b| b == 0).expect("a name ends")]).into_owned()
+    };
+    let named: Vec<String> = (0..count).map(title).collect();
+    let find = |name: &str| named.iter().position(|title| title == name).unwrap_or_else(|| panic!("no section {name} in {named:?}"));
+    let (text, rela, symtab, strtab) = (find(".text.F_caller"), find(".rela.text.F_caller"), find(".symtab"), find(".strtab"));
+    assert_eq!(word(start + 64 * text + 4), 1, "the code is bytes of the program");
+    assert_eq!(word(start + 64 * rela + 4), 4, "relocations with addends");
+    assert_eq!(word(start + 64 * rela + 44), text as u32, "of the function's section");
+    // Each relocation: where, the symbol and the kind, the addend.
+    let (at, size) = (header(rela, 3), header(rela, 4));
+    let symbol = |n: usize| {
+        let from = header(strtab, 3) + word(header(symtab, 3) + 24 * n) as usize;
+        String::from_utf8_lossy(&elf[from..from + elf[from..].iter().position(|&b| b == 0).expect("a name ends")]).into_owned()
+    };
+    let relocs: Vec<(usize, String, usize, usize)> = (0..size / 24)
+        .map(|n| at + 24 * n)
+        .map(|r| (long(r), symbol(long(r + 8) >> 32), long(r + 8) & 0xffff_ffff, long(r + 16)))
+        .collect();
+    let call = relocs.iter().find(|reloc| reloc.2 == 10).expect("a call is a 24-bit relative relocation");
+    assert_eq!((call.1.as_str(), call.3), ("F_other", 0));
+    assert_eq!(call.0 % 4, 0);
+    let kinds: Vec<usize> = relocs.iter().map(|reloc| reloc.2).collect();
+    assert_eq!(kinds, [50, 64, 10], "the table's entry by its two halves, then the call: {relocs:?}");
+    assert!(
+        named.contains(&".opd".to_owned()) && named.contains(&".rela.opd".to_owned()) && named.contains(&".toc".to_owned()),
+        "{named:?}"
+    );
+}
+
+#[test]
+fn what_is_not_taken_is_refused_by_name() {
+    let refused = [
+        ("define i128 @f(i128 %a, i128 %b) {\n  %q = udiv i128 %a, %b\n  ret i128 %q\n}\n", "i128"),
+        ("define i64 @f(i128 %a) {\n  %t = trunc i128 %a to i64\n  ret i64 %t\n}\n", "i128"),
+        ("define i64 @f(i64 %a) {\n  %t = call i64 asm \"mr $0,$1\", \"=r,r,~{cr2}\"(i64 %a)\n  ret i64 %t\n}\n", "cr2"),
+        ("define i64 @f(i64 %a) {\n  %t = call i64 asm \"mr $0,$1\", \"=r,m\"(i64 %a)\n  ret i64 %t\n}\n", "`m`"),
+        ("define i64 @f(i64 %a) {\n  %t = call i64 asm \"mr $0,${1:L}\", \"=r,r\"(i64 %a)\n  ret i64 %t\n}\n", "modifier"),
+        ("define i64 @f(i64 %a, ...) {\n  ret i64 %a\n}\n", "variable"),
+        (
+            "define i64 @f(ptr %p) {\n  %v = load { i64, i64 }, ptr %p\n  %x = extractvalue { i64, i64 } %v, 0\n  ret i64 %x\n}\n",
+            "extractvalue",
+        ),
+    ];
+    for (body, part) in refused {
+        let message = refusal(&module(body));
+        assert!(message.contains(part), "`{message}` does not name `{part}` for\n{body}");
+    }
+    let narrow = "target datalayout = \"E-m:e-p:32:32-i64:64-n32-S64\"\ndefine i32 @f(i32 %a) {\n  ret i32 %a\n}\n";
+    assert!(refusal(narrow).contains("pointers are not of 64 bits"));
+}
+
+#[test]
+fn an_integer_of_two_registers() {
+    let m = module(
+        "define i64 @f(i64 %a, i64 %b) {
+  %x = zext i64 %a to i128
+  %y = sext i64 %b to i128
+  %s = add i128 %x, %y
+  %t = shl i128 %s, 70
+  %u = sub i128 %t, %x
+  %p = mul i128 %u, %y
+  %o = xor i128 %p, %s
+  %big = icmp ugt i128 %o, %x
+  %neg = icmp slt i128 %o, 0
+  %h = lshr i128 %o, 64
+  %hi = trunc i128 %h to i64
+  %lo = trunc i128 %o to i64
+  %m = ashr i128 %o, 100
+  %mt = trunc i128 %m to i64
+  %r0 = xor i64 %hi, %lo
+  %r1 = add i64 %r0, %mt
+  %bz = zext i1 %big to i64
+  %nz = zext i1 %neg to i64
+  %r2 = add i64 %r1, %bz
+  %r3 = shl i64 %nz, 1
+  %r4 = add i64 %r2, %r3
+  ret i64 %r4
+}
+",
+    );
+    let f = |a: u64, b: u64| {
+        let (x, y) = (u128::from(a), i128::from(b as i64) as u128);
+        let s = x.wrapping_add(y);
+        let o = (s << 70).wrapping_sub(x).wrapping_mul(y) ^ s;
+        let r = ((o >> 64) as u64 ^ o as u64).wrapping_add(((o as i128) >> 100) as u64);
+        r.wrapping_add(u64::from(o > x)).wrapping_add(u64::from((o as i128) < 0) << 1)
+    };
+    let cases = [(3u64, 5u64), (0xffff_ffff_ffff_fff0, (-9i64) as u64), (0x0123_4567_89ab_cdef, 0x8000_0000_0000_0001)];
+    for (a, b) in cases {
+        check(&m, "f", &[(&[a, b], f(a, b))]);
+    }
+}
+
+#[test]
+fn the_rest_of_what_c_makes() {
+    let m = module(
+        "declare i64 @llvm.smax.i64(i64, i64)
+declare i32 @llvm.umin.i32(i32, i32)
+declare i64 @llvm.abs.i64(i64, i1)
+declare i32 @llvm.fshr.i32(i32, i32, i32)
+%pair = type { i64, i32 }
+
+define i64 @pick(i64 %a, i64 %b) {
+  %m = call i64 @llvm.smax.i64(i64 %a, i64 %b)
+  %ta = trunc i64 %a to i32
+  %tb = trunc i64 %b to i32
+  %n = call i32 @llvm.umin.i32(i32 %ta, i32 %tb)
+  %ab = call i64 @llvm.abs.i64(i64 %a, i1 false)
+  %t = call i32 @llvm.fshr.i32(i32 %ta, i32 %ta, i32 8)
+  %ne = zext i32 %n to i64
+  %te = zext i32 %t to i64
+  %x = bitcast i64 %a to double
+  %y = bitcast i64 %b to double
+  %c = fcmp ogt double %x, %y
+  %d = select i1 %c, double %x, double %y
+  %db = bitcast double %d to i64
+  %r0 = add i64 %m, %ne
+  %r1 = add i64 %r0, %ab
+  %r2 = xor i64 %r1, %te
+  %r3 = add i64 %r2, %db
+  ret i64 %r3
+}
+define void @fill(ptr sret(%pair) %out, i64 %a) {
+  store i64 %a, ptr %out, align 8
+  %second = getelementptr inbounds %pair, ptr %out, i64 0, i32 1
+  %t = trunc i64 %a to i32
+  %n = sub i32 0, %t
+  store i32 %n, ptr %second, align 8
+  ret void
+}
+define i64 @filled(i64 %a) {
+  %slot = alloca %pair, align 8
+  %copy = alloca %pair, align 8
+  call void @fill(ptr sret(%pair) %slot, i64 %a)
+  %big = alloca [40000 x i8], align 1
+  %far = getelementptr inbounds i8, ptr %big, i64 39000
+  store i8 7, ptr %far, align 1
+  %x = load i64, ptr %slot, align 8
+  %second = getelementptr inbounds %pair, ptr %slot, i64 0, i32 1
+  %y = load i32, ptr %second, align 8
+  %ye = sext i32 %y to i64
+  %z = load i8, ptr %far, align 1
+  %ze = zext i8 %z to i64
+  %s = add i64 %x, %ye
+  %t = add i64 %s, %ze
+  ret i64 %t
+}
+",
+    );
+    let pick = |a: u64, b: u64| {
+        let m = (a as i64).max(b as i64) as u64;
+        let n = u64::from((a as u32).min(b as u32));
+        let d = if f64::from_bits(a) > f64::from_bits(b) { a } else { b };
+        (m.wrapping_add(n).wrapping_add((a as i64).unsigned_abs()) ^ u64::from((a as u32).rotate_right(8))).wrapping_add(d)
+    };
+    let (x, y) = (f64::to_bits(-2.5), f64::to_bits(9.0));
+    check(&m, "pick", &[(&[x, y], pick(x, y)), (&[y, x], pick(y, x)), (&[5, 3], pick(5, 3))]);
+    check(&m, "filled", &[(&[100], 7), (&[0x7_0000_0003], 0x7_0000_0003 - 3 + 7)]);
+    let copy = module(
+        "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+define i64 @copied(ptr %to, ptr %from) {
+  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 24, i1 false)
+  ret i64 0
+}
+",
+    );
+    let copied = listing(&copy, "copied").join("\n");
+    assert!(copied.contains("li 5, 24\nbl "), "the copy is a call of the C function: {copied}");
+}
+
+#[test]
+fn a_branch_further_than_it_reaches() {
+    // Forty thousand bytes of instructions between a conditional branch and its block.
+    let padding = "nop\\0A".repeat(10_000);
+    let m = module(&format!(
+        "define i64 @count(i64 %n) {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %u, %loop ]
+  call void asm sideeffect \"{padding}nop\", \"\"()
+  %u = add i64 %t, %i
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %u
+}}
+"
+    ));
+    check(&m, "count", &[(&[10], 45)]);
+    let lines = listing(&m, "count");
+    assert!(lines.len() > 10_000 && lines.iter().any(|line| line.starts_with("b ")), "the branch back is the opposite one over a `b`");
+}
+
+#[test]
+fn modules_together() {
+    let a = module("declare i64 @g(i64)\ndefine i64 @f(i64 %a) {\n  %r = call i64 @g(i64 %a)\n  %s = add i64 %r, 1\n  ret i64 %s\n}\n");
+    let b = module("define i64 @g(i64 %a) {\n  %r = mul i64 %a, %a\n  ret i64 %r\n}\n");
+    check_in(&[&a, &b], "f", &[(&[12], 145)]);
+}
