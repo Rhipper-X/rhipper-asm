@@ -2187,6 +2187,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ra-asm-as"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-arch",
+ "ra-asm-machine",
+ "ra-asm-mips",
+ "ra-asm-sh",
+]
+
+[[package]]
 name = "ra-asm-emit"
 version = "0.2.0"
 dependencies = [
@@ -2260,6 +2270,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ra-asm-link"
+version = "0.2.0"
+
+[[package]]
 name = "ra-asm-machine"
 version = "0.2.0"
 dependencies = [
@@ -2286,6 +2300,14 @@ dependencies = [
  "ra-asm-emit",
  "ra-asm-ir",
  "ra-asm-testing",
+]
+
+[[package]]
+name = "ra-asm-pack"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "ra-asm-format",
 ]
 
 [[package]]
@@ -2358,6 +2380,18 @@ dependencies = [
  "ra-asm-ir",
  "ra-asm-testing",
 ]
+
+[[package]]
+name = "ra-asm-sdk"
+version = "0.2.0"
+
+[[package]]
+name = "ra-asm-sdk-dc"
+version = "0.2.0"
+
+[[package]]
+name = "ra-asm-sdk-n64"
+version = "0.2.0"
 
 [[package]]
 name = "ra-asm-sh"

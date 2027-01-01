@@ -90,6 +90,8 @@ pub(crate) struct Bios {
     pub(crate) exports: HashSet<u64>,
     /// What the file says `gp` is.
     gp: Option<u32>,
+    /// Its words have their high byte first.
+    big: bool,
 }
 
 /// Where an address lies whichever segment reaches it.
@@ -118,7 +120,7 @@ impl Bios {
             names.entry(at).or_insert(name);
         }
         bytes.push((0x1fc0_0000, rom.to_vec()));
-        Ok(Self { parts, names, bytes, abi: crate::real_c::O32, stubs: HashMap::new(), exports: HashSet::new(), gp: None })
+        Ok(Self { parts, names, bytes, abi: crate::real_c::O32, stubs: HashMap::new(), exports: HashSet::new(), gp: None, big: false })
     }
 
     /// The same of a PSP module, whose exports and imports have names.
@@ -166,14 +168,24 @@ impl Bios {
     pub(crate) fn of_program(image: &ra_asm_pe::Image) -> Self {
         let start = physical(image.image_base());
         let bytes = image.mapped().to_vec();
+        // A cartridge's program is named by the ELF it was made from, where that is beside it. A
+        // name of the linker's that C cannot say keeps the letters it can.
+        let mut names = BTreeMap::new();
+        for symbol in image.symbols.iter().filter(|s| image.n64.is_some() && s.va % 4 == 0 && image.is_code(s.va)) {
+            let name: String = symbol.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+                names.entry(physical(symbol.va)).or_insert(name);
+            }
+        }
         Self {
             parts: vec![("program.c", start..start + bytes.len() as u64)],
-            names: BTreeMap::new(),
+            names,
             bytes: vec![(start, bytes)],
-            abi: crate::real_c::O32,
+            abi: if image.n64.is_some() { crate::real_c::O64 } else { crate::real_c::O32 },
             stubs: HashMap::new(),
             exports: HashSet::new(),
             gp: None,
+            big: image.big_endian(),
         }
     }
 
@@ -184,7 +196,8 @@ impl Bios {
             return self.gp;
         }
         let bytes = &self.bytes.first().filter(|_| self.header() == "program.h")?.1;
-        let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        let order = if self.big { u32::from_be_bytes } else { u32::from_le_bytes };
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|w| order([w[0], w[1], w[2], w[3]])).collect();
         words.windows(4).find_map(|w| {
             let low = w[1..].iter().find(|w| *w >> 16 == 0x279c)?;
             (w[0] >> 16 == 0x3c1c).then(|| (w[0] << 16).wrapping_add_signed(i32::from(*low as u16 as i16)))
@@ -206,7 +219,7 @@ impl Bios {
         let at = physical(at);
         let (start, bytes) = self.bytes.iter().find(|(start, bytes)| (*start..start + bytes.len() as u64).contains(&at))?;
         let word = bytes.get((at - start) as usize..)?.first_chunk::<4>()?;
-        Some(u32::from_le_bytes(*word))
+        Some(if self.big { u32::from_be_bytes(*word) } else { u32::from_le_bytes(*word) })
     }
 
     /// The source the function at `at` is in.
@@ -328,6 +341,42 @@ pub(crate) fn plain(module: &mut Module, kernel: impl Fn(u64) -> bool) {
         unchecked(function);
         joined(function);
         registers(function);
+    }
+}
+
+/// Takes the turning of bytes out of the functions of a console whose words have their high byte
+/// first: the lift reads and writes its memory through one, and the console's compiler does that
+/// itself.
+pub(crate) fn in_its_order(module: &mut Module, ours: impl Fn(u64) -> bool) {
+    for function in module.functions.iter_mut().filter(|f| f.address.is_some_and(&ours)) {
+        let mut turned: HashMap<ValueId, Operand> = HashMap::new();
+        for block in &mut function.blocks {
+            block.instrs.retain(|instruction| {
+                let Inst::Call { callee: Callee::Direct(name), args, .. } = &instruction.inst else { return true };
+                let (Some(result), [(_, value)]) = (instruction.result, &args[..]) else { return true };
+                if !name.starts_with("llvm.bswap.") {
+                    return true;
+                }
+                // A value turned twice is what it was.
+                let value = match value {
+                    Operand::Local(v) => turned.get(v).unwrap_or(value).clone(),
+                    other => other.clone(),
+                };
+                turned.insert(result, value);
+                false
+            });
+        }
+        let of = |operand: &mut Operand| {
+            if let Operand::Local(v) = operand
+                && let Some(value) = turned.get(v)
+            {
+                *operand = value.clone();
+            }
+        };
+        for block in &mut function.blocks {
+            block.instrs.iter_mut().flat_map(|i| i.inst.operands_mut()).for_each(of);
+            block.terminator.operands_mut().into_iter().for_each(of);
+        }
     }
 }
 

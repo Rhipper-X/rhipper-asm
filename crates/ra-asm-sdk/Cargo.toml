@@ -1,0 +1,20 @@
+[package]
+name = "ra-asm-sdk"
+description = "The console SDK's core: the one trait every console implements, its plain data, its C ABI, and a host implementation for the build machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Helpers that return owned data: a whole file, a whole directory.
+alloc = []
+# The `host` module: the trait over the build machine's own std.
+std = ["alloc"]
+
+[dependencies]

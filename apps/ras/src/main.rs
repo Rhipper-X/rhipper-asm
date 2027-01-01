@@ -19,6 +19,8 @@ mod kernel_c;
 mod lift;
 mod lockstep;
 mod machines;
+mod mips_object;
+mod n64_c;
 mod pipeline;
 mod plugins;
 mod port;
@@ -1039,6 +1041,8 @@ fn command() -> anyhow::Result<()> {
         Command::Rebuild { from, original, out } => {
             if psp_c::is_c(&from) {
                 psp_c::rebuild(&from, &original, &out)?;
+            } else if n64_c::is_c(&from) {
+                n64_c::rebuild(&from, &original, &out)?;
             } else {
                 ps2_c::rebuild(&from, &original, &out)?;
             }

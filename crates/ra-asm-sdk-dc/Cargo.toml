@@ -1,0 +1,13 @@
+[package]
+name = "ra-asm-sdk-dc"
+description = "The Dreamcast's definitions: its memory map, the registers of the SH-4, Holly, the AICA and the GD-ROM drive, the Maple bus and the tile accelerator's words, with a thin access layer over a bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
