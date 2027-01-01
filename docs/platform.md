@@ -337,6 +337,11 @@ other either way.
   reads where it is (`ENTRY_SP`).
 - A `switch` is found by its shape: the entry of the table right after the jump, loaded by an
   index, made an address and moved to the count register. It becomes a `switch` of the index.
+  The table is as long as the compare before it says, where the code runs straight from that
+  compare to the jump; else it ends where code starts again, which is at the first of its own
+  places after it or where a branch of the function goes. A place may be before the jump. A
+  number that is none of the table's traps. A table whose end is not found, or with an entry
+  that is no instruction of the function, keeps the function as machine code.
 - A module is moved by its loader, which writes halves of addresses into its code. The C has no
   such halves: it finds each segment from the table of contents in `r2` (`SEG0`, `SEG1` in the
   module's header) and adds what the loader would have written. The relocations of code that was

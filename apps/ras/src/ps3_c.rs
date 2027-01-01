@@ -1434,16 +1434,97 @@ fn table(i: usize, start: u32, size: u32, env: &Env<'_>) -> Option<(u32, Vec<u32
     let table = start + 4 * (i as u32 + 1);
     let end = start + size;
     let (mut places, mut first, mut place) = (Vec::new(), end, table);
-    while place < first {
+    // The table also ends where a branch of the function goes: the code for a number that is
+    // none of the table's is often right after it. A place may be before the jump.
+    let branched = branch_targets(start, size, env);
+    // The compare that keeps the index within the table, where the code runs straight from it
+    // to the jump, says how many places there are: no fewer may be found, and no more are
+    // read, whatever comes after them.
+    let bound = table_bound(i, start, index, &branched, env);
+    while place < first && !branched.contains(&place) && bound.is_none_or(|most| places.len() <= most as usize) {
         let target = table.wrapping_add_signed((env.word)(place)? as i32);
-        if target % 4 != 0 || target < table + 4 || target >= end {
+        if target % 4 != 0 || target < start || target >= end || (table..=place).contains(&target) {
             return None;
         }
-        first = first.min(target);
+        if target > place {
+            first = first.min(target);
+        }
         places.push(target);
         place += 4;
     }
+    if places.iter().any(|at| (table..place).contains(at)) {
+        return None;
+    }
+    if bound.is_some_and(|most| places.len() <= most as usize) {
+        return None;
+    }
     (!places.is_empty()).then_some((index, places))
+}
+
+/// Where the branches of a function go that name their place.
+fn branch_targets(start: u32, size: u32, env: &Env<'_>) -> BTreeSet<u32> {
+    let mut all = BTreeSet::new();
+    for at in (start..start + size).step_by(4) {
+        let Some(w) = (env.word)(at) else { continue };
+        let target = match w >> 26 {
+            18 if w & 2 == 0 => at.wrapping_add_signed(((w & 0x03ff_fffc) as i32) << 6 >> 6),
+            16 if w & 2 == 0 => at.wrapping_add_signed(i32::from((w & 0xfffc) as u16 as i16)),
+            _ => continue,
+        };
+        all.insert(target);
+    }
+    all
+}
+
+/// The most the number of a table's place may be, by the code before the jump through it at
+/// instruction `i`: the register that counts in fours is the number shifted, and the number was
+/// compared, without its sign, with a constant, right before a branch away if it is more. None
+/// if the code between does not run straight, or another branch comes into it.
+fn table_bound(i: usize, start: u32, index: u32, branched: &BTreeSet<u32>, env: &Env<'_>) -> Option<u32> {
+    let at = |n: usize| (env.word)(start + 4 * n as u32);
+    // The number's register, and the field the branch away reads once that is found.
+    let (mut number, mut field) = (None, None);
+    for n in (i.saturating_sub(24)..i).rev() {
+        let w = at(n)?;
+        let (op, rt, ra) = (w >> 26, w >> 21 & 31, w >> 16 & 31);
+        let compares = matches!(op, 10 | 11) || (op == 31 && matches!((w >> 1) & 0x3ff, 0 | 32));
+        match (number, field) {
+            // The shift by two of a number of 32 bits or of 64 into the register of the index.
+            (None, _) if op == 30 && ra == index && (w >> 11 & 31) == 2 && w & 2 == 0 && matches!(w >> 2 & 7, 1 | 2) => number = Some(rt),
+            (None, _) if op == 21 && ra == index && (w >> 11 & 31) == 2 && (w >> 1 & 31) == 29 => number = Some(rt),
+            (None, _) => {}
+            // The branch away if the number is more; the fields an instruction that records
+            // writes are not followed.
+            (Some(_), None) if op == 16 && w & 3 == 0 && rt == 12 && ra & 3 == 1 && ra >> 2 >= 2 => field = Some(ra >> 2),
+            (Some(number), Some(field)) if compares && w >> 23 & 7 == field => {
+                return (op == 10 && ra == number).then_some(w & 0xffff);
+            }
+            (Some(number), _) => {
+                // What may write the number, or leaves, and the compare is not found.
+                let written = match op {
+                    16..=19 => true,
+                    _ if compares => false,
+                    // What may write the field: a compare of fractions, a move to the fields.
+                    63 if matches!((w >> 1) & 0x3ff, 0 | 32) => true,
+                    31 if (w >> 1) & 0x3ff == 144 => true,
+                    36 | 38 | 44 | 47 | 52 | 54 => false,
+                    37 | 39 | 45 | 53 | 55 => ra == number,
+                    62 => w & 3 == 1 && ra == number,
+                    58 => rt == number || (w & 3 == 1 && ra == number),
+                    46 => rt <= number,
+                    20..=31 | 33 | 35 | 41 | 43 | 49 | 51 => rt == number || ra == number,
+                    _ => rt == number,
+                };
+                if written {
+                    return None;
+                }
+            }
+        }
+        if branched.contains(&(start + 4 * n as u32)) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Reads a function: what is known at each instruction, then what is read after each.
@@ -2294,6 +2375,52 @@ mod tests {
         assert!(text.contains("switch (r9) {"), "{text}");
         assert!(text.contains("case 0: goto L_0000101c;") && text.contains("case 4: goto L_00001020;"), "{text}");
         assert_eq!(read.takes.whole, 8, "the index and the table are read before they are written");
+    }
+
+    /// The jump of a `switch` as compilers make it: the table's address from the table of
+    /// contents, the number in `number` shifted into r9, and the jump; seven instructions.
+    fn jump_by_table(number: u32) -> [u32; 7] {
+        // lwz r11, -32764(r2); rldic r9, number, 2, 30; lwzx r0, r9, r11; extsw r0, r0;
+        // add r0, r0, r11; mtctr r0; bctr
+        [0x8162_8004, 0x7809_1788 | number << 21, 0x7c09_582e, 0x7c00_07b4, 0x7c00_5a14, 0x7c09_03a6, 0x4e80_0420]
+    }
+
+    #[test]
+    fn a_table_ends_where_the_code_for_another_number_starts() {
+        // cmplwi cr7, r3, 1; bgt cr7, 0x102c; the jump; the table of two places; li r3, 0; blr;
+        // li r3, 1; blr.
+        let mut words = vec![0x2b83_0001, 0x419d_0028];
+        words.extend(jump_by_table(3));
+        words.extend([0x10, 0x14, 0x3860_0000, 0x4e80_0020, 0x3860_0001, 0x4e80_0020]);
+        let (read, text) = function(&words).expect("a function of C");
+        assert!(matches!(&read.steps[8], Some((_, Flow::Switch(9, places), _)) if places == &[0x1034, 0x1038]));
+        assert!(text.contains("case 0: goto L_00001034;") && text.contains("case 4: goto L_00001038;"), "{text}");
+        assert!(text.contains("if ((cr7 & 4)) goto L_0000102c;") && text.contains("default: TRAP();"), "{text}");
+        // A compare that lets more numbers through than the table has places keeps the function:
+        // cmplwi cr7, r3, 5.
+        words[0] = 0x2b83_0005;
+        let why = function(&words).err().expect("a function that stays");
+        assert_eq!(why, "a jump through a table");
+        // One that lets fewer through leaves the rest of the table out: cmplwi cr7, r3, 0.
+        words[0] = 0x2b83_0000;
+        let (read, _) = function(&words).expect("a function of C");
+        assert!(matches!(&read.steps[8], Some((_, Flow::Switch(9, places), _)) if places == &[0x1034]));
+    }
+
+    #[test]
+    fn a_place_of_a_table_may_be_before_the_jump() {
+        // b 0x100c; li r3, 7; blr; the jump; the table of two places, the first of them back at
+        // 0x1004; li r3, 1; blr.
+        let mut words = vec![0x4800_000c, 0x3860_0007, 0x4e80_0020];
+        words.extend(jump_by_table(4));
+        words.extend([0xffff_ffdc, 8, 0x3860_0001, 0x4e80_0020]);
+        let (read, text) = function(&words).expect("a function of C");
+        assert!(matches!(&read.steps[9], Some((_, Flow::Switch(9, places), _)) if places == &[0x1004, 0x1030]));
+        assert!(text.contains("case 0: goto L_00001004;") && text.contains("case 4: goto L_00001030;"), "{text}");
+        // A place that is in the table itself is none.
+        words[10] = 0;
+        let why = function(&words).err().expect("a function that stays");
+        assert_eq!(why, "a jump through a table");
     }
 
     #[test]
