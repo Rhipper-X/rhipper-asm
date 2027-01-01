@@ -162,6 +162,39 @@ callbacks a program registers to be told to exit, and the cache calls. The threa
 semaphores, the mutexes and the memory blocks stay the interpreter's (`run/host.rs`), which
 sends a function it does not answer itself here. `testdata/psp/draw.prx` is the fixture.
 
+The console's own firmware loads too: `ras info FOLDER` takes a flash's
+folder of decrypted modules (`kd`, `vsh`), of any revision, and `ra_asm_pe::psp_firmware` reads
+its version and what each model starts for the menu, a game, the updater or a classic, puts every
+module at its address and binds their imports. An updater keeps the modules encrypted; decrypting
+them is another program's work.
+
+`psp::machine` is the whole console, interpreted, for the firmware itself: revisions 1.50, 5.00 and
+6.61 start from their own flash and reach the main menu, with the graphics engine, the buttons, the
+sound the kernel mixes, the flash, the battery's memory and a memory stick that is read and written.
+`ras run FOLDER` starts one in a window, or with `--frames` without one; `--files DIR` keeps the
+flash and the stick there between runs; of the flash only the settings are taken from there, and the
+system is always the folder's. Modules made anew are larger, and a system that needs more than the
+console's own first partition gets the room the last two partitions can do without: the firmware
+reads the sizes from the disk, while how much of the chip is the disk it has from the console's
+model. Only what does not fit so gets the chip of twice the size that later models have, half of
+which the later firmware never reads on this model. The example `psp_boot`
+runs one for a developer: it stops at addresses, watches words and tells what the kernel prints. The
+media processor's program and the disc drive are not there.
+
+The way back is `ras decompile FOLDER` and `ras rebuild C FOLDER`, of a firmware's modules or of one
+module, a program's too (`apps/ras/src/psp_c.rs`). A module runs wherever it is loaded, so its C is
+made of it at two addresses, and what differs between the two texts is an address in the module,
+`AT(offset)`; one of the two is in the kernel's half of memory, so that an address with its segment
+cleared is told from the address. The
+functions are ordinary C with the console's calling convention: words in `a0` to `t3`, singles in
+`f12` to `f19`, a result in `v0`, `v0` and `v1`, or `f0`. The console's own compiler (`psp-gcc`)
+builds them; each goes where the original's was if it fits and in front of the module otherwise, and
+the module's relocations are written anew, in the plain or the packed form the file has. A function's
+address stays the original's, since the kernel knows a system call by it. A thread the original gives
+hardly any stack gets more (`RA_STACK`), as a compiler's frames may be larger. What C has no word for
+stays machine code, and `functions.txt` says why. There is no native program of a whole PSP, so
+`ras export` has nothing to make of a firmware.
+
 **Dreamcast (`dreamcast`).** Holly: the three interrupt status registers and the masks of the
 three levels; the Maple bus, whose command table is run from RAM (a controller in each port the
 host has a pad in answers what it is and its condition, nothing else answers); the PowerVR's
@@ -405,7 +438,7 @@ without its link-time optimization, for an interpreter at speed that links in se
   through `rdpq` shows what it cleared its buffer to. The processor's timer interrupt (`Count`
   against `Compare`) is not raised, the cartridge has no save memory, and the 64DD is absent.
   A program that puts no jump at the general vector takes no interrupt.
-- PSP: the graphics engine runs no display list (`sceGeListEnQueue` stops the run, so `sceGu`
+- PSP: for a program run without a firmware, the graphics engine runs no display list (`sceGeListEnQueue` stops the run, so `sceGu`
   programs do), the media engine and the files beside the standard output are not there, and a
   callback is never called. A function's arguments past the fourth (`t0` and up) do not reach
   the runtime.

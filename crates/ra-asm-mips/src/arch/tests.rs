@@ -102,8 +102,8 @@ fn allegrex_rows_decode() {
 fn every_transfer_is_delayed_and_nothing_else_is() {
     for form in FORMS.iter().chain(R5900_FORMS).chain(ALLEGREX) {
         let transfers = matches!(form.row.flow, Flow::Jump | Flow::Branch | Flow::Call | Flow::Return);
-        // The return from an exception is the one transfer without a slot.
-        assert_eq!(form.delay != Delay::None, transfers && form.row.name != "eret", "{}", form.row.name);
+        // The returns from an exception and from the debugger are the transfers without a slot.
+        assert_eq!(form.delay != Delay::None, transfers && !matches!(form.row.name, "eret" | "dret"), "{}", form.row.name);
         assert_eq!(form.reach == Reach::Region, matches!(form.row.name, "j" | "jal"), "{}", form.row.name);
     }
 }

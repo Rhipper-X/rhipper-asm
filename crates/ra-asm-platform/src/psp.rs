@@ -10,6 +10,23 @@
 //! What is not here yet is the graphics engine: a display list is not run, so a program that
 //! draws through `sceGu` stops at its first list. The threads, the semaphores and the memory
 //! blocks are the carrier's, which runs the program's threads.
+//!
+//! [`machine`] is the whole console, started at its firmware's own start-up program.
+
+pub mod allegrex;
+pub mod console;
+pub mod disc;
+pub mod dma;
+pub mod ge;
+pub mod kirk;
+pub mod machine;
+pub mod nand;
+pub mod pixels;
+pub mod plain;
+pub mod small;
+pub mod sound;
+pub mod stick;
+pub mod syscon;
 
 use crate::clock::Scheduler;
 use crate::host::{Frame, Host};

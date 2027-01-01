@@ -13,7 +13,7 @@
 mod beside;
 pub mod card;
 pub mod cdvd;
-mod draw;
+pub(crate) mod draw;
 pub mod drivers;
 pub mod ee;
 mod float;

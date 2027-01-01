@@ -403,11 +403,12 @@ fn analyze_without<'a>(image: &'a Image, facts: &Facts, rejected: HashSet<u64>) 
         state.run();
     }
 
-    // A PlayStation 2 program hands out most callbacks by an address its code builds in two halves,
-    // and nothing tells the pointers of its data from the entries of its jump tables: the
-    // functions the code names come first, then the ones that take a frame, so that a switch is
-    // read before an entry of its table can cut its function.
-    if image.platform() == Some("ps2") {
+    // A program of the PlayStation 2 or the PSP hands out most callbacks by an address its code
+    // builds in two halves, and nothing tells the pointers of its data from the entries of its jump
+    // tables: the functions the code names come first, then the ones that take a frame, so that a
+    // switch is read before an entry of its table can cut its function.
+    let in_halves = matches!(image.platform(), Some("ps2" | "psp"));
+    if in_halves {
         let framed = |va: u64| image.u32(va).is_ok_and(|w| matches!(w >> 16, 0x27bd | 0x67bd) && w & 0x8000 != 0);
         for _ in 0..4 {
             let mut seeds = mips_pair_seeds(image, &state.functions, &state.cover);
@@ -429,7 +430,7 @@ fn analyze_without<'a>(image: &'a Image, facts: &Facts, rejected: HashSet<u64>) 
     }
 
     // Pointers in data: a function only a pointer reaches, such as a callback in a table.
-    if image.platform() != Some("ps2") {
+    if !in_halves {
         for (va, origin) in pointer_seeds(image) {
             if state.cover.covered(va) || state.functions.contains_key(&va) {
                 continue;
@@ -453,7 +454,7 @@ fn analyze_without<'a>(image: &'a Image, facts: &Facts, rejected: HashSet<u64>) 
     // its code builds in two halves.
     for _ in 0..4 {
         let mut seeds = immediate_seeds(image, &state.functions, &state.cover);
-        if matches!(image.platform(), Some("psx" | "ps2")) {
+        if in_halves || image.platform() == Some("psx") {
             seeds.extend(mips_pair_seeds(image, &state.functions, &state.cover));
         }
         if seeds.is_empty() {
@@ -465,9 +466,9 @@ fn analyze_without<'a>(image: &'a Image, facts: &Facts, rejected: HashSet<u64>) 
         state.run();
     }
 
-    // The functions with no frame that only a PlayStation 2 program's data names, one at a time:
-    // what the ones before cover is no start.
-    if image.platform() == Some("ps2") {
+    // The functions with no frame that only such a program's data names, one at a time: what the
+    // ones before cover is no start.
+    if in_halves {
         for (va, origin) in pointer_seeds(image) {
             if !state.cover.covered(va) && !state.functions.contains_key(&va) {
                 state.seed(va, origin);
@@ -744,6 +745,16 @@ fn mips_pair_seeds(image: &Image, functions: &BTreeMap<u64, Function>, cover: &C
             && image.names_own(va)
             && (leaves(va.wrapping_sub(8)) || (word(va.wrapping_sub(4)) == 0 && leaves(va.wrapping_sub(12))));
         framed(va) || after_return
+    };
+    // A module of the PSP with a function built again has a jump to it in its old place, which is
+    // still the address its code hands out.
+    let psp = image.platform() == Some("psp");
+    let starts = |va: u64| {
+        let moved = || {
+            let (jump, slot) = (image.u32(va).ok()?, image.u32(va + 4).ok()?);
+            (jump >> 26 == 2 && slot == 0).then_some(va & !0x0fff_ffff | u64::from(jump & 0x03ff_ffff) << 2)
+        };
+        starts(va) || psp && va.is_multiple_of(4) && image.names_own(va) && moved().is_some_and(starts)
     };
     let mut seeds = Vec::new();
     for block in functions.values().flat_map(|f| &f.blocks) {
@@ -1476,7 +1487,7 @@ fn irx_address_seeds(image: &Image) -> Vec<(u64, Origin)> {
         .iter()
         .filter(|r| r.kind == R_MIPS_HI16)
         .filter_map(|r| {
-            let (high, low) = (image.u32(r.place).ok()?, image.u32(r.low?).ok()?);
+            let (high, low) = (image.u32(r.place).ok()?, image.u32(r.low?.place()?).ok()?);
             let target = u64::from((high << 16).wrapping_add_signed(i32::from(low as u16 as i16)));
             let data = tables.iter().any(|&(start, end)| (start..end).contains(&target));
             (image.is_code(target) && !data).then_some((target, Origin::Pointer(r.place)))

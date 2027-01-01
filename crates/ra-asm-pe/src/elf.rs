@@ -20,8 +20,9 @@ use crate::section::Section;
 const PAGE: u64 = 0x1000;
 
 /// The headers an ELF file stands for, its sections, and the file as read.
-pub(crate) fn parse(bytes: &[u8]) -> Result<(Headers, Vec<Section>, ElfFile)> {
-    let mut elf = ElfFile::parse(bytes)?;
+/// A PSP module is loaded at `module` when it is given.
+pub(crate) fn parse(bytes: &[u8], module: Option<u64>) -> Result<(Headers, Vec<Section>, ElfFile)> {
+    let mut elf = ElfFile::parse_at(bytes, module.unwrap_or(format::psp::LOAD_ADDRESS))?;
     let loads: Vec<format::Segment> = elf.segments.iter().filter(|s| s.is_load() && s.memsz != 0).copied().collect();
     ensure!(!loads.is_empty(), "the ELF file has no loaded segment");
     let base = loads.iter().map(|s| s.vaddr).min().unwrap_or(0) & !(PAGE - 1);
@@ -277,7 +278,11 @@ fn prx_word(image: &Image, r: &format::PrxRelocation) -> Result<Option<u32>> {
         reloc::MIPS_X_JAL26 => (field(word) & 0x03ff_ffff) | (3 << 26),
         reloc::MIPS_HI16 => {
             let Some(low) = r.low else { bail!("the high half has no low half after it of the same base") };
-            let address = (word << 16).wrapping_add_signed(low_half(image.u32(low)?)).wrapping_add(base);
+            let low = match low {
+                format::LowHalf::At(place) => low_half(image.u32(place)?),
+                format::LowHalf::Value(low) => i32::from(low),
+            };
+            let address = (word << 16).wrapping_add_signed(low).wrapping_add(base);
             (word & 0xffff_0000) | (address.wrapping_add(0x8000) >> 16)
         }
         reloc::MIPS_LO16 => (word & 0xffff_0000) | (word.wrapping_add(base) & 0xffff),

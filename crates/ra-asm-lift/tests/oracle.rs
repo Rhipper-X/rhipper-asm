@@ -203,7 +203,9 @@ fn psp_hello_prints() {
     let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
     let mut lifted = ra_asm_lift::lift_with(&image, &analysis, options);
     let coverage = ra_asm_lift::coverage(&analysis, &lifted);
-    assert!(coverage.functions.is_empty(), "the image traps: {:?}", coverage.functions);
+    // The C library's interrupt switch is the kernel's alone to run: in a user program it traps.
+    let traps: Vec<_> = coverage.uncovered.iter().filter(|u| !matches!(u.mnemonic.as_str(), "mfic" | "mtic")).collect();
+    assert!(traps.is_empty(), "the image traps: {traps:?}");
     let options = lifted.raise_options(ra_asm_lift::RaiseLevel::Machine);
     let signatures = ra_asm_lift::raise(&mut lifted.module, &lifted.roots, options);
     lifted.entry = Some(PSP_ENTRY);

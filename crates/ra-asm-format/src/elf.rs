@@ -358,7 +358,7 @@ pub mod psp {
     /// its sections, a program header of it.
     pub const SHT_PRXRELOC: u32 = 0x7000_00a0;
     pub const PT_PRXRELOC: u32 = 0x7000_00a0;
-    /// The packed records of a later firmware's PRX, which the reader does not decode.
+    /// The packed records of a later firmware's PRX: each a step from the place before it.
     pub const PT_PRXRELOC2: u32 = 0x7000_00a1;
     /// The module attribute of a kernel-mode module.
     pub const MODULE_KERNEL: u16 = 0x1000;
@@ -525,9 +525,27 @@ pub struct PrxRelocation {
     /// What the place's value is relative to and gets added: the address of the segment the
     /// record names as its base.
     pub base: u64,
-    /// The place of the `MIPS_LO16` that completes an `MIPS_HI16`: the first after it of the same
-    /// base, whose immediate the high half's address carries the sign of.
-    pub low: Option<u64>,
+    /// The low half that completes an `MIPS_HI16`, whose sign the high half's address carries.
+    pub low: Option<LowHalf>,
+}
+
+/// Where the low half of a relocated address is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LowHalf {
+    /// The immediate at this place: the first `MIPS_LO16` after the high half of the same base.
+    At(u64),
+    /// The record itself holds it, as a packed one does.
+    Value(i16),
+}
+
+impl LowHalf {
+    /// The place of the immediate that is the low half, unless the record holds it.
+    pub fn place(self) -> Option<u64> {
+        match self {
+            Self::At(place) => Some(place),
+            Self::Value(_) => None,
+        }
+    }
 }
 
 /// A NID and the address it stands at: the stub a call to an import goes through, or what a
@@ -550,10 +568,21 @@ pub struct PspLibrary {
     pub variables: Vec<PspEntry>,
 }
 
+/// A variable of another module's a PRX imports, and where its code and data name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PspVariable {
+    pub library: String,
+    /// The attributes of the library's import entry.
+    pub attributes: u16,
+    pub nid: u32,
+    /// The places that get its address added, each with its `reloc::MIPS_*` kind.
+    pub uses: Vec<(u32, u64)>,
+}
+
 /// What a PRX's module information, `.rodata.sceModuleInfo`, holds, and its relocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prx {
-    /// The address the reader loaded the module at, [`psp::LOAD_ADDRESS`]: every address of the
+    /// The address the reader loaded the module at, [`psp::LOAD_ADDRESS`] unless told: every address of the
     /// file, its segments and its sections are there.
     pub load: u64,
     pub name: String,
@@ -563,7 +592,9 @@ pub struct Prx {
     /// The value of `$gp` the module's code assumes.
     pub gp: u64,
     pub exports: Vec<PspLibrary>,
+    /// The functions it imports; [`Prx::variables`] has the variables.
     pub imports: Vec<PspLibrary>,
+    pub variables: Vec<PspVariable>,
     /// The relocations the loader applies, in the file's order.
     pub relocations: Vec<PrxRelocation>,
 }
@@ -684,6 +715,12 @@ impl ElfFile {
     /// Reads the headers and the tables of an ELF file. The headers must read; a table that does
     /// not (the symbols, the dynamic section, `.eh_frame`) leaves a warning and stays empty.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_at(bytes, psp::LOAD_ADDRESS)
+    }
+
+    /// [`ElfFile::parse`] with the address a PSP module is loaded at, which no other file has a
+    /// use for.
+    pub fn parse_at(bytes: &[u8], module: u64) -> Result<Self> {
         ensure!(is_elf(bytes), "the file does not start with the ELF magic");
         let reader = Reader::new(bytes);
         let class = reader.u8(4, "the ELF class (EI_CLASS)")?;
@@ -807,7 +844,7 @@ impl ElfFile {
             Err(e) => elf.warnings.push(format!(".eh_frame: {e:#}")),
         }
         if kind == ET_PRX {
-            elf.load_prx(d);
+            elf.load_prx(d, module);
         }
         if kind == ET_IRX && machine == EM_MIPS {
             elf.load_irx(d);
@@ -935,7 +972,7 @@ impl ElfFile {
         let mut next_low = None;
         for r in relocations.iter_mut().rev() {
             match r.kind {
-                reloc::MIPS_LO16 => next_low = Some(r.place),
+                reloc::MIPS_LO16 => next_low = Some(LowHalf::At(r.place)),
                 reloc::MIPS_HI16 => r.low = next_low,
                 _ => {}
             }
@@ -945,11 +982,10 @@ impl ElfFile {
     }
 
     /// Reads a PRX's relocations and module information at its link addresses, then moves the
-    /// file to [`psp::LOAD_ADDRESS`]: the loaded segments, the allocated sections, the entry, the
+    /// file to `load`: the loaded segments, the allocated sections, the entry, the
     /// defined symbols and the `.eh_frame` extents. A PRX keeps no ELF relocations or dynamic
     /// section to move.
-    fn load_prx(&mut self, d: Data<'_>) {
-        let load = psp::LOAD_ADDRESS;
+    fn load_prx(&mut self, d: Data<'_>, load: u64) {
         let relocations = self.read_prx_relocations(d, load).unwrap_or_else(|e| {
             self.warnings.push(format!("PRX relocations: {e:#}"));
             Vec::new()
@@ -972,7 +1008,8 @@ impl ElfFile {
         for s in self.sections.iter_mut().filter(|s| s.flags & SHF_ALLOC != 0) {
             s.addr += load;
         }
-        self.entry += load;
+        // A module nothing starts has the entry -1.
+        self.entry = if self.entry == u64::from(u32::MAX) { 0 } else { self.entry + load };
         for s in self.symbols.iter_mut().chain(&mut self.dynamic_symbols).filter(|s| s.is_defined()) {
             s.value += load;
         }
@@ -989,7 +1026,7 @@ impl ElfFile {
     /// the third.
     fn read_prx_relocations(&self, d: Data<'_>, load: u64) -> Result<Vec<PrxRelocation>> {
         if let Some(i) = self.segments.iter().position(|s| s.kind == psp::PT_PRXRELOC2) {
-            bail!("program header {i} holds the packed relocations of type {:#x}, which the reader does not decode", psp::PT_PRXRELOC2);
+            return self.read_packed_relocations(d, load, i);
         }
         let mut tables: Vec<(u64, u64, String)> =
             self.sections.iter().filter(|s| s.kind == psp::SHT_PRXRELOC).map(|s| (s.offset, s.size, s.name.clone())).collect();
@@ -1027,11 +1064,112 @@ impl ElfFile {
                 reloc::MIPS_LO16 => {
                     next_low.insert(r.base, r.place);
                 }
-                reloc::MIPS_HI16 => r.low = next_low.get(&r.base).copied(),
+                reloc::MIPS_HI16 => r.low = next_low.get(&r.base).copied().map(LowHalf::At),
                 _ => {}
             }
         }
         Ok(relocations)
+    }
+
+    /// The records of the packed table at program header `index`. The table starts with the bit
+    /// widths of a command's flags and type and a list of each. A command is sixteen bits: from
+    /// the bottom the index of its flags, a program header, the index of its type and a step. One
+    /// whose flags are even sets the place and the header the places after it are in; any other
+    /// moves the place by its step and relocates it by the header it names.
+    fn read_packed_relocations(&self, d: Data<'_>, load: u64, index: usize) -> Result<Vec<PrxRelocation>> {
+        const LOW_KEPT: u8 = 0x08;
+        const LOW_FOLLOWS: u8 = 0x10;
+        let table = &self.segments[index];
+        let start = table.offset as usize;
+        let end = start.saturating_add(table.filesz as usize).min(d.bytes().len());
+        let what = |field: &str| format!("the packed relocations' {field}");
+        let flag_bits = u32::from(d.u8(start + 2, &what("flag width"))?);
+        let kind_bits = u32::from(d.u8(start + 3, &what("type width"))?);
+        // enough bits for the headers in front of the table
+        let header_bits = (index.max(2) - 1).ilog2() + 1;
+        if flag_bits + header_bits + kind_bits > 16 {
+            bail!("the packed relocations' commands have {flag_bits} bits of flags and {kind_bits} of types, more than they hold");
+        }
+        // The first byte of a list is its size, itself included, so no index is zero.
+        let list = |at: usize, name: &str| -> Result<(Vec<u8>, usize)> {
+            let size = usize::from(d.u8(at, &what(name))?).max(1);
+            let bytes = d.bytes().get(at..at + size).with_context(|| format!("{} go past the end of the file", what(name)))?;
+            Ok((bytes.to_vec(), at + size))
+        };
+        let (flags, at) = list(start + 4, "flags")?;
+        let (kinds, mut at) = list(at, "types")?;
+        let segment = |header: usize| load.wrapping_add(self.segments[header].vaddr);
+
+        // the type's number, the place, the base's address and the low half
+        let mut records: Vec<(u8, u64, u64, i16)> = Vec::new();
+        let (mut offset, mut within, mut low, mut last) = (0u32, 0usize, 0i16, 0u8);
+        while at + 2 <= end && records.len() < MAX_ENTRIES {
+            let command = d.u16(at, &what("command"))?;
+            at += 2;
+            let field = |shift: u32, bits: u32| usize::from(command >> shift) & ((1 << bits) - 1);
+            let flag = *flags.get(field(0, flag_bits)).with_context(|| format!("the packed relocation {command:#x} has no flags"))?;
+            let header = field(flag_bits, header_bits);
+            if header >= index {
+                bail!("the packed relocation {command:#x} names program header {header}, past the table's own");
+            }
+            let word = |at: &mut usize| -> Result<u32> {
+                *at += 4;
+                d.u32(*at - 4, &what("place"))
+            };
+            if flag & 1 == 0 {
+                within = header;
+                offset = match flag & 6 {
+                    0 => u32::from(command) >> (flag_bits + header_bits),
+                    4 => word(&mut at)?,
+                    _ => bail!("the packed relocation {command:#x} has the flags {flag:#x}, which the reader does not know"),
+                };
+                continue;
+            }
+            let kind = field(flag_bits + header_bits, kind_bits);
+            let kind = *kinds.get(kind).with_context(|| format!("the packed relocation {command:#x} has no type"))?;
+            let step = i32::from(command as i16) >> (flag_bits + header_bits + kind_bits).min(31);
+            offset = match flag & 6 {
+                0 => offset.wrapping_add_signed(step),
+                2 => {
+                    at += 2;
+                    let more = d.u16(at - 2, &what("step"))?;
+                    offset.wrapping_add_signed((step << 16) | i32::from(more))
+                }
+                4 => word(&mut at)?,
+                _ => bail!("the packed relocation {command:#x} has the flags {flag:#x}, which the reader does not know"),
+            };
+            match flag & 0x38 {
+                LOW_FOLLOWS => {
+                    at += 2;
+                    low = d.u16(at - 2, &what("low half"))? as i16;
+                }
+                LOW_KEPT if last == kind => {}
+                _ => low = 0,
+            }
+            last = kind;
+            records.push((kind, segment(within).wrapping_add(u64::from(offset)), segment(header), low));
+        }
+
+        // The two modules the boot code loads itself, before there is a loader, number the types
+        // their own way. Theirs name no 4, the loader's number of a high half, which every module
+        // with code has.
+        let own = !kinds.iter().skip(1).any(|&k| k == 4) && kinds.iter().skip(1).any(|&k| k == 6);
+        records
+            .into_iter()
+            .filter(|r| r.0 != 0)
+            .map(|(kind, place, base, low)| {
+                let kind = match (own, kind) {
+                    (false, 2) | (true, 5) => reloc::MIPS_32,
+                    (false, 3) => reloc::MIPS_26,
+                    (false, 4) | (true, 6) => reloc::MIPS_HI16,
+                    (false, 1 | 5) | (true, 7) => reloc::MIPS_LO16,
+                    (false, 6) | (true, 2) => reloc::MIPS_X_J26,
+                    (false, 7) | (true, 3) => reloc::MIPS_X_JAL26,
+                    _ => bail!("a packed relocation of type {kind}, which the reader does not know"),
+                };
+                Ok(PrxRelocation { place, kind, base, low: (kind == reloc::MIPS_HI16).then_some(LowHalf::Value(low)) })
+            })
+            .collect()
     }
 
     /// The module information of a PRX: its section, else the file offset the first program
@@ -1085,7 +1223,7 @@ impl ElfFile {
             va += 4 * size as u64;
         }
 
-        let mut imports = Vec::new();
+        let (mut imports, mut imported) = (Vec::new(), Vec::new());
         let mut va = stub_top;
         while va < stub_end && imports.len() < MAX_ENTRIES {
             let at = self.offset_or(va, "an import entry")?;
@@ -1094,8 +1232,14 @@ impl ElfFile {
             let size = usize::from(d.u8(at + 8, &what("size"))?);
             ensure!(size >= 5, "{} is {size} words, smaller than an entry", what("size"));
             let variables = d.u8(at + 9, &what("variable count"))?;
+            let attributes = d.u16(at + 6, &what("attribute"))?;
             if variables != 0 {
-                warnings.push(format!("the {variables} variables {name} imports are not read"));
+                match self.read_variables(d, load, at, size, variables.into()) {
+                    Ok(read) => {
+                        imported.extend(read.into_iter().map(|(nid, uses)| PspVariable { library: name.clone(), attributes, nid, uses }))
+                    }
+                    Err(e) => warnings.push(format!("the variables imported from {name}: {e:#}")),
+                }
             }
             let count = usize::from(d.u16(at + 10, &what("function count"))?);
             let nids = self.offset_or(u64::from(d.u32(at + 12, &what("NID table"))?), &what("NID table"))?;
@@ -1105,18 +1249,38 @@ impl ElfFile {
                 // Each stub is two words the loader writes the jump to the import over.
                 functions.push(PspEntry { nid: d.u32(nids + 4 * i, &what(&format!("NID {i}")))?, address: stubs + 8 * i as u64 });
             }
-            imports.push(PspLibrary {
-                name,
-                version: d.u16(at + 4, &what("version"))?,
-                attributes: d.u16(at + 6, &what("attribute"))?,
-                functions,
-                variables: Vec::new(),
-            });
+            imports.push(PspLibrary { name, version: d.u16(at + 4, &what("version"))?, attributes, functions, variables: Vec::new() });
             va += 4 * size as u64;
         }
         // A module of no small data has no `$gp`, and its zero is not an address.
         let gp = if gp == 0 { 0 } else { gp + load };
-        Ok(Prx { load, name, attributes, version: (major, minor), gp, exports, imports, relocations: Vec::new() })
+        let version = (major, minor);
+        Ok(Prx { load, name, attributes, version, gp, exports, imports, variables: imported, relocations: Vec::new() })
+    }
+
+    /// The variables of the import entry at file offset `at`, `size` words long: each NID and the
+    /// places that name it. The entry's sixth word is a table of a pointer and a NID for each; the
+    /// pointer is to a list of words that ends in zero, the relocation's kind over the place.
+    fn read_variables(&self, d: Data<'_>, load: u64, at: usize, size: usize, count: usize) -> Result<Vec<(u32, Vec<(u32, u64)>)>> {
+        ensure!(size >= 6, "the entry has {size} words, none for its variables");
+        let table = self.offset_or(u64::from(d.u32(at + 20, "the variable table")?), "the variable table")?;
+        let mut variables = Vec::with_capacity(count);
+        for i in 0..count {
+            let list = u64::from(d.u32(table + 8 * i, "a variable's places")?);
+            let nid = d.u32(table + 8 * i + 4, "a variable's NID")?;
+            let mut place = self.offset_or(list, "a variable's places")?;
+            let mut uses = Vec::new();
+            while uses.len() < MAX_ENTRIES {
+                let word = d.u32(place, "a variable's place")?;
+                if word == 0 {
+                    break;
+                }
+                uses.push((word >> 26, u64::from((word & 0x03ff_ffff) << 2) + load));
+                place += 4;
+            }
+            variables.push((nid, uses));
+        }
+        Ok(variables)
     }
 
     /// The file offset of virtual address `va`, when a loaded segment holds it in the file's bytes.
@@ -1784,5 +1948,52 @@ mod tests {
         assert_eq!(unpack_relr(&entries, 8), vec![0x1000, 0x1008, 0x1018, 0x1008 + 63 * 8]);
         // A 32-bit table: 31 words a bitmap.
         assert_eq!(unpack_relr(&[0x2000, 0b101, 0b11], 4), vec![0x2000, 0x2008, 0x2004 + 31 * 4]);
+    }
+
+    /// The records of a packed table with these types, behind a segment at zero and one at 0x1000.
+    fn packed(kinds: &[u8], commands: &[u16]) -> Result<Vec<PrxRelocation>> {
+        // three bits of flags, two of a header, three of a type
+        let mut table = vec![0, 0, 3, 3, 6, 0x00, 0x01, 0x11, 0x09, 0x03];
+        table.push(kinds.len() as u8 + 1);
+        table.extend_from_slice(kinds);
+        table.extend(commands.iter().flat_map(|c| c.to_le_bytes()));
+        let segment = |kind, vaddr, filesz| Segment { kind, flags: 0, offset: 0, vaddr, paddr: 0, filesz, memsz: 0, align: 4 };
+        let mut elf = ElfFile::parse(&minimal(false)).unwrap();
+        elf.segments = vec![segment(PT_LOAD, 0, 0), segment(PT_LOAD, 0x1000, 0), segment(psp::PT_PRXRELOC2, 0, table.len() as u64)];
+        elf.segments.push(elf.segments[1]);
+        elf.segments.swap(2, 3);
+        elf.read_packed_relocations(Data { reader: Reader::new(&table), wide: false }, 0x8000, 3)
+    }
+
+    #[test]
+    fn a_packed_table_steps_from_place_to_place() {
+        let command = |flag: u16, header: u16, kind: u16, step: i16| flag | header << 3 | kind << 5 | (step << 8) as u16;
+        let place = 0x40 << 5 | 1; // the place 0x40 of the first header
+        let commands = [
+            place,
+            command(3, 1, 1, 0), // a high half, and the low half it is completed by
+            0x8010,
+            command(4, 1, 1, 8), // another that keeps it
+            command(2, 1, 2, 4),
+            command(2, 0, 3, -8),
+            command(5, 0, 4, 1), // a step of more than a command holds
+            0x0004,
+        ];
+        let at = |place, kind, base, low: Option<i16>| PrxRelocation { place, kind, base, low: low.map(LowHalf::Value) };
+        let (code, data) = (0x8000, 0x9000);
+        let expected = vec![
+            at(code + 0x40, reloc::MIPS_HI16, data, Some(-0x7ff0)),
+            at(code + 0x48, reloc::MIPS_HI16, data, Some(-0x7ff0)),
+            at(code + 0x4c, reloc::MIPS_LO16, data, None),
+            at(code + 0x44, reloc::MIPS_X_JAL26, code, None),
+            at(code + 0x1_0048, reloc::MIPS_32, code, None),
+        ];
+        assert_eq!(packed(&[4, 5, 7, 2], &commands).unwrap(), expected);
+        // the numbers of the modules the boot code loads
+        assert_eq!(packed(&[6, 7, 3, 5], &commands).unwrap(), expected);
+        // a header and a type past the lists, and a table that ends inside a record
+        assert!(packed(&[4, 5], &[place, command(2, 3, 1, 0)]).is_err());
+        assert!(packed(&[4, 5], &[place, command(2, 0, 7, 0)]).is_err());
+        assert!(packed(&[4, 5], &[place, command(3, 0, 1, 0)]).is_err());
     }
 }

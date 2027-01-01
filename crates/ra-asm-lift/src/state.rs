@@ -277,6 +277,31 @@ pub fn declare_ee_fpu(module: &mut ra_asm_ir::Module) {
 /// caches or the first vector unit.
 pub const R5900_WORD: &str = "ra_r5900_";
 
+/// The prefix of the functions that stand for one Allegrex instruction on the system registers or
+/// the caches, in a module whose C goes back to its console.
+pub const ALLEGREX_WORD: &str = "ra_allegrex_";
+
+/// The type of the function `ra_allegrex_<name>`, whose first argument is the instruction's word:
+/// one that reads no general register (`run`), reads one (`in`), writes one (`out`) or takes an
+/// address (`at`); and `float`, a conversion of a single to a word.
+pub fn allegrex_word_type(name: &str) -> Option<FnType> {
+    let (ret, takes) = match name {
+        "run" => (Type::Void, 1),
+        "in" | "at" => (Type::Void, 2),
+        "out" => (Type::I32, 1),
+        "float" => return Some(FnType::new(Type::I32, vec![Type::I32, Type::Float])),
+        _ => return None,
+    };
+    Some(FnType::new(ret, vec![Type::I32; takes]))
+}
+
+pub fn declare_allegrex_words(module: &mut ra_asm_ir::Module) {
+    for name in ["run", "in", "out", "at", "float"] {
+        let ty = allegrex_word_type(name).expect("a word's function");
+        module.declare(Declaration { name: format!("{ALLEGREX_WORD}{name}"), ty, conv: CallConv::C, attrs: vec![] });
+    }
+}
+
 /// The type of the function `ra_r5900_<name>`, whose first argument is the instruction's word:
 /// one that reads no general register (`run`), reads the 64 or the 128 bits of one (`in`,
 /// `in_quad`), writes one (`out`, and `out_high` for its upper half) or takes an address (`at`);

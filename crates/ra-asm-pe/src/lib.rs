@@ -23,6 +23,7 @@ pub mod object;
 pub mod pdb;
 pub mod ps2_pack;
 pub mod ps2_rom;
+pub mod psp_firmware;
 mod psp_nids;
 pub mod psx;
 pub mod relocs;

@@ -116,6 +116,9 @@ pub struct Image {
     /// The image is a program a console loads into RAM and runs over its ROM's kernel, lifted
     /// beside the ROM.
     pub loaded: bool,
+    /// The C of a PSP module goes back to the console: an instruction on what the C has no word for
+    /// (the system registers, the caches, the interrupt switch) lifts to a call that stands for it.
+    pub own_words: bool,
     /// The segment of the console's address space the image's code names its own places
     /// through, when it is not the one the image is mapped at: a kernel linked for `kuseg`.
     pub link_segment: Option<u64>,
@@ -128,7 +131,12 @@ pub struct Image {
 impl Image {
     /// Parses the bytes of a PE file (or an XBE, an ELF, a Mach-O file or a PS-X EXE) and maps them.
     pub fn parse(file: Vec<u8>) -> Result<Self> {
-        Self::parse_as(file, None)
+        Self::parse_as(file, None, None)
+    }
+
+    /// Maps a PSP module where the console's kernel would put it: at `load`.
+    pub fn psp_module(file: Vec<u8>, load: u64) -> Result<Self> {
+        Self::parse_as(file, None, Some(load))
     }
 
     /// Maps the bytes of a Dreamcast boot program, `1ST_READ.BIN`, at [`dreamcast::BASE`]: the file
@@ -136,7 +144,7 @@ impl Image {
     /// of the CD-ROM kind carries, which is unscrambled first.
     pub fn dreamcast(file: Vec<u8>, scrambled: bool) -> Result<Self> {
         let plain = if scrambled { dreamcast::unscramble(&file) } else { file };
-        Self::parse_as(plain, Some(Boot { scrambled }))
+        Self::parse_as(plain, Some(Boot { scrambled }), None)
     }
 
     /// Whether the code of a `PlayStation` image runs over a kernel that is code of the console
@@ -201,7 +209,7 @@ impl Image {
         Ok(parts)
     }
 
-    fn parse_as(mut file: Vec<u8>, boot: Option<Boot>) -> Result<Self> {
+    fn parse_as(mut file: Vec<u8>, boot: Option<Boot>, module: Option<u64>) -> Result<Self> {
         // A ROM dumped in a swapped order is read in the cartridge's, which its sections map.
         let rom_order = n64::Order::of(&file).filter(|_| boot.is_none());
         if let Some(order) = rom_order {
@@ -237,7 +245,7 @@ impl Image {
             let (headers, sections, xbe) = xbe::parse(reader)?;
             (headers, sections, Some(xbe), None, None)
         } else if ra_asm_format::elf::is_elf(&file) {
-            let (headers, sections, elf) = crate::elf::parse(&file)?;
+            let (headers, sections, elf) = crate::elf::parse(&file, module)?;
             (headers, sections, None, Some(elf), None)
         } else if ra_asm_format::macho::is_macho(&file) {
             let (headers, sections, macho) = crate::macho::parse(&file)?;
@@ -339,6 +347,7 @@ impl Image {
             rom_boots: false,
             rom_part: None,
             loaded: false,
+            own_words: false,
             link_segment: None,
             warnings,
             file,
@@ -1329,7 +1338,7 @@ fn n64_layout(rom: &[u8], header: &Rom) -> Result<(Headers, Vec<Section>, Option
     let (address, size) = match header.boot {
         n64::Boot::Elf { offset } => {
             let (mut headers, mut sections, elf) =
-                crate::elf::parse(&rom[offset..]).with_context(|| format!("the ELF file at ROM offset {offset:#x}"))?;
+                crate::elf::parse(&rom[offset..], None).with_context(|| format!("the ELF file at ROM offset {offset:#x}"))?;
             let shift = u32::try_from(offset).context("the ELF file lies past 4 GiB of the ROM")?;
             for section in sections.iter_mut().filter(|s| s.raw_size != 0) {
                 section.raw_offset = section.raw_offset.saturating_add(shift);

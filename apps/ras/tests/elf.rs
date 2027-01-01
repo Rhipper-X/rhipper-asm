@@ -232,6 +232,24 @@ fn ras_prints_the_psp_module_at_its_load_address() {
     assert!(!imports.lines().any(|l| l.contains("ForUser_")), "an import named by its NID in:\n{imports}");
 }
 
+/// The C of a program for the PSP: nearly every function is C, the jump tables of its C library are
+/// followed (or each of their entries would be a function), and what the C hands out is an address
+/// in the module, wherever that is loaded.
+#[test]
+fn ras_writes_the_c_of_the_psp_hello() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/psp/hello.prx");
+    let out = std::env::temp_dir().join(format!("ras-psp-c-{}", std::process::id()));
+    ras_on(&path, &["decompile", "--out", out.to_str().unwrap()]);
+    let list = std::fs::read_to_string(out.join("hello/functions.txt")).unwrap();
+    let c = std::fs::read_to_string(out.join("hello/module.c")).unwrap();
+    std::fs::remove_dir_all(&out).unwrap();
+    let own: Vec<_> = list.lines().filter(|l| !l.ends_with("it calls another module")).collect();
+    assert_eq!(own.len(), 263, "{list}");
+    let kept: Vec<_> = own.iter().filter(|l| l.contains(" ? ")).collect();
+    assert!(kept.len() <= 12, "{kept:#?}");
+    assert!(c.contains("sceKernelCreateThread(AT(0x1dd60), AT(0x8c), "), "the thread's entry is no address of the module");
+}
+
 #[test]
 fn ras_prints_the_linux_hello() {
     let info = ras(&["info"]);

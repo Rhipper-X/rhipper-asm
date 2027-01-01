@@ -2,7 +2,7 @@
 # Installs or updates one console SDK in WSL (Ubuntu 24.04, x86-64). check-env.ps1 looks up the
 # release and runs this when the person picks the repair:
 #
-#   console-sdk.sh <ps1|ps2|psp|n64|dc|x360> <version> <url|-> <sha256|-> <git ref|->
+#   console-sdk.sh <ps1|ps2|psp|n64|dc|x360|retro> <version> <url|-> <sha256|-> <git ref|->
 #
 # Each goes where ~/.config/rhipper/consoles.sh points, or to the default below. A prebuilt SDK is
 # checked against its published checksum and its compiler is run before it replaces anything; the
@@ -21,6 +21,7 @@ if [ -z "${RA_CLEAN:-}" ]; then
     PSN00BSDK="${PSN00BSDK:-/opt/psn00bsdk}" PS2DEV="${PS2DEV:-/usr/local/ps2dev}" \
     PSPDEV="${PSPDEV:-$HOME/pspdev}" N64_INST="${N64_INST:-/opt/libdragon}" \
     KOS_BASE="${KOS_BASE:-/opt/toolchains/dc/kos}" KOS_CC_BASE="${KOS_CC_BASE:-/opt/toolchains/dc/sh-elf}" \
+    RETRODEV="${RETRODEV:-$HOME/retrodev}" \
     bash "$0" "$@"
 fi
 set -euo pipefail
@@ -179,6 +180,46 @@ case "$sdk" in
       [ -x "$prefix/bin/xenon-gcc" ] || fail "the build left no xenon-gcc; see $source/toolchain/build.log"
     fi
     build libxenon
+    ;;
+  retro)
+    # Ubuntu's own packages, unpacked instead of installed, so that nothing here needs root. apt
+    # checks each against its signed index.
+    case "$RETRODEV" in /?*/?*) ;; *) fail "unusable destination: $RETRODEV" ;; esac
+    stage=$(mktemp -d "$cache/stage.XXXXXX")
+    mkdir "$stage/packages" "$stage/root"
+    say "downloading"
+    (cd "$stage/packages" && apt-get download cc65 sdcc sdcc-libraries \
+      binutils-arm-none-eabi gcc-arm-none-eabi \
+      binutils-m68k-linux-gnu cpp-13-m68k-linux-gnu gcc-13-m68k-linux-gnu libgcc-13-dev-m68k-cross)
+    say "unpacking"
+    for package in "$stage"/packages/*.deb; do dpkg-deb -x "$package" "$stage/root"; done
+    # Each compiler builds an object before anything is replaced.
+    try() { echo 'int f(int a) { return a + 1; }' > "$stage/t.c"; (cd "$stage" && "$@") || fail "$1 does not run; nothing was installed"; }
+    bin="$stage/root/usr/bin"
+    # What a shell needs to use them: cc65 looks for its files in /usr/share and the assemblers for
+    # their libraries in /usr/lib, wherever they are themselves.
+    cat > "$stage/root/usr/env.sh" <<'EOF'
+# The 8/16-bit toolchains; sourced with RETRODEV set to this folder.
+export PATH="$RETRODEV/bin:$PATH"
+export CC65_HOME="$RETRODEV/share/cc65"
+export LD_LIBRARY_PATH="$RETRODEV/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+EOF
+    dest=$RETRODEV RETRODEV="$stage/root/usr"
+    . "$RETRODEV/env.sh"
+    RETRODEV=$dest
+    try "$bin/cc65" -t none -o t.s t.c
+    try "$bin/ca65" -o t.o t.s
+    try "$bin/sdcc" -mz80 -c -o z80.rel t.c
+    try "$bin/sdcc" -msm83 -c -o sm83.rel t.c
+    try "$bin/arm-none-eabi-gcc" -mcpu=arm7tdmi -mthumb -c -o arm.o t.c
+    try "$bin/m68k-linux-gnu-gcc-13" -m68000 -ffreestanding -c -o m68k.o t.c
+    if [ -e "$RETRODEV" ]; then
+      rm -rf "$RETRODEV.previous"
+      mv "$RETRODEV" "$RETRODEV.previous"
+      say "kept the old copy as $RETRODEV.previous"
+    fi
+    mkdir -p "$(dirname "$RETRODEV")"
+    mv "$stage/root/usr" "$RETRODEV"
     ;;
   *)
     fail "unknown SDK"

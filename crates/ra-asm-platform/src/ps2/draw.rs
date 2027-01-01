@@ -704,7 +704,7 @@ impl Job {
 }
 
 /// Does the `parts` parts of some work, by as many threads as help.
-pub(super) fn share(parts: usize, part: &(dyn Fn(usize) + Sync)) {
+pub(crate) fn share(parts: usize, part: &(dyn Fn(usize) + Sync)) {
     if parts < 2 || HELPERS.count == 0 {
         (0..parts).for_each(part);
     } else {
