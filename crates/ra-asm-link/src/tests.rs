@@ -2,7 +2,8 @@
 
 use crate::object::{Machine, Order, SHF_ALLOC, SHT_PROGBITS};
 use crate::reloc::{
-    R_MIPS_26, R_MIPS_32, R_MIPS_GPREL16, R_MIPS_HI16, R_MIPS_JALR, R_MIPS_LO16, R_MIPS_PC16, R_SH_DIR32, R_SH_LABEL, R_SH_REL32,
+    R_MIPS_26, R_MIPS_32, R_MIPS_GPREL16, R_MIPS_HI16, R_MIPS_JALR, R_MIPS_LO16, R_MIPS_PC16, R_SH_DIR8WPL, R_SH_DIR8WPN, R_SH_DIR8WPZ,
+    R_SH_DIR32, R_SH_IND12W, R_SH_LABEL, R_SH_REL32,
 };
 use crate::testing::{Build, archive};
 use crate::{Archive, Error, Image, Layout, Linker, Object, Result, SymbolKind};
@@ -216,6 +217,52 @@ fn a_superh_word_adds_the_record_and_what_the_word_had() {
     assert_eq!(word(&image, ".data", 4), 0x8c01_0010);
     assert_eq!(image.symbol("___data_start"), Some(0x8c01_0010));
     assert_eq!(image.symbol("___bss_start"), Some(0x8c01_0020), "aligned to 32 as the layout says");
+}
+
+/// The bytes of 16-bit words in the little-endian order.
+fn halves_of(words: &[u16]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// Two `SuperH` objects: instructions of the first reach a function and a constant of the second.
+fn superh_distances(rela: bool, constant_at: u32) -> Result<Image> {
+    // `bsr`, `nop`, `bt`, `mov.l` and `mov.w` from the code, their fields empty: nothing is added
+    // to the symbol.
+    let words = [0xb000, 0x0009, 0x8900, 0xd100, 0x9100];
+    let mut a = Build::new(Machine::Sh, false, rela);
+    let text = a.raw(".text", SHT_PROGBITS, SHF_ALLOC | 4, 4, &halves_of(&words));
+    a.global("_start", text, 0);
+    let (far, constant) = (a.undefined("far"), a.undefined("constant"));
+    a.reloc(text, 0, R_SH_IND12W, far, -4);
+    a.reloc(text, 4, R_SH_DIR8WPN, far, -4);
+    a.reloc(text, 6, R_SH_DIR8WPL, constant, -4);
+    a.reloc(text, 8, R_SH_DIR8WPZ, constant, -4);
+    let mut b = Build::new(Machine::Sh, false, rela);
+    let text = b.raw(".text", SHT_PROGBITS, SHF_ALLOC | 4, 4, &halves_of(&[0x000b, 0x0009, 0, 0, 0x1234, 0, 0, 0]));
+    b.global("far", text, 0);
+    b.global("constant", text, constant_at);
+    link(&Layout::dreamcast(), &[("a.o", a.finish()), ("b.o", b.finish())])
+}
+
+#[test]
+fn a_superh_instruction_holds_the_distance_to_another_object() {
+    for rela in [true, false] {
+        let image = superh_distances(rela, 8).expect("it links");
+        assert_eq!((image.symbol("far"), image.symbol("constant")), (Some(0x8c01_000c), Some(0x8c01_0014)));
+        let text = &image.segment(".text").expect("the code").bytes;
+        let half = |at: usize| u16::from_le_bytes([text[at], text[at + 1]]);
+        // From four bytes past each: 8 bytes, 4 bytes, 12 bytes from the long before, 8 bytes.
+        assert_eq!([half(0), half(2), half(4), half(6), half(8)], [0xb004, 0x0009, 0x8902, 0xd103, 0x9104], "rela: {rela}");
+    }
+    // A constant off a long's boundary, and one behind the instruction that loads it.
+    let err = superh_distances(true, 10).unwrap_err();
+    assert!(matches!(&err, Error::Relocation { at: 6, what, .. } if what.contains("out of reach")), "{err}");
+    let mut a = Build::new(Machine::Sh, false, true);
+    let text = a.raw(".text", SHT_PROGBITS, SHF_ALLOC | 4, 4, &halves_of(&[0x1234, 0x0009, 0x0009, 0x9100]));
+    let start = a.global("_start", text, 0);
+    a.reloc(text, 6, R_SH_DIR8WPZ, start, -4);
+    let err = link(&Layout::dreamcast(), &[("a.o", a.finish())]).unwrap_err();
+    assert!(matches!(&err, Error::Relocation { at: 6, .. }), "{err}");
 }
 
 #[test]

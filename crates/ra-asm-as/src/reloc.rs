@@ -31,6 +31,50 @@ pub enum RelocKind {
     /// SH `mov.l` from the code and `mova`: the low 8 bits hold `(S - (P rounded down to four + 4)) / 4`,
     /// unsigned.
     ShLong8,
+    /// PowerPC `b` and `bl`: the 24 bits above the low two hold `(S - P) / 4`, signed.
+    PpcRel24,
+    /// A PowerPC conditional branch: the 14 bits above the low two hold `(S - P) / 4`, signed.
+    PpcRel14,
+    /// PowerPC `ba` and `bla`: the 24 bits above the low two hold `S / 4`, signed.
+    PpcAbs24,
+    /// A PowerPC conditional branch to an absolute address: the 14 bits above the low two hold
+    /// `S / 4`, signed.
+    PpcAbs14,
+    /// PowerPC `S@ha`: the low 16 bits hold the upper half of `S`, one more when the lower half is
+    /// negative as a signed 16-bit number, so that adding `S@l` gives `S`.
+    PpcHa16,
+    /// PowerPC `S@h`: the low 16 bits hold the upper half of `S`.
+    PpcHi16,
+    /// PowerPC `S@l`: the low 16 bits hold the lower half of `S`.
+    PpcLo16,
+    /// PowerPC `S@l` in `ld`, `std` and their kin: the 14 bits above the low two hold the lower
+    /// half of `S`, a multiple of four, without its low two bits.
+    PpcLo16Ds,
+    /// ARM `b` and `bl`: the low 24 bits hold `(S - (P + 8)) / 4`, signed.
+    ArmBranch24,
+    /// ARM `blx` to Thumb code: the low 24 bits hold `(S - (P + 8)) / 4`, signed, and bit 24 the
+    /// two bytes over that.
+    ArmBlx24,
+    /// An ARM load or store of a word or a byte by its distance: the low 12 bits hold how far
+    /// `S` is from `P + 8`, below 4096, and bit 23 is set when `S` is not below it.
+    ArmLiteral12,
+    /// ARM `adr`: an `add` or a `sub` of the PC, by which way `S` is from `P + 8`, whose low 12
+    /// bits hold how far, as eight bits rotated right by an even count.
+    ArmAdr,
+    /// A Thumb conditional branch: the low 8 bits hold `(S - (P + 4)) / 2`, signed.
+    ThumbBranch8,
+    /// Thumb `b`: the low 11 bits hold `(S - (P + 4)) / 2`, signed.
+    ThumbBranch11,
+    /// Thumb `bl`, a pair of halfwords read as the four bytes lie, the first in the low half:
+    /// the low 11 bits of the first hold the upper half of `(S - (P + 4)) / 2`, signed in 22
+    /// bits, and the low 11 of the second the lower half.
+    ThumbCall22,
+    /// Thumb `blx` to ARM code, a pair as `bl` is: `(S - (P + 4 rounded down to four)) / 2`,
+    /// with `S` a multiple of four.
+    ThumbBlx22,
+    /// A Thumb load from the code, and `adr`: the low 8 bits hold
+    /// `(S - (P rounded down to four + 4)) / 4`, unsigned.
+    ThumbPc8,
 }
 
 /// A symbol an instruction names and how its word will hold the address.
@@ -45,8 +89,32 @@ impl RelocKind {
     /// The bytes at the place: four, or the two of an SH instruction.
     pub fn size(self) -> usize {
         match self {
-            RelocKind::Abs32 | RelocKind::MipsBranch16 | RelocKind::MipsJump26 | RelocKind::MipsHi16 | RelocKind::MipsLo16 => 4,
-            RelocKind::ShBranch8 | RelocKind::ShBranch12 | RelocKind::ShWord8 | RelocKind::ShLong8 => 2,
+            RelocKind::ShBranch8
+            | RelocKind::ShBranch12
+            | RelocKind::ShWord8
+            | RelocKind::ShLong8
+            | RelocKind::ThumbBranch8
+            | RelocKind::ThumbBranch11
+            | RelocKind::ThumbPc8 => 2,
+            RelocKind::Abs32
+            | RelocKind::MipsBranch16
+            | RelocKind::MipsJump26
+            | RelocKind::MipsHi16
+            | RelocKind::MipsLo16
+            | RelocKind::PpcRel24
+            | RelocKind::PpcRel14
+            | RelocKind::PpcAbs24
+            | RelocKind::PpcAbs14
+            | RelocKind::PpcHa16
+            | RelocKind::PpcHi16
+            | RelocKind::PpcLo16
+            | RelocKind::PpcLo16Ds
+            | RelocKind::ArmBranch24
+            | RelocKind::ArmBlx24
+            | RelocKind::ArmLiteral12
+            | RelocKind::ArmAdr
+            | RelocKind::ThumbCall22
+            | RelocKind::ThumbBlx22 => 4,
         }
     }
 
@@ -54,6 +122,12 @@ impl RelocKind {
     /// goes: the assembler fills such a place in when the symbol is in the same section.
     pub fn relative(self) -> bool {
         matches!(self, RelocKind::MipsBranch16 | RelocKind::ShBranch8 | RelocKind::ShBranch12 | RelocKind::ShWord8 | RelocKind::ShLong8)
+            || matches!(self, RelocKind::PpcRel24 | RelocKind::PpcRel14)
+            || matches!(self, RelocKind::ArmBranch24 | RelocKind::ArmBlx24 | RelocKind::ArmLiteral12 | RelocKind::ArmAdr)
+            || matches!(
+                self,
+                RelocKind::ThumbBranch8 | RelocKind::ThumbBranch11 | RelocKind::ThumbCall22 | RelocKind::ThumbBlx22 | RelocKind::ThumbPc8
+            )
     }
 
     /// `word`, the bytes at the address `place`, holding the address `value`: the symbol's with the
@@ -85,12 +159,52 @@ impl RelocKind {
                 }
                 Ok((word & 0xfc00_0000) | ((value >> 2) as u32 & 0x03ff_ffff))
             }
-            RelocKind::MipsHi16 => Ok((word & 0xffff_0000) | ((value.wrapping_add(0x8000) >> 16) as u32 & 0xffff)),
-            RelocKind::MipsLo16 => Ok((word & 0xffff_0000) | (value as u32 & 0xffff)),
-            RelocKind::ShBranch8 => field(word, 8, from(place.wrapping_add(4)), 2, true),
+            RelocKind::MipsHi16 | RelocKind::PpcHa16 => Ok((word & 0xffff_0000) | ((value.wrapping_add(0x8000) >> 16) as u32 & 0xffff)),
+            RelocKind::MipsLo16 | RelocKind::PpcLo16 => Ok((word & 0xffff_0000) | (value as u32 & 0xffff)),
+            RelocKind::ShBranch8 | RelocKind::ThumbBranch8 => field(word, 8, from(place.wrapping_add(4)), 2, true),
             RelocKind::ShBranch12 => field(word, 12, from(place.wrapping_add(4)), 2, true),
             RelocKind::ShWord8 => field(word, 8, from(place.wrapping_add(4)), 2, false),
-            RelocKind::ShLong8 => field(word, 8, from((place & !3).wrapping_add(4)), 4, false),
+            RelocKind::ShLong8 | RelocKind::ThumbPc8 => field(word, 8, from((place & !3).wrapping_add(4)), 4, false),
+            RelocKind::PpcRel24 | RelocKind::PpcRel14 | RelocKind::PpcAbs24 | RelocKind::PpcAbs14 => {
+                // A PowerPC branch keeps its low two bits: the field is above them.
+                let bits = if matches!(self, RelocKind::PpcRel24 | RelocKind::PpcAbs24) { 24 } else { 14 };
+                let origin = if matches!(self, RelocKind::PpcRel24 | RelocKind::PpcRel14) { place } else { 0 };
+                Ok((word & !(((1 << bits) - 1) << 2)) | (field(0, bits, from(origin), 4, true)? << 2))
+            }
+            RelocKind::PpcHi16 => Ok((word & 0xffff_0000) | ((value >> 16) as u32 & 0xffff)),
+            RelocKind::PpcLo16Ds => {
+                if value & 3 != 0 {
+                    return Err(Error::Range(format!("{value:#x} is no multiple of four")));
+                }
+                Ok((word & 0xffff_0003) | (value as u32 & 0xfffc))
+            }
+            RelocKind::ArmBranch24 => field(word, 24, from(place.wrapping_add(8)), 4, true),
+            RelocKind::ArmBlx24 => {
+                // The offset in halfwords: the odd one is bit 24, the rest the field.
+                let halves = field(0, 25, from(place.wrapping_add(8)), 2, true)?;
+                Ok((word & 0xfe00_0000) | ((halves & 1) << 24) | ((halves >> 1) & 0x00ff_ffff))
+            }
+            RelocKind::ArmLiteral12 => {
+                let distance = from(place.wrapping_add(8));
+                let size = field(0, 12, distance.abs(), 1, false)?;
+                Ok((word & 0xff7f_f000) | (u32::from(distance >= 0) << 23) | size)
+            }
+            RelocKind::ArmAdr => {
+                // The distance as 32 bits, added, or what it is short of a whole turn, taken away.
+                let distance = from(place.wrapping_add(8)) as u32;
+                let (opcode, size) = crate::arm::rotated(distance)
+                    .map(|size| (4, size))
+                    .or_else(|| crate::arm::rotated(distance.wrapping_neg()).map(|size| (2, size)))
+                    .ok_or_else(|| Error::Range(format!("{value:#x} is not at a distance from {place:#x} that `adr` holds")))?;
+                Ok((word & 0xfe1f_f000) | (opcode << 21) | size)
+            }
+            RelocKind::ThumbBranch11 => field(word, 11, from(place.wrapping_add(4)), 2, true),
+            RelocKind::ThumbCall22 | RelocKind::ThumbBlx22 => {
+                let to_arm = self == RelocKind::ThumbBlx22;
+                let origin = if to_arm { (place & !3).wrapping_add(4) } else { place.wrapping_add(4) };
+                let halves = if to_arm { field(0, 21, from(origin), 4, true)? << 1 } else { field(0, 22, from(origin), 2, true)? };
+                Ok((word & 0xf800_f800) | ((halves >> 11) & 0x7ff) | ((halves & 0x7ff) << 16))
+            }
         }
     }
 

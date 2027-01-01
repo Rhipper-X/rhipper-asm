@@ -25,6 +25,19 @@
 //!
 //! - `R_SH_DIR32`: the word is `S + A`.
 //! - `R_SH_REL32`: the word is `S + A - P`.
+//!
+//! Code written by hand also names another section from an instruction, whose 16 bits hold a
+//! distance. The processor counts it from four bytes past the instruction, and the record's `A`
+//! is `-4` for that, as it is in the objects of other assemblers; a record without an `A` stands
+//! for the same with the field's own content, scaled, added to the symbol. The numbers and this reading of the four
+//! kinds are from memory of the processor's ELF supplement and are checked against no other
+//! linker.
+//!
+//! - `R_SH_DIR8WPN`, of `bt` and `bf`: the low 8 bits are `(S + A - P) >> 1`, signed.
+//! - `R_SH_IND12W`, of `bra` and `bsr`: the low 12 bits are `(S + A - P) >> 1`, signed.
+//! - `R_SH_DIR8WPZ`, of a `mov.w` from the code: the low 8 bits are `(S + A - P) >> 1`, unsigned.
+//! - `R_SH_DIR8WPL`, of a `mov.l` from the code and of `mova`: the low 8 bits are
+//!   `(S + A - (P & ~3)) >> 2`, unsigned.
 //! - `R_SH_NONE`, and the marks an assembler leaves for a linker that shortens code
 //!   (`R_SH_SWITCH16` to `R_SH_LABEL`, 25 to 32), change nothing.
 
@@ -45,6 +58,10 @@ pub const R_MIPS_PC32: u8 = 248;
 pub const R_SH_NONE: u8 = 0;
 pub const R_SH_DIR32: u8 = 1;
 pub const R_SH_REL32: u8 = 2;
+pub const R_SH_DIR8WPN: u8 = 3;
+pub const R_SH_IND12W: u8 = 4;
+pub const R_SH_DIR8WPL: u8 = 5;
+pub const R_SH_DIR8WPZ: u8 = 6;
 /// The first and the last of the marks for a linker that shortens code.
 pub const R_SH_SWITCH16: u8 = 25;
 pub const R_SH_LABEL: u8 = 32;
@@ -171,6 +188,9 @@ impl Site<'_> {
         if reloc.kind == R_SH_NONE || (R_SH_SWITCH16..=R_SH_LABEL).contains(&reloc.kind) {
             return Ok(());
         }
+        if matches!(reloc.kind, R_SH_DIR8WPN | R_SH_IND12W | R_SH_DIR8WPL | R_SH_DIR8WPZ) {
+            return self.sh_distance(out, reloc, target);
+        }
         let has = self.word(reloc.at)?;
         let value = target.address.wrapping_add(reloc.addend.unwrap_or(0) as u32).wrapping_add(has);
         let word = match reloc.kind {
@@ -179,6 +199,40 @@ impl Site<'_> {
             kind => return Err(format!("a SuperH relocation of kind {kind}, which this linker does not do")),
         };
         Order(self.big).set32(out, reloc.at as usize, word);
+        Ok(())
+    }
+
+    /// An instruction of 16 bits whose low bits hold the distance to the symbol.
+    fn sh_distance(&self, out: &mut [u8], reloc: Reloc, target: Target) -> Result<(), String> {
+        let order = Order(self.big);
+        let at = reloc.at as usize;
+        let has = order.u16(self.original, at).ok_or_else(|| "a relocation points past the end of its section".to_owned())?;
+        // The field's width, whether it has a sign, and the bytes its unit is.
+        let (bits, signed, unit) = match reloc.kind {
+            R_SH_DIR8WPN => (8, true, 2),
+            R_SH_IND12W => (12, true, 2),
+            R_SH_DIR8WPZ => (8, false, 2),
+            _ => (8, false, 4),
+        };
+        let mask = (1u32 << bits) - 1;
+        let field = u32::from(has) & mask;
+        let p = self.address.wrapping_add(reloc.at);
+        let from = if reloc.kind == R_SH_DIR8WPL { p & !3 } else { p };
+        // What the field had is added to the symbol, and the processor counts from four bytes on.
+        let in_field = || {
+            let count = if signed { (field ^ (1 << (bits - 1))).wrapping_sub(1 << (bits - 1)) } else { field };
+            count.wrapping_mul(unit).wrapping_sub(4)
+        };
+        let a = reloc.addend.map_or_else(in_field, |a| a as u32);
+        let distance = i64::from(target.address.wrapping_add(a).wrapping_sub(from) as i32);
+        let count = distance / i64::from(unit);
+        let reach = if signed { -(1i64 << (bits - 1))..1i64 << (bits - 1) } else { 0..1i64 << bits };
+        if !target.absent && (distance % i64::from(unit) != 0 || !reach.contains(&count)) {
+            return Err(format!("{:#x} is out of reach from the instruction at {p:#x}", target.address));
+        }
+        let word = u32::from(has) & !mask | count as u32 & mask;
+        let bytes = if self.big { (word as u16).to_be_bytes() } else { (word as u16).to_le_bytes() };
+        out.get_mut(at..at + 2).ok_or_else(|| "a relocation points past the end of its section".to_owned())?.copy_from_slice(&bytes);
         Ok(())
     }
 }

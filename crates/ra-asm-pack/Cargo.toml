@@ -13,3 +13,9 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 ra-asm-format.workspace = true
+
+[dev-dependencies]
+# The repository's own readers of what the packagers write.
+ra-asm-pe.workspace = true
+ra-asm-platform.workspace = true
+ra-asm-ppc.workspace = true

@@ -2191,8 +2191,37 @@ name = "ra-asm-as"
 version = "0.2.0"
 dependencies = [
  "ra-asm-arch",
+ "ra-asm-arm64",
  "ra-asm-machine",
  "ra-asm-mips",
+ "ra-asm-ppc",
+ "ra-asm-sh",
+ "ra-asm-vu",
+]
+
+[[package]]
+name = "ra-asm-backend"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-as",
+ "ra-asm-sh",
+]
+
+[[package]]
+name = "ra-asm-chain"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "ra-asm-analysis",
+ "ra-asm-as",
+ "ra-asm-backend",
+ "ra-asm-format",
+ "ra-asm-ir",
+ "ra-asm-lift",
+ "ra-asm-link",
+ "ra-asm-pack",
+ "ra-asm-pe",
+ "ra-asm-platform",
  "ra-asm-sh",
 ]
 
@@ -2308,6 +2337,9 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "ra-asm-format",
+ "ra-asm-pe",
+ "ra-asm-platform",
+ "ra-asm-ppc",
 ]
 
 [[package]]
@@ -2390,8 +2422,46 @@ name = "ra-asm-sdk-dc"
 version = "0.2.0"
 
 [[package]]
+name = "ra-asm-sdk-gc"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-sdk",
+]
+
+[[package]]
 name = "ra-asm-sdk-n64"
 version = "0.2.0"
+
+[[package]]
+name = "ra-asm-sdk-ps2"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-lift",
+ "ra-asm-platform",
+ "ra-asm-sdk",
+]
+
+[[package]]
+name = "ra-asm-sdk-psp"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-sdk",
+]
+
+[[package]]
+name = "ra-asm-sdk-psx"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-platform",
+ "ra-asm-sdk",
+]
+
+[[package]]
+name = "ra-asm-sdk-saturn"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-sdk",
+]
 
 [[package]]
 name = "ra-asm-sh"

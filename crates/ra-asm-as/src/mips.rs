@@ -5,6 +5,11 @@
 //! The decoder's text leaves some bits of some words out: the function of an FPU operation, the
 //! operation of `cache`, the code of `syscall`, `break` and the conditional traps. For the VR4300 the assembler has rows
 //! of its own ([`own_text`]) that name them, so such a word can be written too.
+//!
+//! The R5900 and the Allegrex have forms of the assembler's own as well, in `mips_r5900` and
+//! `mips_allegrex`: what their decoders leave out of the text, print under a group's name (`cop2`,
+//! `vfpu0`) or have no row for. A line goes to the decoder's rows first and to those forms after,
+//! and [`own_text`] is a word's text by them.
 
 use std::sync::LazyLock;
 
@@ -12,8 +17,10 @@ use ra_asm_machine::{Field, Flow, Kind, Machine, Row, Table};
 use ra_asm_mips::Mips;
 
 use crate::Error;
+use crate::mips_ext::{self, Spec};
 use crate::reloc::{Fixup, RelocKind};
 use crate::text::{self, Expr};
+use crate::{mips_allegrex, mips_r5900};
 
 /// The names a general register has beside the decoder's: its number, and its name in the calling
 /// convention.
@@ -144,6 +151,17 @@ fn has_own(mips: Mips) -> bool {
     mips.vr4300 && !mips.allegrex && !mips.r5900
 }
 
+/// The forms the assembler has beside the decoder's rows for the R5900 and for the Allegrex.
+fn forms(mips: Mips) -> &'static [Spec] {
+    if mips.allegrex {
+        mips_allegrex::specs()
+    } else if mips.r5900 {
+        mips_r5900::specs()
+    } else {
+        &[]
+    }
+}
+
 /// Whether the field is a register of the FPU, which the decoder prints as a number.
 fn is_float(field: &Field) -> bool {
     field.kind == Kind::Imm && field.width == 5 && matches!(field.name, "fs" | "ft" | "fd")
@@ -155,7 +173,7 @@ fn bad(operand: &str) -> Error {
 
 /// The number of a general register: the decoder's name for it, `$` and its number, or its name in
 /// the calling convention.
-fn register(machine: &Machine, text: &str) -> Option<i64> {
+pub(crate) fn register(machine: &Machine, text: &str) -> Option<i64> {
     let at = machine
         .registers
         .iter()
@@ -170,7 +188,7 @@ fn register(machine: &Machine, text: &str) -> Option<i64> {
 }
 
 /// `$f<n>`, or the number the decoder prints.
-fn float(text: &str) -> Option<i64> {
+pub(crate) fn float(text: &str) -> Option<i64> {
     match text.strip_prefix("$f") {
         Some(digits) => digits.parse::<i64>().ok().filter(|n| (0..32).contains(n) && digits.bytes().all(|b| b.is_ascii_digit())),
         None => text::number(text),
@@ -178,7 +196,7 @@ fn float(text: &str) -> Option<i64> {
 }
 
 /// `%hi(...)` or `%lo(...)`: the half and what it is a half of.
-fn half(text: &str) -> Option<(RelocKind, Expr)> {
+pub(crate) fn half(text: &str) -> Option<(RelocKind, Expr)> {
     let (kind, rest) = if let Some(rest) = text.strip_prefix("%hi") {
         (RelocKind::MipsHi16, rest)
     } else {
@@ -276,17 +294,32 @@ pub(crate) fn encode(mips: Mips, line: &str, address: u64) -> Result<(u32, Optio
             }
         }
     }
+    // The processor's other forms; what a row refused for more than its shape stays the answer.
+    if failure.as_ref().is_none_or(|error| matches!(error, Error::Operands(_))) {
+        match mips_ext::encode(forms(mips), machine, line, address) {
+            Some(Ok(done)) => return Ok(done),
+            Some(Err(error)) => failure = Some(error),
+            None => {}
+        }
+    }
     Err(failure.unwrap_or_else(|| Error::Mnemonic(name.to_owned())))
 }
 
-fn hex(value: i64) -> String {
+pub(crate) fn hex(value: i64) -> String {
     if value < 0 { format!("-{:#x}", value.unsigned_abs()) } else { format!("{value:#x}") }
 }
 
 /// The text of `word` in the assembler's own rows, which name the bits the decoder's text leaves
 /// out: `add.s $f0, $f2, $f4`, `cache 0x14, 0x0($4)`, `syscall 0x1`, `teq $3, $zero, 0x7`. `None` when the word is
 /// none of them or the processor has no such rows. Assembling the text gives the word back.
+///
+/// On the R5900 and the Allegrex the text is by the forms of `mips_r5900` and `mips_allegrex`:
+/// `vadd.xyz $vf1, $vf2, $vf3`, `pmfhl.lw $2`, `vadd.q C000, C010, C020`, `lv.q C000, 0x10($4)`.
+/// A branch of theirs has no text here, since its target needs the word's address.
 pub fn own_text(mips: Mips, word: u32) -> Option<String> {
+    if mips.allegrex || mips.r5900 {
+        return mips_ext::text(forms(mips), machine(mips), word);
+    }
     if !has_own(mips) {
         return None;
     }

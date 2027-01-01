@@ -18,6 +18,8 @@ fn listing(cpu: Cpu, bytes: &[u8], base: u64) -> Vec<String> {
     let text = |at: usize, word: &[u8]| match cpu {
         Cpu::Mips(mips) => mips.decode(word, base + at as u64).unwrap().text,
         Cpu::Sh4(sh4) => sh4.decode(word, base + at as u64).unwrap().text,
+        Cpu::Ppc(_) => ra_asm_ppc::disasm::disassemble(u32::from_be_bytes(word.try_into().unwrap()), base + at as u64).unwrap(),
+        Cpu::Arm(_) => ra_asm_as::arm_text(u32::from_le_bytes(word.try_into().unwrap()), base + at as u64).unwrap(),
     };
     bytes.chunks_exact(cpu.width()).enumerate().map(|(n, word)| text(n * cpu.width(), word)).collect()
 }

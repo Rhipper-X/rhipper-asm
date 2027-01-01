@@ -1,0 +1,18 @@
+[package]
+name = "ra-asm-sdk-psx"
+description = "The PlayStation's SDK: its memory map, the registers and commands of its devices, the BIOS's call tables, a thin access layer over a bus, and the console trait over that bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ra-asm-sdk = { path = "../ra-asm-sdk" }
+
+[dev-dependencies]
+# The repository's own PlayStation, which the tests drive through this crate's bus.
+ra-asm-platform = { workspace = true }

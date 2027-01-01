@@ -11,9 +11,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ra-asm-arm64 = { path = "../ra-asm-arm64" }
 ra-asm-machine = { path = "../ra-asm-machine" }
 ra-asm-mips = { path = "../ra-asm-mips" }
 ra-asm-sh = { path = "../ra-asm-sh" }
 
 [dev-dependencies]
 ra-asm-arch = { path = "../ra-asm-arch" }
+ra-asm-ppc = { path = "../ra-asm-ppc" }
+ra-asm-vu = { path = "../ra-asm-vu" }

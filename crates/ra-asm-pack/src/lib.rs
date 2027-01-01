@@ -8,20 +8,57 @@
 //! - [`dreamcast`]: the Dreamcast's `1ST_READ.BIN`, plain or scrambled. The disc's boot sector is
 //!   the caller's; only its text fields are read and written.
 //! - [`psx`]: the `PlayStation`'s `PS-X EXE`.
+//! - [`psx_disc`]: the `PlayStation`'s disc around that executable: whole mode 2 sectors with
+//!   `SYSTEM.CNF`. The licence sectors are zeros.
+//! - [`ps2`]: the `PlayStation 2`'s ELF file and its disc with `SYSTEM.CNF`.
 //! - [`pbp`]: the PSP's `EBOOT.PBP`, the plain container of named parts.
+//! - [`saturn`]: the Saturn's disc: the system ID and the first-read file. The security code and
+//!   the boot code of the system area are the caller's, given as bytes.
+//! - [`gamecube`]: the `GameCube`'s `DOL` and its disc image, the `GCM`. The apploader is the
+//!   caller's, given as bytes.
+//! - [`gba`]: the Game Boy Advance's cartridge ROM and its header. The logo is the caller's,
+//!   given as bytes.
 //!
-//! [`elf`] writes and reads the small ELF file some of them carry. Nothing here encrypts, signs
-//! or checks a signature: a file that needs one is not made here.
+//! [`elf`] writes and reads the small ELF file some of them carry, and [`iso`] writes the ISO
+//! 9660 file system of the discs. Nothing here encrypts, signs or checks a signature: a file that
+//! needs one is not made here.
 //!
 //! A packager refuses a program that does not fit the console's memory, and says both sizes.
+//!
+//! # What is checked against what
+//!
+//! The repository's own readers read back what these modules write, in their tests: the ISO 9660
+//! reader, the disc reader and the sector sealing of `ra-asm-platform` (every file and sector of
+//! the discs, `SYSTEM.CNF`'s boot line), `ra-asm-format`'s ELF and `PS-X EXE` parsers,
+//! `ra-asm-ppc`'s `DOL` reader and `ra-asm-pe`'s recognition of a Game Boy Advance ROM by its
+//! header's branch, fixed byte and checksum.
+//!
+//! The rest is written from the public descriptions of the formats and is checked only against
+//! this crate's own readers, not against a console or its firmware:
+//!
+//! - [`saturn`]: the whole system ID (the places of its fields), the memory a first-read file
+//!   may load to, and that the boot code takes the first file of the root.
+//! - [`gamecube`]: the `GCM`'s disc header and `bi2.bin` fields, the file table's layout, the
+//!   meaning of the header's two "user" numbers and the boundaries parts start at.
+//! - [`psx_disc`] and [`ps2`]: the lines of `SYSTEM.CNF` after the boot line (`TCB`, `EVENT`,
+//!   `STACK`; `VER`, `VMODE`) and the `PLAYSTATION` system identifier.
+//! - [`iso`]: the CD-ROM XA fields of a volume (the mark in the descriptor and the fourteen
+//!   bytes a directory record ends in), and the path tables, which no reader here uses.
+//! - [`gba`]: the unit code, the device type and the reserved bytes of the header, all zeros.
 
 use anyhow::{Result, bail, ensure};
 
 pub mod dreamcast;
 pub mod elf;
+pub mod gamecube;
+pub mod gba;
+pub mod iso;
 pub mod n64;
 pub mod pbp;
+pub mod ps2;
 pub mod psx;
+pub mod psx_disc;
+pub mod saturn;
 
 /// The largest flat image made of a program: more than any of the consoles has memory.
 const MAX_IMAGE: u64 = 0x1000_0000;
