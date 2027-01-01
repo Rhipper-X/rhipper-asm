@@ -53,8 +53,14 @@
 //! translation buffer, `sync`, `isync`, `eieio`, `rfi`), the byte-reversed, string and reserving
 //! loads and stores, `fsqrt`, `fres`, `frsqrte` and the moves of the floating-point status are
 //! from the processors' public manuals and unchecked: no decoder here reads them back. Absent: a
-//! branch's `+` or `-`, the data stream touches, the 128-register vector unit of the Xbox 360,
-//! and a `.quad` that names a symbol.
+//! branch's `+` or `-`, the data stream touches and the 128-register vector unit of the Xbox 360.
+//!
+//! A source for the 64-bit PowerPC has what that machine's programs are made of beside code: a
+//! `.quad` may name a symbol, `.quad .TOC.@tocbase` is the base of the table of contents (the
+//! second doubleword of a function's descriptor in `.opd`), `.tc name[TC], value` is an entry of
+//! that table, and a 16-bit operand may be a distance from it (`name@toc`, `name@toc@ha`,
+//! `name@toc@l`). [`Object::to_elf64`] writes such an object as the 64-bit ELF file its linker
+//! reads.
 //!
 //! 32-bit ARM ([`Cpu::Arm`], little-endian: the ARM7TDMI, the ARM946E-S and the ARM11) has its
 //! encodings in this crate, since `ra-asm-arm64`'s ARM and Thumb decoders read a word as an
@@ -89,6 +95,7 @@
 //!   An instruction is not checked to lie at a multiple of its width unless it names an address.
 
 mod arm;
+mod elf64;
 mod mips;
 mod mips_allegrex;
 mod mips_ext;
@@ -139,6 +146,8 @@ impl Cpu {
     pub const WII: Cpu = Cpu::GAMECUBE;
     /// The 64-bit PowerPC with `AltiVec` of the consoles after those.
     pub const PPC64_ALTIVEC: Cpu = Cpu::Ppc(Ppc { doubleword: true, paired: false, vector: true });
+    /// The `PlayStation` 3's main processor, which is one of those.
+    pub const PS3: Cpu = Cpu::PPC64_ALTIVEC;
     /// 32-bit ARM in ARM state, the state the ARM handhelds and consoles start in.
     pub const ARM: Cpu = Cpu::Arm(Arm { thumb: false });
     /// 32-bit ARM in Thumb state.

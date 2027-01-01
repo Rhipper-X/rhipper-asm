@@ -7,7 +7,8 @@
 //! its letter: `r3`, `f1`, `v2`, `cr7`, each with a `%` before it or without, and `sp` and `rtoc`
 //! for registers one and two. A bit of the condition register is its number, or `eq`, or
 //! `4*cr7+eq`. A 16-bit operand may be a half of an address: `name@ha`, `name@h`, `name@l`, with
-//! `name+8@l` and `(name+8)@l` for a sum.
+//! `name+8@l` and `(name+8)@l` for a sum. On a 64-bit machine it may be a distance from the table
+//! of contents in `r2`: `name@toc`, `name@toc@ha`, `name@toc@l`.
 //!
 //! A name may end in `.` where the instruction has a form that records in the condition
 //! register, and in `o` before it where it has one that records an overflow.
@@ -185,14 +186,25 @@ fn memory(operand: &str) -> Result<(&str, &str), Error> {
 /// in `late`. `quad` is a displacement whose low two bits are not its own.
 fn half(operand: &str, range: Range<i64>, quad: bool, late: &mut Late) -> Result<u32, Error> {
     if let Some((inner, which)) = operand.rsplit_once('@') {
-        let inner = inner.trim();
+        // `name@toc` counts from the table of contents, alone or with a half after it.
+        let (inner, which) = (inner.trim(), which.trim());
+        let (inner, toc, which) = match inner.strip_suffix("@toc") {
+            Some(inner) => (inner.trim(), true, which),
+            None if which == "toc" => (inner, true, ""),
+            None => (inner, false, which),
+        };
         let inner = inner.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')).unwrap_or(inner);
         let expr = text::expr(inner).ok_or_else(|| bad(operand))?;
-        let kind = match (which.trim(), quad) {
-            ("ha", false) => RelocKind::PpcHa16,
-            ("h", false) => RelocKind::PpcHi16,
-            ("l", false) => RelocKind::PpcLo16,
-            ("l", true) => RelocKind::PpcLo16Ds,
+        let kind = match (toc, which, quad) {
+            (false, "ha", false) => RelocKind::PpcHa16,
+            (false, "h", false) => RelocKind::PpcHi16,
+            (false, "l", false) => RelocKind::PpcLo16,
+            (false, "l", true) => RelocKind::PpcLo16Ds,
+            (true, "", false) => RelocKind::PpcToc16,
+            (true, "", true) => RelocKind::PpcToc16Ds,
+            (true, "ha", false) => RelocKind::PpcTocHa16,
+            (true, "l", false) => RelocKind::PpcTocLo16,
+            (true, "l", true) => RelocKind::PpcTocLo16Ds,
             _ => return Err(bad(operand)),
         };
         return if late.replace((kind, expr)).is_some() { Err(bad(operand)) } else { Ok(0) };
@@ -1361,6 +1373,19 @@ mod tests {
         assert_eq!(fixup("bla start"), Ok((0x4800_0003, Some((RelocKind::PpcAbs24, "start".to_owned(), 0)))));
         assert_eq!(fixup("addi 3, 3, table"), Err(Error::Symbol("table".to_owned())));
         assert!(matches!(fixup("ld 4, table@ha(3)"), Err(Error::Operands(_))));
+    }
+
+    #[test]
+    fn a_place_in_the_table_of_contents() {
+        let fixup = |line: &str| encode(ALL, line, 0).map(|(word, fixup)| (word, fixup.map(|f| (f.kind, f.symbol, f.addend))));
+        assert_eq!(fixup("ld 4, text@toc(2)"), Ok((0xe882_0000, Some((RelocKind::PpcToc16Ds, "text".to_owned(), 0)))));
+        assert_eq!(fixup("addi 4, 2, text+8@toc"), Ok((0x3882_0000, Some((RelocKind::PpcToc16, "text".to_owned(), 8)))));
+        assert_eq!(fixup("addis 4, 2, text@toc@ha"), Ok((0x3c82_0000, Some((RelocKind::PpcTocHa16, "text".to_owned(), 0)))));
+        assert_eq!(fixup("addi 4, 4, text@toc@l"), Ok((0x3884_0000, Some((RelocKind::PpcTocLo16, "text".to_owned(), 0)))));
+        assert_eq!(fixup("ld 4, text@toc@l(4)"), Ok((0xe884_0000, Some((RelocKind::PpcTocLo16Ds, "text".to_owned(), 0)))));
+        assert!(matches!(fixup("ld 4, text@toc@ha(4)"), Err(Error::Operands(_))));
+        // A number has no place there: only a linker knows where the table is.
+        assert!(matches!(fixup("addi 4, 2, 8@toc"), Err(Error::Symbol(_))));
     }
 
     #[test]

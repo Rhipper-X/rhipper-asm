@@ -115,6 +115,10 @@ impl Object {
                 let value = (starts[symbol.section] + symbol.offset).wrapping_add_signed(reloc.addend);
                 let place = start + reloc.offset;
                 let (at, size) = ((place - base) as usize, reloc.kind.size());
+                if reloc.kind == RelocKind::Abs64 {
+                    image[at..at + 8].copy_from_slice(&if big_endian { value.to_be_bytes() } else { value.to_le_bytes() });
+                    continue;
+                }
                 let word = reloc.kind.apply(read(&image, at, size, big_endian), place, value)?;
                 write(&mut image, at, size, big_endian, word);
             }
@@ -127,7 +131,7 @@ impl Object {
 /// The source has no other way to say it. `.bss` and `.sbss` (and `.bss.x`) are zeroed storage
 /// while they hold only zeros, `.data`, `.sdata` and the tables of constructors are written to,
 /// `.rodata` and `.eh_frame` are read, and every other name is code.
-fn elf_kind(section: &Section) -> (u32, u32) {
+pub(crate) fn elf_kind(section: &Section) -> (u32, u32) {
     const PROGBITS: u32 = 1;
     const NOBITS: u32 = 8;
     const WRITE: u32 = 1;
@@ -187,7 +191,7 @@ fn elf_reloc(cpu: Cpu, kind: RelocKind) -> Option<(u8, i64)> {
 }
 
 /// Adds a name to a table of names and gives its offset there.
-fn name(table: &mut Vec<u8>, name: &str) -> u32 {
+pub(crate) fn name(table: &mut Vec<u8>, name: &str) -> u32 {
     let at = table.len() as u32;
     table.extend_from_slice(name.as_bytes());
     table.push(0);
@@ -460,6 +464,12 @@ impl Unit {
             return Err(Error::Directive("a data directive with no value".to_owned()));
         }
         for operand in operands {
+            // The second doubleword of a function's descriptor on the 64-bit PowerPC.
+            if size == 8 && matches!(self.cpu, Cpu::Ppc(_)) && operand == ".TOC.@tocbase" {
+                self.emit(0, size);
+                self.wait(line, size, RelocKind::PpcTocBase, ".TOC.".to_owned(), 0);
+                continue;
+            }
             match text::expr(operand).ok_or_else(|| Error::Directive(operand.to_owned()))? {
                 Expr::Num(value) => {
                     let bits = 8 * size as u32;
@@ -472,6 +482,10 @@ impl Unit {
                 Expr::Sym { name, addend } if size == 4 => {
                     self.emit(0, size);
                     self.wait(line, size, RelocKind::Abs32, name, addend);
+                }
+                Expr::Sym { name, addend } if size == 8 && matches!(self.cpu, Cpu::Ppc(_)) => {
+                    self.emit(0, size);
+                    self.wait(line, size, RelocKind::Abs64, name, addend);
                 }
                 Expr::Sym { name, .. } => return Err(Error::Symbol(name)),
             }
@@ -503,6 +517,12 @@ impl Unit {
             ".half" | ".short" => self.data(line, operands, 2)?,
             ".word" | ".long" | ".int" => self.data(line, operands, 4)?,
             ".quad" => self.data(line, operands, 8)?,
+            // An entry of the 64-bit PowerPC's table of contents: its name there, which nothing
+            // reads, and the doubleword it holds.
+            ".tc" if matches!(self.cpu, Cpu::Ppc(_)) => {
+                let value = operands.split_once(',').map(|(_, value)| value).ok_or_else(bad)?;
+                self.data(line, value, 8)?;
+            }
             ".ascii" | ".asciz" | ".string" => {
                 for string in strings(operands).ok_or_else(bad)? {
                     self.bytes().extend_from_slice(&string);

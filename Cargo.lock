@@ -2302,6 +2302,10 @@ dependencies = [
 [[package]]
 name = "ra-asm-link"
 version = "0.2.0"
+dependencies = [
+ "ra-asm-as",
+ "ra-asm-format",
+]
 
 [[package]]
 name = "ra-asm-machine"

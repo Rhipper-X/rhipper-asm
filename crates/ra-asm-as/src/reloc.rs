@@ -50,6 +50,24 @@ pub enum RelocKind {
     /// PowerPC `S@l` in `ld`, `std` and their kin: the 14 bits above the low two hold the lower
     /// half of `S`, a multiple of four, without its low two bits.
     PpcLo16Ds,
+    /// Eight bytes of data: `S`, on a machine of 64 bits.
+    Abs64,
+    /// Eight bytes of data: the base of the table of contents, `.TOC.@tocbase`, which only a
+    /// linker knows. The second doubleword of a function's descriptor.
+    PpcTocBase,
+    /// PowerPC `S@toc`: the low 16 bits hold how far `S` is from the base of the table of
+    /// contents, signed.
+    PpcToc16,
+    /// PowerPC `S@toc` in `ld`, `std` and their kin: the same distance, a multiple of four,
+    /// without its low two bits.
+    PpcToc16Ds,
+    /// PowerPC `S@toc@ha`: the upper half of that distance, one more when the lower half is
+    /// negative.
+    PpcTocHa16,
+    /// PowerPC `S@toc@l`: the lower half of that distance.
+    PpcTocLo16,
+    /// PowerPC `S@toc@l` in `ld`, `std` and their kin.
+    PpcTocLo16Ds,
     /// ARM `b` and `bl`: the low 24 bits hold `(S - (P + 8)) / 4`, signed.
     ArmBranch24,
     /// ARM `blx` to Thumb code: the low 24 bits hold `(S - (P + 8)) / 4`, signed, and bit 24 the
@@ -86,7 +104,7 @@ pub(crate) struct Fixup {
 }
 
 impl RelocKind {
-    /// The bytes at the place: four, or the two of an SH instruction.
+    /// The bytes at the place: four, the two of an SH instruction, or the eight of a doubleword.
     pub fn size(self) -> usize {
         match self {
             RelocKind::ShBranch8
@@ -96,7 +114,13 @@ impl RelocKind {
             | RelocKind::ThumbBranch8
             | RelocKind::ThumbBranch11
             | RelocKind::ThumbPc8 => 2,
-            RelocKind::Abs32
+            RelocKind::Abs64 | RelocKind::PpcTocBase => 8,
+            RelocKind::PpcToc16
+            | RelocKind::PpcToc16Ds
+            | RelocKind::PpcTocHa16
+            | RelocKind::PpcTocLo16
+            | RelocKind::PpcTocLo16Ds
+            | RelocKind::Abs32
             | RelocKind::MipsBranch16
             | RelocKind::MipsJump26
             | RelocKind::MipsHi16
@@ -145,6 +169,14 @@ impl RelocKind {
             Ok((word & !mask) | (scaled as u32 & mask))
         };
         match self {
+            // A doubleword is more than a word holds: the object's image writes it itself.
+            RelocKind::Abs64 => Err(Error::Range(format!("{value:#x} is a doubleword, which no instruction's word holds"))),
+            RelocKind::PpcTocBase
+            | RelocKind::PpcToc16
+            | RelocKind::PpcToc16Ds
+            | RelocKind::PpcTocHa16
+            | RelocKind::PpcTocLo16
+            | RelocKind::PpcTocLo16Ds => Err(Error::Symbol(".TOC.".to_owned())),
             RelocKind::Abs32 => {
                 let high = value >> 32;
                 if high != 0 && high != u64::from(u32::MAX) {

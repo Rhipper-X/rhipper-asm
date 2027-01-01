@@ -14,12 +14,17 @@
 //!   map of what went where. [`Image::to_elf`] writes it as a static ELF executable.
 //!
 //! Putting an image into a console's own file format is the work of another crate.
+//!
+//! [`ps3`] is apart from those: the `PlayStation 3`'s programs are 64-bit objects with function
+//! descriptors and a table of contents, and what the loader takes is an ELF file with tables of
+//! its own, so that link has its own reader and its own steps.
 
 pub mod archive;
 pub mod image;
 pub mod layout;
 pub mod link;
 pub mod object;
+pub mod ps3;
 pub mod reloc;
 
 mod elf;

@@ -11,3 +11,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+# The PlayStation 3's link is tested on what this project's assembler makes, and what comes out
+# is read by the repository's reader of that console's programs.
+ra-asm-as = { path = "../ra-asm-as" }
+ra-asm-format.workspace = true
