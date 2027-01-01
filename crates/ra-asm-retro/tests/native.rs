@@ -490,7 +490,7 @@ fn the_spc700_in_c_is_the_spc700() {
     });
 }
 
-const REGISTERS_6502:&[(&str, u32)] =
+const REGISTERS_6502: &[(&str, u32)] =
     &[("A", 8), ("X", 8), ("Y", 8), ("S", 8), ("N", 1), ("V", 1), ("D", 1), ("I", 1), ("Z", 1), ("C", 1)];
 const EXTRA_6502: &str = "uint8_t *byte_at(uint16_t a) { return memory + a; }";
 

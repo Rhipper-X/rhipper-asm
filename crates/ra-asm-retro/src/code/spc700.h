@@ -55,6 +55,8 @@ static inline uint8_t ror(uint8_t v) { bool c = C; C = v & 1; return NZ((uint8_t
 #define TSB(place) do { uint8_t *at_ = &(place); NZ((uint8_t)(A - *at_)); *at_ |= A; } while (0)
 #define TRB(place) do { uint8_t *at_ = &(place); NZ((uint8_t)(A - *at_)); *at_ &= (uint8_t)~A; } while (0)
 
+/* A comparison that leaves the flags as they are. */
+#define DIFFERS(a, b) ((a) != (b))
 #define BIT(value, n) ((value) >> (n) & 1)
 #define SET_BIT(place, n) ((place) |= 1 << (n))
 #define CLEAR_BIT(place, n) ((place) &= (uint8_t)~(1 << (n)))

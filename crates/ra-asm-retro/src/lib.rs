@@ -21,8 +21,12 @@ pub mod pce;
 pub mod psg;
 pub mod sm83;
 pub mod sms;
+pub mod snes;
+pub mod snes_sound;
+pub mod snes_video;
 pub mod sound;
 pub mod spc700;
+pub mod superfx;
 pub mod trace;
 pub mod vdp;
 pub mod w65816;
@@ -142,6 +146,14 @@ pub static CONSOLES: &[Console] = &[
         open: |rom, beside| Ok(Box::new(coleco::Coleco::new(rom, beside)?)),
         cpus: || vec![z80::table()],
         mend: no_sum,
+    },
+    Console {
+        name: "snes",
+        title: "Super Nintendo",
+        extensions: &["sfc", "smc"],
+        open: |rom, beside| Ok(Box::new(snes::Snes::new(rom, beside)?)),
+        cpus: || vec![w65816::table(), spc700::table()],
+        mend: snes::mend,
     },
 ];
 

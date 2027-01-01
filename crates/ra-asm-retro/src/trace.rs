@@ -65,11 +65,24 @@ impl Trace {
 
     /// The address most of a part of the ROM ran at, for its first byte.
     pub fn base(&self, at: usize, len: usize) -> Option<u32> {
+        self.base_where(at, len, |_| true)
+    }
+
+    /// The same, by the instructions that ran at some addresses alone.
+    pub fn base_where(&self, at: usize, len: usize, which: impl Fn(u32) -> bool) -> Option<u32> {
         let mut votes: BTreeMap<u32, usize> = BTreeMap::new();
         for (i, slot) in self.ran.get(at..at + len)?.iter().enumerate().filter(|(_, s)| **s & RAN != 0) {
-            *votes.entry((*slot as u32).wrapping_sub(i as u32)).or_default() += 1;
+            if which(*slot as u32) {
+                *votes.entry((*slot as u32).wrapping_sub(i as u32)).or_default() += 1;
+            }
         }
         votes.into_iter().max_by_key(|(_, n)| *n).map(|(base, _)| base)
+    }
+
+    /// The instructions that ran: the place of each, its address and its mode.
+    pub fn ran(&self) -> impl Iterator<Item = (usize, u32, u8)> + '_ {
+        let all = self.ran.iter().enumerate().filter(|(_, s)| **s & RAN != 0);
+        all.map(|(place, slot)| (place, *slot as u32, (*slot >> 32) as u8 & 0x7f))
     }
 
     /// The parts of the ROM that ran at one distance from their places: where each starts, and the
@@ -172,6 +185,11 @@ impl Origin {
     /// A device copied a byte of the ROM.
     pub fn set(&mut self, at: usize, place: Option<usize>) {
         self.of[at] = place.map_or(NOWHERE, |p| p as u32);
+    }
+
+    /// The place in the ROM that the byte at `at` seems to be from.
+    pub fn of(&self, at: usize) -> Option<usize> {
+        self.of.get(at).filter(|p| **p != NOWHERE).map(|p| *p as usize)
     }
 
     /// The place in the ROM of the byte at `at`, if it was copied from there with most of what is

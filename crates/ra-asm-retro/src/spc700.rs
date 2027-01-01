@@ -307,11 +307,12 @@ impl Isa for Spc700 {
                     _ => "XCN()",
                 });
                 i.reads = if matches!(what, Do::DAA | Do::DAS) { u16::from(C | H) } else { 0 };
-                i.writes = nz | u16::from(match what {
-                    Do::DIV => V | H,
-                    Do::DAA | Do::DAS => C,
-                    _ => 0,
-                });
+                i.writes = nz
+                    | u16::from(match what {
+                        Do::DIV => V | H,
+                        Do::DAA | Do::DAS => C,
+                        _ => 0,
+                    });
                 i.tells = Some("A").filter(|_| !matches!(what, Do::MUL));
             }
             Do::PUSH => {
@@ -431,14 +432,15 @@ impl Isa for Spc700 {
                 i.push(match what {
                     Do::BBS => "BIT(",
                     Do::BBC => "!BIT(",
-                    Do::CBNE => "A != ",
+                    // Not `A != `, which is a comparison that sets the flags, and a jump.
+                    Do::CBNE => "DIFFERS(A, ",
                     _ => "--",
                 });
                 operand(&mut i, to, bytes, 1);
                 match what {
                     Do::BBS | Do::BBC => _ = i.push(", ").push(&bit).push(")"),
                     Do::DBNZ => _ = i.push(" != 0"),
-                    _ => {}
+                    _ => _ = i.push(")"),
                 }
                 let cond = std::mem::take(&mut i.text);
                 branch(&mut i, &cond, 0);
