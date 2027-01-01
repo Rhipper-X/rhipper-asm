@@ -294,7 +294,6 @@ impl Kernel {
             143 | 146 => Some(0),
             // --- what threads wait on ---
             82 => {
-                let protocol = self.memory.u32(a[1] as u32).unwrap_or(1);
                 let (key, how) = self.sharing(a[1], 4, 8, 16);
                 self.keyed(kind::FLAG, key, how, Object::Flag { pattern: a[2], waiters: Vec::new() }, a[0])
             }
