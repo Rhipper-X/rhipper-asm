@@ -1,0 +1,17 @@
+[package]
+name = "ra-asm-backend"
+description = "The compiler back ends: LLVM's textual IR, optimized by stock LLVM, to the assembly of a console processor LLVM has no back end for; SuperH (the SH-4 and the SH-2) first"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+ra-asm-as = { path = "../ra-asm-as" }
+ra-asm-sh = { path = "../ra-asm-sh" }

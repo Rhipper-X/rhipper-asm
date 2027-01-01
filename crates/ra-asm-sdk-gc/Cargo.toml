@@ -1,0 +1,19 @@
+[package]
+name = "ra-asm-sdk-gc"
+description = "The GameCube's definitions: its memory map, the Gekko's special registers, the registers of the processor, video, serial, external, disc, audio and DSP interfaces and the graphics FIFO's commands, with a thin access layer over a bus and the SDK's console over that"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The `fake` module: a bus for tests, which needs the standard library.
+fake = []
+
+[dependencies]
+ra-asm-sdk = { path = "../ra-asm-sdk" }

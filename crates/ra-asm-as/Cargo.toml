@@ -1,0 +1,22 @@
+[package]
+name = "ra-asm-as"
+description = "The assembler: the decoders' rows read the other way, for MIPS and the SH-4, with labels, data and relocations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ra-asm-arm64 = { path = "../ra-asm-arm64" }
+ra-asm-machine = { path = "../ra-asm-machine" }
+ra-asm-mips = { path = "../ra-asm-mips" }
+ra-asm-sh = { path = "../ra-asm-sh" }
+
+[dev-dependencies]
+ra-asm-arch = { path = "../ra-asm-arch" }
+ra-asm-ppc = { path = "../ra-asm-ppc" }
+ra-asm-vu = { path = "../ra-asm-vu" }

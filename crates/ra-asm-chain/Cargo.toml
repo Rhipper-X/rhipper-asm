@@ -1,0 +1,27 @@
+[package]
+name = "ra-asm-chain"
+description = "The toolchain as one call: assembly sources through the assembler, the linker and a console's packager to the file the console loads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ra-asm-as = { path = "../ra-asm-as" }
+ra-asm-link = { path = "../ra-asm-link" }
+ra-asm-pack = { path = "../ra-asm-pack" }
+
+[dev-dependencies]
+ra-asm-analysis.workspace = true
+ra-asm-backend = { path = "../ra-asm-backend" }
+ra-asm-format.workspace = true
+ra-asm-ir.workspace = true
+ra-asm-lift.workspace = true
+ra-asm-pe.workspace = true
+ra-asm-platform.workspace = true
+ra-asm-sh.workspace = true

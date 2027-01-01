@@ -1,0 +1,13 @@
+[package]
+name = "ra-asm-link"
+description = "The linker of console programs: relocatable MIPS and SuperH objects and archives into an image, by a layout that is data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

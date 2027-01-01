@@ -152,6 +152,16 @@ has a pad in, what it is and its buttons and stick. The RSP's memories keep what
 its DMA copies; a task started on it ends at once, and the RDP's commands are read for the full
 sync alone. The boot code's report is in the RSP's data memory at the start (`Platform::start`).
 `testdata/n64/draw.z64` is the fixture: libdragon's display, graphics and joypad modules.
+The way back is `ras decompile ROM --out C` and `ras rebuild C ROM --out NEW`: the program's
+functions as C in the o64 convention, named by the ELF beside the ROM where there is one,
+compiled by the console's compiler (`mips64-elf-gcc`) and put into a copy of the ROM. The program
+has no relocations, so a function stands where it stood if its new code fits, else where another
+left room, with a jump at its old start; the header's sums are made again for the boot codes that
+check them. What stays the original's machine code, each with its reason in `functions.txt` and
+`report.json`: a function with arithmetic on 64 bits, one that takes the address of an argument,
+one that works on the caches or the TLB, the start (it sets `gp`), and one whose new code finds
+no room. Of the two fixtures about a third of the functions come back from C, and the ROM runs
+and draws as it did.
 
 **PSP (`psp`).** A user module sees no register, so the console is its calls: the display
 (`sceDisplaySetMode`, `sceDisplaySetFrameBuf` in the four pixel formats, the waits for the

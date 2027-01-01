@@ -1,0 +1,54 @@
+# The Nintendo 64: a big-endian MIPS program in the cached view of RAM (KSEG0). The console's
+# boot code copies the program to 0x80000400, just past the exception vectors, and jumps there,
+# so the section with the entry comes first. The region is the 4 MB every console has.
+name n64
+machine mips big
+entry _start
+region ram 0x80000400 0x003ffc00
+define __ram_end 0x80400000
+
+# Notes for tools, which a running program does not read.
+discard .reginfo .MIPS.abiflags .MIPS.options .gnu.attributes .note.*
+
+output .text ram align 16
+    symbol __text_start start
+    keep .start .start.*
+    in .text .text.*
+    symbol __text_end end
+
+output .eh_frame ram align 4
+    in .eh_frame .eh_frame.*
+
+output .rodata ram align 8
+    in .rodata .rodata.*
+
+output .ctors ram align 4
+    symbol __ctors_start start
+    keep .ctors .ctors.* .init_array .init_array.*
+    symbol __ctors_end end
+
+output .dtors ram align 4
+    symbol __dtors_start start
+    keep .dtors .dtors.* .fini_array .fini_array.*
+    symbol __dtors_end end
+
+output .data ram align 8
+    symbol __data_start start
+    in .data .data.*
+
+# Small data is reached through gp, which points far enough in to use both signs of an offset.
+output .sdata ram align 8
+    symbol _gp start 0x7ff0
+    in .sdata .sdata.*
+    in .lit8
+    in .lit4
+    symbol __data_end end
+
+output .sbss ram align 8
+    symbol __bss_start start
+    in .sbss .sbss.* .scommon
+
+output .bss ram align 8
+    in .bss .bss.* COMMON
+    symbol __bss_end end
+    symbol _end end

@@ -156,6 +156,12 @@ const FORMS: &[Form] = &[
     transfer("bal", 0xffff_0000, regimm(0x11), &[OFFSET], Flow::Call, Delay::Slot),
     transfer("bltzall", OP_RT, regimm(0x12), &[RS, OFFSET], Flow::Call, Delay::Likely),
     transfer("bgezall", OP_RT, regimm(0x13), &[RS, OFFSET], Flow::Call, Delay::Likely),
+    plain("tgei", OP_RT, regimm(0x08), &[RS, IMM]),
+    plain("tgeiu", OP_RT, regimm(0x09), &[RS, IMM]),
+    plain("tlti", OP_RT, regimm(0x0a), &[RS, IMM]),
+    plain("tltiu", OP_RT, regimm(0x0b), &[RS, IMM]),
+    plain("teqi", OP_RT, regimm(0x0c), &[RS, IMM]),
+    plain("tnei", OP_RT, regimm(0x0e), &[RS, IMM]),
     // The jumps into the region.
     Form {
         row: Row { name: "j", mask: OP, bits: op(0x02), fields: &[INDEX], flow: Flow::Jump, outlined: false, sem: None },
@@ -594,6 +600,16 @@ impl Mips {
     /// The machine of the Allegrex's rows, the MIPS ones first.
     pub fn allegrex_machine() -> &'static Machine {
         &ALLEGREX_MACHINE
+    }
+
+    /// The machine of the VR4300's rows, the MIPS ones first.
+    pub fn vr4300_machine() -> &'static Machine {
+        &VR4300_MACHINE
+    }
+
+    /// The machine of the R3000's rows, the MIPS ones first.
+    pub fn r3000_machine() -> &'static Machine {
+        &R3000_MACHINE
     }
 
     /// When the flow of `instr`, decoded by this crate, takes effect.

@@ -27,7 +27,7 @@ enum Mode {
 
 /// An operand of a row, by the field that holds it: `N` is bits 8 to 11, `M` bits 4 to 7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Arg {
+pub enum Arg {
     N,
     M,
     R0,
@@ -101,12 +101,12 @@ enum Kind {
 
 /// One form of the encoding.
 #[derive(Debug, Clone, Copy)]
-struct Row {
-    mask: u16,
-    bits: u16,
+pub struct Row {
+    pub mask: u16,
+    pub bits: u16,
     mode: Mode,
-    name: &'static str,
-    args: &'static [Arg],
+    pub name: &'static str,
+    pub args: &'static [Arg],
     uses: Use,
     /// The width of the memory access, in bits; zero when the form takes the address only.
     width: u16,
@@ -457,6 +457,11 @@ const ROWS: &[Row] = &[
     exact(0xf7fd, "fpchg").with(FP_MODE),
     exact(0xfbfd, "frchg").with(FP_MODE),
 ];
+
+/// The forms of the encoding, for what reads them the other way: an assembler.
+pub fn rows() -> &'static [Row] {
+    ROWS
+}
 
 /// The SH-4 decoder in the FPU mode of `fpscr`, in the byte order of the file it reads: the
 /// Dreamcast's is little-endian, the default.

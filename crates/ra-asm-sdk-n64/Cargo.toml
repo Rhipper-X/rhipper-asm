@@ -1,0 +1,13 @@
+[package]
+name = "ra-asm-sdk-n64"
+description = "The Nintendo 64's definitions: its memory map, the RCP's registers, the PIF's protocol, the RDP's commands and coprocessor 0, with a thin access layer over a bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

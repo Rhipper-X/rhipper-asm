@@ -1,0 +1,19 @@
+[package]
+name = "ra-asm-sdk-ps2"
+description = "The PlayStation 2's definitions (the Emotion Engine's devices, the GIF and the Graphics Synthesizer, the SIF, the kernel's calls, the I/O processor's side) with a thin access layer over a bus, and the SDK's console over them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ra-asm-sdk = { path = "../ra-asm-sdk" }
+
+[dev-dependencies]
+# The referees: the repository's own machine, and the lift's table of the kernel's calls.
+ra-asm-platform = { workspace = true }
+ra-asm-lift = { workspace = true }

@@ -1,0 +1,19 @@
+[package]
+name = "ra-asm-sdk-saturn"
+description = "The Saturn's definitions: its memory map, the registers of the two SH-2s, the SCU, the SMPC, both VDPs, the SCSP and the CD block, with a thin access layer over a bus and the SDK's console over that"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The `fake` module: a bus for tests, which needs the standard library.
+fake = []
+
+[dependencies]
+ra-asm-sdk = { path = "../ra-asm-sdk" }

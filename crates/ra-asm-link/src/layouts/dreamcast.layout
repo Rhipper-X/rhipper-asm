@@ -1,0 +1,44 @@
+# The Dreamcast: a little-endian SH-4 program in the cached view of its 16 MB of RAM. The boot
+# code loads the program to 0x8c010000 and jumps there, so the section with the entry comes
+# first. A C compiler for this processor puts an underscore before every name, so a name here
+# with three is one a C source sees with two.
+name dreamcast
+machine sh little
+entry _start
+region ram 0x8c010000 0x00ff0000
+define ___ram_end 0x8d000000
+
+discard .gnu.attributes .note.*
+
+output .text ram align 16
+    symbol ___text_start start
+    keep .start .start.*
+    in .text .text.*
+    symbol ___text_end end
+
+output .rodata ram align 4
+    in .rodata .rodata.*
+
+output .eh_frame ram align 4
+    in .eh_frame .eh_frame.*
+
+output .ctors ram align 4
+    symbol ___ctors_start start
+    keep .ctors .ctors.* .init_array .init_array.*
+    symbol ___ctors_end end
+
+output .dtors ram align 4
+    symbol ___dtors_start start
+    keep .dtors .dtors.* .fini_array .fini_array.*
+    symbol ___dtors_end end
+
+output .data ram align 4
+    symbol ___data_start start
+    in .data .data.*
+    symbol ___data_end end
+
+output .bss ram align 32
+    symbol ___bss_start start
+    in .bss .bss.* COMMON
+    symbol ___bss_end end
+    symbol _end end

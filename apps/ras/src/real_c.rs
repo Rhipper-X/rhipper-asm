@@ -50,15 +50,20 @@ fn register_name(register: u8) -> std::borrow::Cow<'static, str> {
 pub(crate) struct Abi {
     registers: u8,
     home: i32,
+    /// How wide a place on the stack is: a register's own width. Where that is eight bytes a word
+    /// is in the four of them the processor has last.
+    word: i32,
     /// The processor is the Allegrex, whose own instructions the header has words for.
     allegrex: bool,
 }
 
 /// The `PlayStation`'s, where the room is as large as what the registers take.
-pub(crate) const O32: Abi = Abi { registers: 4, home: 16, allegrex: false };
+pub(crate) const O32: Abi = Abi { registers: 4, home: 16, word: 4, allegrex: false };
 /// The `PlayStation Portable`'s. A function that takes any number of arguments puts those of the
 /// registers right below the stack's itself.
-pub(crate) const EABI: Abi = Abi { registers: 8, home: 0, allegrex: true };
+pub(crate) const EABI: Abi = Abi { registers: 8, home: 0, word: 4, allegrex: true };
+/// The Nintendo 64's, as its open compiler has it: the `PlayStation`'s with registers of 64 bits.
+pub(crate) const O64: Abi = Abi { registers: 4, home: 32, word: 8, allegrex: false };
 
 impl Abi {
     /// Whether what a variable holds at a function's entry is an argument.
@@ -74,18 +79,28 @@ impl Abi {
     fn number(self, var: Var) -> usize {
         match var {
             Var::Register(r) => usize::from(r - A0),
-            Var::Slot(at) => usize::from(self.registers) + ((at - self.home) / 4) as usize,
+            Var::Slot(at) => usize::from(self.registers) + ((at - self.home) / self.word) as usize,
         }
     }
 
     /// Where the first register's argument is when all are beside each other, from the stack
     /// pointer of the entry.
     fn first(self) -> i32 {
-        self.home - 4 * i32::from(self.registers)
+        self.home - self.word * i32::from(self.registers)
     }
 
     fn place(self, register: u8) -> i32 {
-        self.first() + 4 * i32::from(register - A0)
+        self.first() + self.word * i32::from(register - A0) + self.low()
+    }
+
+    /// Where in a place on the stack its word is.
+    fn low(self) -> i32 {
+        self.word - 4
+    }
+
+    /// The registers have 64 bits.
+    fn wide(self) -> bool {
+        self.word == 8
     }
 }
 
@@ -595,6 +610,11 @@ impl Builder<'_> {
             Place::System(n) => Ok(Value::Local(self.intrinsic(block, "MFC0", &[Operand::Int(n.into())], hint))),
             Place::Geometry(n @ 32..) => Ok(Value::Local(self.intrinsic(block, "CFC2", &[Operand::Int((n - 32).into())], hint))),
             Place::Geometry(n) => Ok(Value::Local(self.intrinsic(block, "MFC2", &[Operand::Int(n.into())], hint))),
+            // A register's 64 bits on the stack are the word in their second half.
+            Place::Memory(Value::Stack(at)) if self.abi.wide() && *ty == Type::I64 => {
+                self.load(block, &Type::I32, Place::Memory(Value::Stack(at + 4)), hint)
+            }
+            Place::Memory(_) if self.abi.wide() && *ty == Type::I64 => Err("a load of 64 bits".to_owned()),
             Place::Memory(Value::Stack(at)) => {
                 if *ty == Type::I32 && self.slot(at) {
                     return Ok(self.read(block, Var::Slot(at)));
@@ -670,6 +690,9 @@ impl Builder<'_> {
                 self.order_of(block, "SET_GP", &[value]);
                 Ok(())
             }
+            // The program's start gives `gp` its value for good, which C of it would leave out: the
+            // value is the one the register is known to have, so the write looks like none.
+            Place::Register(28) if self.abi.wide() => Err("it sets gp".to_owned()),
             Place::Register(r) => {
                 let value = self.value(value)?;
                 if let (SP, Value::Stack(at), true) = (r, value, self.abi.allegrex)
@@ -685,6 +708,7 @@ impl Builder<'_> {
                 }
                 Ok(())
             }
+            Place::Gp if self.abi.wide() => Err("it sets gp".to_owned()),
             Place::Gp => {
                 // Given back as it was.
                 if self.value(value)? == Value::Entry(Var::Register(28)) { Ok(()) } else { Err("it sets gp".to_owned()) }
@@ -702,6 +726,19 @@ impl Builder<'_> {
                 self.order_of(block, name, &[Operand::Int(n.into()), value]);
                 Ok(())
             }
+            Place::Memory(Value::Stack(at)) if self.abi.wide() && *ty == Type::I64 => {
+                if self.is_wide(value) {
+                    return Err("a store of 64 bits".to_owned());
+                }
+                // The half before the word is its sign, which nothing reads by itself.
+                let kept = matches!(self.value(value)?, Value::Entry(Var::Register(r)) if saved(r));
+                if kept && at < 0 && self.facts.saves.insert(at) {
+                    self.facts.memory.remove(&at);
+                    self.changed = true;
+                }
+                self.store(block, &Type::I32, value, Place::Memory(Value::Stack(at + 4)))
+            }
+            Place::Memory(_) if self.abi.wide() && *ty == Type::I64 => Err("a store of 64 bits".to_owned()),
             Place::Memory(Value::Stack(at)) => {
                 let value = self.value(value)?;
                 if *ty == Type::I32
@@ -1306,7 +1343,7 @@ impl Builder<'_> {
             let value = if n < registers {
                 self.read(block, Var::Register(A0 + n as u8))
             } else {
-                let at = sp + self.abi.home + 4 * (n - registers) as i32;
+                let at = sp + self.abi.home + self.abi.word * (n - registers) as i32 + self.abi.low();
                 if at < 0 && !self.slot(at) {
                     if known.is_none() && !whole {
                         break;
@@ -2026,7 +2063,10 @@ fn once(
     }
     // A function that takes the address of an argument and has put all the registers' from there
     // on beside each other goes through them.
-    if abi != O32 && b.facts.variadic.is_none() && (b.facts.escaped.is_some() || b.facts.arguments.is_some()) {
+    if abi.wide() && b.facts.arguments.is_some() {
+        return Err("it takes the address of an argument".to_owned());
+    }
+    if abi == EABI && b.facts.variadic.is_none() && (b.facts.escaped.is_some() || b.facts.arguments.is_some()) {
         let homed = &b.facts.homed;
         let run = (1..=i32::from(abi.registers)).take_while(|n| homed.contains(&(abi.home - 4 * n))).count() as i32;
         if run > 0 && run < i32::from(abi.registers) {
@@ -2645,6 +2685,15 @@ fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) ->
 /// The functions `module` has at the addresses `ours`, each as a function of C or with why it is
 /// kept as it is. `twice` are those a call of which comes back twice; `gp` is what the program's
 /// start gives that register for good, when it does.
+/// Whether a function has an instruction the lift of the VR4300 leaves out, as the port's machine has
+/// nothing for it to do: `cache`, the TLB's and `eret`. C of the function would lose it.
+fn silent(f: &Function, words: Words) -> bool {
+    // Nothing in the function has the address of such an instruction, so all its extent is read.
+    let ours: BTreeSet<u64> = f.blocks.iter().flat_map(|b| b.instrs.iter().filter_map(|i| i.address).chain(b.address)).collect();
+    let (Some(&first), Some(&last)) = (ours.first(), ours.last()) else { return false };
+    (first..=last + 8).step_by(4).map_while(words).any(|w| w >> 26 == 47 || w >> 25 == 0x21)
+}
+
 pub(crate) fn functions(
     bios: &crate::kernel_c::Bios,
     module: &Module,
@@ -2683,6 +2732,9 @@ pub(crate) fn functions(
         let entry = signatures.get_mut(&f.name).expect("every function has a signature");
         if entry.kept.is_none() && jumps_inside(f, words) {
             entry.kept = Some("it computes a jump into itself".to_owned());
+        }
+        if entry.kept.is_none() && abi == O64 && silent(f, words) {
+            entry.kept = Some("it works on the caches or the TLB".to_owned());
         }
     }
     // What each function came to the last time, and the functions it asked about: it comes to the
@@ -2819,6 +2871,7 @@ pub(crate) fn functions(
 /// What the sources are written with.
 pub(crate) const HEADER: &str = include_str!("real.h");
 const PSP_HEADER: &str = include_str!("psp.h");
+const N64_HEADER: &str = include_str!("n64.h");
 
 /// The files of the C of a PSP module, loaded with its own words. `takes` says how many arguments
 /// the functions of other modules take, by name, as far as it is known.
@@ -2858,14 +2911,25 @@ pub(crate) fn module_arguments(
 /// for the console's own compiler. `entries` are functions a run found that nothing names.
 pub(crate) fn decompile(image: &ra_asm_pe::Image, out: &std::path::Path, entries: &[u64]) -> anyhow::Result<()> {
     use anyhow::Context as _;
-    let bios = if image.psx.is_some() { crate::kernel_c::Bios::of_program(image) } else { crate::kernel_c::Bios::of(image)? };
+    let program = image.psx.is_some() || image.n64.is_some();
+    let bios = if program { crate::kernel_c::Bios::of_program(image) } else { crate::kernel_c::Bios::of(image)? };
     let options = ra_asm_lift::LiftOptions { standalone: false, x87: ra_asm_lift::X87Unit::Double };
-    let mut whole = ra_asm_lift::Whole::lift_rom_with(image, entries, &[], options, ra_asm_lift::RaiseLevel::Machine)?;
+    // Each function the cartridge's ELF names is one of its own, though only a jump reaches it.
+    let named = image.symbols.iter().filter(|s| image.n64.is_some() && s.va % 4 == 0 && image.is_code(s.va)).map(|s| s.va);
+    let entries: Vec<u64> = entries.iter().copied().chain(named).collect();
+    let mut whole = ra_asm_lift::Whole::lift_rom_with(image, &entries, &[], options, ra_asm_lift::RaiseLevel::Machine)?;
+    if image.big_endian() {
+        crate::kernel_c::in_its_order(&mut whole.lifted.module, |at| bios.source(at).is_some());
+    }
     crate::kernel_c::plain(&mut whole.lifted.module, |at| bios.source(at).is_some());
     std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
     // The program itself, which a disc has among its files: the C is put back into a copy of it.
     if image.psx.is_some() {
         std::fs::write(out.join("program.exe"), image.file()).with_context(|| format!("cannot write into {}", out.display()))?;
+    }
+    if image.n64.is_some() {
+        let mark = out.join(crate::n64_c::MARK);
+        std::fs::write(&mark, "n64\n").with_context(|| format!("cannot write {}", mark.display()))?;
     }
     for (name, text) in sources(&whole.lifted.module, &bios) {
         let path = out.join(name);
@@ -2996,7 +3060,11 @@ pub(crate) fn sources(module: &Module, bios: &crate::kernel_c::Bios) -> Vec<(Str
         let returns = u8::from(signature.returns || signature.kept.is_some() && !signature.known);
         list.push_str(&format!("{at:#010x} {size} {} {params} {returns}{kept}\n", names[at]));
     }
-    let header = if bios.abi == EABI { PSP_HEADER } else { HEADER };
+    let header = match bios.abi {
+        EABI => PSP_HEADER,
+        O64 => N64_HEADER,
+        _ => HEADER,
+    };
     let mut out =
         vec![(bios.header().to_owned(), header.replace("/* prototypes */", prototypes.trim_end())), ("functions.txt".to_owned(), list)];
     out.extend(parts.into_iter().map(|(name, text)| (name.to_owned(), text)));
