@@ -1933,7 +1933,7 @@ mod tests {
     fn what_a_function_keeps_below_its_stack_pointer_is_in_its_own_buffer() {
         // stdu r1, -112(r1); std r31, 104(r1); addi r1, r1, 112; blr
         let (read, text) = function(&[0xf821_ff91, 0xfbe1_0068, 0x3821_0070, 0x4e80_0020]).expect("a function of C");
-        assert_eq!(read.takes, Takes::default());
+        assert_eq!(read.takes, Takes { whole: 1, ..Takes::default() }, "what it gives back in r3 is what it took there");
         assert!(text.contains("FRAME(144);"), "{text}");
         assert!(text.contains("U64(sp - 8) = r31;"), "{text}");
         assert!(text.contains("r1 = sp;"), "{text}");
@@ -1941,14 +1941,14 @@ mod tests {
 
     #[test]
     fn a_jump_through_the_table_after_it_is_a_switch() {
-        // lwzx r0, r9, r11; extsw r0, r0; add r0, r0, r11; mtctr r0; bctr; the table of two
+        // lwzx r0, r9, r10; extsw r0, r0; add r0, r0, r10; mtctr r0; bctr; the table of two
         // places; li r3, 1; blr.
-        let words = [0x7c09_582e, 0x7c00_07b4, 0x7c00_5a14, 0x7c09_03a6, 0x4e80_0420, 8, 12, 0x3860_0001, 0x4e80_0020];
+        let words = [0x7c09_502e, 0x7c00_07b4, 0x7c00_5214, 0x7c09_03a6, 0x4e80_0420, 8, 12, 0x3860_0001, 0x4e80_0020];
         let (read, text) = function(&words).expect("a function of C");
         assert!(matches!(&read.steps[4], Some((_, Flow::Switch(9, places), _)) if places == &[0x101c, 0x1020]));
         assert!(text.contains("switch (r9) {"), "{text}");
         assert!(text.contains("case 0: goto L_0000101c;") && text.contains("case 4: goto L_00001020;"), "{text}");
-        assert_eq!(read.takes.whole, 7, "the index and the table are read before they are written");
+        assert_eq!(read.takes.whole, 8, "the index and the table are read before they are written");
     }
 
     #[test]
@@ -1959,5 +1959,35 @@ mod tests {
         // A call of what is no function is not written either: b 0x3000.
         let why = function(&[0x4800_2000]).err().expect("a function that stays");
         assert!(why.starts_with("a call of what is no function"), "{why}");
+    }
+
+    #[test]
+    fn code_that_takes_back_what_it_did_not_put_away_is_a_piece_of_a_function() {
+        // ld r31, -8(r1); blr
+        let why = function(&[0xebe1_fff8, 0x4e80_0020]).err().expect("a piece");
+        assert_eq!(why, "a piece of a function: it takes r31 back from a frame it did not put it in");
+        // mr r3, r30; blr
+        let why = function(&[0x7fc3_f378, 0x4e80_0020]).err().expect("a piece");
+        assert_eq!(why, "a piece of a function: it reads r30, which it did not set");
+        // The same after it put them away is a function: std r31, -8(r1); ld r31, -8(r1); blr.
+        function(&[0xfbe1_fff8, 0xebe1_fff8, 0x4e80_0020]).expect("a function of C");
+    }
+
+    #[test]
+    fn a_jump_through_a_table_of_no_known_shape_is_kept() {
+        // mtctr r9; bctr: no table after it, and no descriptor's table of contents before it.
+        let why = function(&[0x7d29_03a6, 0x4e80_0420]).err().expect("a function that stays");
+        assert_eq!(why, "a jump through a table");
+    }
+
+    #[test]
+    fn a_call_with_arguments_in_memory_is_made_in_a_frame_with_them() {
+        // stdu r1, -144(r1); mflr r0; std r0, 160(r1); std r3, 112(r1); bl 0x2000; ld r0, 160(r1);
+        // mtlr r0; addi r1, r1, 144; blr
+        let words = [0xf821_ff71, 0x7c08_02a6, 0xf801_00a0, 0xf861_0070, 0x4800_0ff1, 0xe801_00a0, 0x7c08_03a6, 0x3821_0090, 0x4e80_0020];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(text.contains("U64(sp - 32) = r3;"), "{text}");
+        assert!(text.contains("r3 = CALLS(F_00002000, 128, 1, sp - 32, r3, r4, r5, r6, r7, r8, r9, r10, f1, "), "{text}");
+        assert!(text.contains("U64(link + 16) = r0;"), "{text}");
     }
 }
