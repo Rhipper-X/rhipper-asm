@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
-use ra_asm_format::elf::{LowHalf, Segment, psp, reloc};
+use ra_asm_format::elf::{LowHalf, PspVariable, Segment, psp, reloc};
 use ra_asm_pe::Image;
 
 /// Where a module is loaded for its C, and how far apart the two times are: once as a program's and
@@ -20,8 +20,28 @@ use ra_asm_pe::Image;
 const BASE: u64 = 0x0881_0000;
 const APART: u64 = 0x8010_0000;
 
-/// The type of a section that has no bytes in the file.
+/// Where the variables a module has of others are for its C, one every [`VARIABLE_STEP`], and how far
+/// apart the two times: by another number than the module, so one is not taken for the other.
+const VARIABLES: u32 = 0x4000_0000;
+const VARIABLE_STEP: u32 = 0x0040_0000;
+const VARIABLES_APART: u32 = 0x0230_0000;
+
+/// The most variables of others a module's C names.
+const MOST_VARIABLES: u32 = 128;
+
+/// The type of a section that has no bytes in the file, and of one that has.
 const SHT_NOBITS: u32 = 8;
+const SHT_PROGBITS: u32 = 1;
+
+/// The flag of a section that is in memory when the program runs.
+const SHF_ALLOC: u32 = 2;
+
+/// The most upper halves of a variable's address that a list has before the lower one that completes
+/// them: as many as the longest run in a firmware's own lists.
+const MOST_UPPER: usize = 7;
+
+/// As far as a module is aligned where it is loaded, and so the most anything in it can be.
+const MOST_ALIGNED: u32 = 256;
 
 /// The most stack a thread is started with that may be too little for its C.
 const SMALL_STACK: u64 = 0x800;
@@ -47,7 +67,21 @@ const ADDRESSES: &str = "
 /* What is at an address of the module, wherever it is loaded. */
 extern u8 ra_module[] __attribute__((aligned(16)));
 #define AT(offset) ((u32)&ra_module[offset])
+/* What is at a variable of another module, or that far from it. */
+#define OF(variable, offset) ((u32)&variable[offset])
 ";
+
+/// The name the C has for a variable of another module's.
+fn variable_name(v: &PspVariable) -> String {
+    let library: String = v.library.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("V_{library}_{:08X}", v.nid)
+}
+
+/// What stands for the `n`th variable of another module's in the C of one at `base`.
+fn variable_at(base: u64, n: u32) -> u32 {
+    let apart = if base == BASE { 0 } else { VARIABLES_APART };
+    VARIABLES + VARIABLE_STEP * n + apart
+}
 
 /// Whether `ras decompile` has a module of this console at `path`, or a folder of them.
 pub(crate) fn is(path: &Path) -> bool {
@@ -141,6 +175,17 @@ pub(crate) fn decompile(path: &Path, out: &Path) -> Result<()> {
 fn loaded(file: &[u8], base: u64) -> Result<Image> {
     let mut image = Image::psp_module(file.to_vec(), base)?;
     image.own_words = true;
+    // The variables of other modules are somewhere, or the code would name nothing but how far from
+    // them. One that cannot be put there is not named, and what names it stays as it is.
+    let uses: Vec<Vec<(u32, u64)>> = image
+        .elf
+        .as_ref()
+        .and_then(|elf| elf.prx.as_ref())
+        .map(|prx| prx.variables.iter().map(|v| v.uses.clone()).collect())
+        .unwrap_or_default();
+    for (n, uses) in uses.iter().enumerate().take(MOST_VARIABLES as usize) {
+        let _ = ra_asm_pe::psp_firmware::bind_variable(&mut image, uses, variable_at(base, n as u32));
+    }
     Ok(image)
 }
 
@@ -225,12 +270,19 @@ fn sources(file: &[u8], takes: &Takes) -> Result<Vec<(&'static str, String)>> {
     let (first, second) = (functions(&of(&a, "program.c"), BASE), functions(&of(&b, "program.c"), BASE + APART));
     let mut c = "#include \"module.h\"\n".to_owned();
     let mut unlike = HashSet::new();
+    let module = Image::psp_module(file.to_vec(), 0)?;
+    let variables: Vec<String> = module
+        .elf
+        .as_ref()
+        .and_then(|elf| elf.prx.as_ref())
+        .map(|prx| prx.variables.iter().map(variable_name).collect())
+        .unwrap_or_default();
     let decrypts = ra_asm_platform::psp::plain::decrypting_routine(file).map(u64::from);
     for (at, text) in &first {
         if decrypts == Some(*at) {
             continue;
         }
-        match second.get(at).and_then(|other| symbolic(text, other, size)) {
+        match second.get(at).and_then(|other| symbolic(text, other, size)).and_then(|text| named(&text, &variables)) {
             Some(text) => write!(c, "\n/* {at:#010x} */\n{}\n", roomier(text.trim()))?,
             None => {
                 unlike.insert(*at);
@@ -253,8 +305,26 @@ fn sources(file: &[u8], takes: &Takes) -> Result<Vec<(&'static str, String)>> {
     let mut header = of(&a, "program.h");
     let place = header.rfind("/* What is at an address").unwrap_or(header.len());
     let end = header[place..].find("#define RA_UNUSED").map_or(header.len(), |n| place + n);
-    header.insert_str(end, &format!("{}\n", ADDRESSES.trim_start()));
+    let mut addresses = ADDRESSES.trim_start().to_owned();
+    let mut declared = HashSet::new();
+    for name in variables.iter().filter(|name| declared.insert(name.as_str())) {
+        writeln!(addresses, "extern u8 {name}[];")?;
+    }
+    header.insert_str(end, &format!("{addresses}\n"));
     Ok(vec![("module.h", header), ("module.c", c), ("functions.txt", list)])
+}
+
+/// A function's C with the variables of other modules by their names, not their numbers, or nothing
+/// where it has a number of none.
+fn named(text: &str, variables: &[String]) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for token in tokens(text) {
+        match token.strip_prefix("ra_variable_") {
+            Some(n) => out.push_str(variables.get(n.parse::<usize>().ok()?)?),
+            None => out.push_str(token),
+        }
+    }
+    Some(out)
 }
 
 /// The number a word of C is.
@@ -424,6 +494,19 @@ fn address(x: u32, y: u32, size: u64) -> Option<String> {
     // The global pointer may lie past the end, by as much as an instruction reaches back.
     let inside = |at: u32| (BASE..=BASE + size + 0x8000).contains(&u64::from(at)).then(|| format!("AT({:#x})", u64::from(at) - BASE));
     let apart = APART as u32;
+    // A variable of another module's, which the text names by its number for now.
+    let variable = |at: u32| {
+        let n = at.wrapping_add(0x8000).checked_sub(VARIABLES)? / VARIABLE_STEP;
+        let offset = at.wrapping_sub(VARIABLES + VARIABLE_STEP * n).cast_signed();
+        let sign = if offset < 0 { "-" } else { "" };
+        (n < MOST_VARIABLES).then(|| format!("OF(ra_variable_{n}, {sign}{:#x})", offset.unsigned_abs()))
+    };
+    if y.wrapping_sub(x) == VARIABLES_APART {
+        return variable(x);
+    }
+    if x.wrapping_sub(y) == VARIABLES_APART {
+        return variable(x.wrapping_neg()).map(|at| format!("(0u - {at})"));
+    }
     if y.wrapping_sub(x) == apart {
         return inside(x);
     }
@@ -646,6 +729,19 @@ struct Object {
     names: HashMap<String, Vec<Named>>,
     /// Functions that need what no module can be given, and what it is.
     lost: HashMap<String, String>,
+    /// What it has that is no code, by its section's name: constants, texts, variables.
+    data: BTreeMap<String, Data>,
+}
+
+/// A section of an object file that is no code.
+#[derive(Default)]
+struct Data {
+    bytes: Vec<u8>,
+    align: u32,
+    /// The addresses in it.
+    names: Vec<Named>,
+    /// Why no module can be given it.
+    lost: Option<String>,
 }
 
 impl Object {
@@ -675,12 +771,28 @@ impl Object {
             if let Some(name) = title.strip_prefix(".text.") {
                 let code = file.get(s[4] as usize..(s[4] + s[5]) as usize).context("code past the end")?;
                 out.code.insert(name.to_owned(), code.to_vec());
+            } else if s[2] & SHF_ALLOC != 0 && matches!(s[1], SHT_PROGBITS | SHT_NOBITS) && s[5] != 0 && title != ".text" {
+                // Memory that starts as nought has no bytes in the file.
+                let bytes = match s[1] {
+                    SHT_NOBITS => vec![0; s[5] as usize],
+                    _ => file.get(s[4] as usize..(s[4] + s[5]) as usize).context("data past the end")?.to_vec(),
+                };
+                let lost = (s[8] > MOST_ALIGNED).then(|| format!("{title} is aligned to {}", s[8]));
+                out.data.insert(title.clone(), Data { bytes, align: s[8].max(4), names: Vec::new(), lost });
             }
         }
         for s in sections.iter().filter(|s| s[1] == 9) {
-            let Some(of) = titles.get(s[7] as usize).and_then(|title| title.strip_prefix(".text.")) else { continue };
-            let code = &out.code[of];
+            let Some(title) = titles.get(s[7] as usize) else { continue };
+            let function = title.strip_prefix(".text.").filter(|of| out.code.contains_key(*of));
+            let bytes = match function {
+                Some(of) => &out.code[of],
+                None => match out.data.get(title) {
+                    Some(data) => &data.bytes,
+                    None => continue,
+                },
+            };
             let mut names = Vec::new();
+            let mut lost = None;
             for at in (s[4]..s[4] + s[5]).step_by(8) {
                 let (at, info) = (word(file, at as usize)?, word(file, at as usize + 4)?);
                 let (symbol, value, section, kind) = symbols.get(info as usize >> 8).context("a name that is not there")?;
@@ -688,25 +800,31 @@ impl Object {
                 // A name of the object's own: in the function, or in a part that is no function.
                 let local = *section != 0 && *section < 0xff00 && (*kind == 3 || !out.code.contains_key(&symbol));
                 if local {
-                    match titles[*section as usize].strip_prefix(".text.") {
+                    let of = titles.get(*section as usize).context("a name in no section")?;
+                    match of.strip_prefix(".text.") {
                         Some(name) => name.clone_into(&mut symbol),
+                        None if out.data.contains_key(of) => of.clone_into(&mut symbol),
                         None => {
-                            out.lost.insert(of.to_owned(), format!("it wants {}", titles[*section as usize]));
+                            lost = Some(format!("it wants {of}"));
                             continue;
                         }
                     }
                 }
                 let value = if local { *value } else { 0 };
-                let has = word(code, at as usize)?;
+                let has = word(bytes, at as usize)?;
                 let more = match info & 0xff {
                     reloc::MIPS_32 => has,
+                    // Of a branch over nothing, or a mark for the linker.
+                    0 | 37 => continue,
+                    kind if function.is_none() => {
+                        lost = Some(format!("{title} has a relocation of kind {kind}"));
+                        continue;
+                    }
                     reloc::MIPS_26 => (has & 0x3ff_ffff) << 2,
                     reloc::MIPS_HI16 => has << 16,
                     reloc::MIPS_LO16 => low(has),
-                    // Of a branch over nothing, or a mark for the linker.
-                    0 | 37 => continue,
                     kind => {
-                        out.lost.insert(of.to_owned(), format!("a relocation of kind {kind}"));
+                        lost = Some(format!("a relocation of kind {kind}"));
                         continue;
                     }
                 };
@@ -720,15 +838,81 @@ impl Object {
                 let lower = names[n + 1..].iter().find(|other| other.kind == reloc::MIPS_LO16 && other.symbol == names[n].symbol);
                 match lower {
                     Some(lower) => names[n].more = names[n].more.wrapping_add(lower.more),
-                    None => {
-                        out.lost.insert(of.to_owned(), format!("half of the address of {}", names[n].symbol));
+                    None => lost = Some(format!("half of the address of {}", names[n].symbol)),
+                }
+            }
+            match function {
+                Some(of) => {
+                    out.names.entry(of.to_owned()).or_default().append(&mut names);
+                    if let Some(lost) = lost {
+                        out.lost.insert(of.to_owned(), lost);
+                    }
+                }
+                None => {
+                    if let Some(data) = out.data.get_mut(title) {
+                        data.names.append(&mut names);
+                        data.lost = data.lost.take().or(lost);
                     }
                 }
             }
-            out.names.entry(of.to_owned()).or_default().append(&mut names);
         }
         Ok(out)
     }
+}
+
+/// The halves of a variable's address, each with its kind and what it has with it, as a loader
+/// reads them: an upper one is completed by the next lower one, so each is before one that has as
+/// much with it, and no more of them before one than [`MOST_UPPER`]. Nothing where that cannot be.
+fn in_order<T: Copy>(halves: &[(u32, u16, T)]) -> Option<Vec<(u32, T)>> {
+    let mut with: Vec<u16> = Vec::new();
+    for &(_, value, _) in halves {
+        if !with.contains(&value) {
+            with.push(value);
+        }
+    }
+    let mut out = Vec::with_capacity(halves.len());
+    for value in with {
+        let of = |kind: u32| halves.iter().filter(move |half| half.0 == kind && half.1 == value).map(|half| (half.0, half.2));
+        let (upper, lower): (Vec<_>, Vec<_>) = (of(reloc::MIPS_HI16).collect(), of(reloc::MIPS_LO16).collect());
+        if upper.len() + lower.len() != halves.iter().filter(|half| half.1 == value).count() {
+            return None;
+        }
+        let mut next = 0;
+        for (n, half) in lower.iter().enumerate() {
+            let share = (upper.len() - next).div_ceil(lower.len() - n);
+            if share > MOST_UPPER {
+                return None;
+            }
+            out.extend(&upper[next..next + share]);
+            out.push(*half);
+            next += share;
+        }
+        if next != upper.len() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A place that names a variable of another module's: where it was, or the function of C it is in
+/// now and how far into it.
+#[derive(Clone, Copy)]
+enum Place {
+    Kept(u32),
+    New(usize, u32),
+}
+
+/// The list of the places that name a variable of another module's, to be written anew.
+struct List {
+    /// Where it was, how many words it had there with the nought that ends it, and the word that
+    /// has its address.
+    old: u32,
+    room: u32,
+    entry: u32,
+    /// The places, each with its kind.
+    uses: Vec<(u32, Place)>,
+    /// Where it is now, when it is longer than it was.
+    moved: Option<u32>,
 }
 
 /// A module with its functions of C in it.
@@ -900,14 +1084,150 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
     // Which functions can go: not those of which something else is still needed.
     let mut stay: BTreeMap<String, String> = made.lost.iter().map(|(name, why)| (name.clone(), why.clone())).collect();
     let titles: HashMap<&str, usize> = known.iter().enumerate().map(|(n, f)| (f.name.as_str(), n)).collect();
-    for name in made.code.keys() {
-        let wants = made.names.get(name).into_iter().flatten().find(|r| r.symbol != "ra_module" && !titles.contains_key(r.symbol.as_str()));
-        if let Some(r) = wants {
-            stay.entry(name.clone()).or_insert_with(|| format!("it wants {}", r.symbol));
+    // The variables of other modules, by the names the C has for them: two of one name are the first.
+    let variables: HashMap<String, usize> = prx.variables.iter().enumerate().rev().map(|(n, v)| (variable_name(v), n)).collect();
+    // Why a part of the object that is no code cannot be in the module: what it names is not there.
+    let mut bad: HashMap<&str, String> = HashMap::new();
+    loop {
+        let before = bad.len();
+        for (title, data) in &made.data {
+            if bad.contains_key(title.as_str()) {
+                continue;
+            }
+            let wants = |r: &Named| {
+                let symbol = r.symbol.as_str();
+                match bad.get(symbol) {
+                    Some(why) => Some(why.clone()),
+                    None if symbol == "ra_module" || titles.contains_key(symbol) || made.data.contains_key(symbol) => None,
+                    None => Some(format!("it wants {symbol}")),
+                }
+            };
+            if let Some(why) = data.lost.clone().or_else(|| data.names.iter().find_map(wants)) {
+                bad.insert(title, why);
+            }
+        }
+        if bad.len() == before {
+            break;
         }
     }
+    for name in made.code.keys() {
+        let wants = made.names.get(name).into_iter().flatten().find_map(|r| {
+            let symbol = r.symbol.as_str();
+            if symbol == "ra_module" || titles.contains_key(symbol) {
+                return None;
+            }
+            if variables.contains_key(symbol) {
+                // A loader adds a variable's address to the two halves of one, which have how far from
+                // it: no more than a lower half holds, as the original's have.
+                let near = match r.kind {
+                    reloc::MIPS_HI16 => r.more.wrapping_add(0x8000) < 0x1_0000,
+                    kind => kind == reloc::MIPS_LO16,
+                };
+                return (!near).then(|| format!("it names {symbol} as no loader gives it"));
+            }
+            match bad.get(symbol) {
+                Some(why) => Some(why.clone()),
+                None if made.data.contains_key(symbol) => None,
+                None => Some(format!("it wants {symbol}")),
+            }
+        });
+        if let Some(why) = wants {
+            stay.entry(name.clone()).or_insert(why);
+        }
+    }
+    // The words of the lists of the places that name a variable: each names one, and is written anew
+    // when that place is gone.
+    let mut listed: HashSet<u32> = HashSet::new();
+    for variable in &prx.variables {
+        let first = variables[&variable_name(variable)];
+        listed.extend((0..variable.uses.len() as u32).map(|n| variable.list as u32 + 4 * n));
+        for &(_, place) in &variable.uses {
+            let Some(of) = inside(place as u32) else { continue };
+            let name = &known[of].name;
+            // The C of a function that named a variable names it too, or it was made of a number.
+            if made.code.contains_key(name)
+                && !made.names.get(name).into_iter().flatten().any(|r| variables.get(r.symbol.as_str()) == Some(&first))
+            {
+                stay.entry(name.clone()).or_insert_with(|| format!("its C does not name the variable at {place:#x}"));
+            }
+        }
+    }
+    // The lists that are others when the functions of `ours` are C, or the variable whose list no
+    // loader could read then.
+    let planned = |raw: &[u8], ours: &BTreeSet<usize>| -> Result<Result<Vec<List>, usize>> {
+        let gone = |at: u64| inside(at as u32).is_some_and(|n| ours.contains(&n));
+        let mut fresh: BTreeMap<usize, Vec<(u32, u16, Place)>> = BTreeMap::new();
+        for &n in ours {
+            for r in made.names.get(&known[n].name).into_iter().flatten() {
+                if let Some(&v) = variables.get(r.symbol.as_str()) {
+                    fresh.entry(v).or_default().push((r.kind, r.more as u16, Place::New(n, r.at)));
+                }
+            }
+        }
+        let mut lists = Vec::new();
+        for (v, variable) in prx.variables.iter().enumerate() {
+            let new = fresh.remove(&v).unwrap_or_default();
+            if new.is_empty() && !variable.uses.iter().any(|&(_, place)| gone(place)) {
+                continue;
+            }
+            // What each half has with it: an upper one is completed by the next lower one of the list.
+            let mut halves = Vec::new();
+            for (n, &(kind, place)) in variable.uses.iter().enumerate() {
+                let lower = match kind {
+                    reloc::MIPS_LO16 => Some(place),
+                    reloc::MIPS_HI16 => variable.uses[n..].iter().find(|(kind, _)| *kind == reloc::MIPS_LO16).map(|&(_, place)| place),
+                    _ => None,
+                };
+                let Some(lower) = lower else { return Ok(Err(v)) };
+                if !gone(place) {
+                    halves.push((kind, word(raw, lower as usize)? as u16, Place::Kept(place as u32)));
+                }
+            }
+            halves.extend(new);
+            let Some(uses) = in_order(&halves) else { return Ok(Err(v)) };
+            let room = variable.uses.len() as u32 + 1;
+            lists.push(List { old: variable.list as u32, room, entry: variable.entry as u32, uses, moved: None });
+        }
+        Ok(Ok(lists))
+    };
     let mut ours: BTreeSet<usize> =
         known.iter().enumerate().filter(|(_, f)| made.code.contains_key(&f.name) && f.size >= 8).map(|(n, _)| n).collect();
+    // The branches, those on the FPU's and the VFPU's flags among them, and where one goes.
+    let branch = |w: u32| matches!(w >> 26, 1 | 4..=7 | 20..=23) || matches!(w >> 26, 17 | 18) && w >> 21 & 31 == 8;
+    let goes = |at: u32, w: u32| at.wrapping_add(4).wrapping_add(low(w) << 2);
+    // What is between the functions around a place that is in none, and the one before.
+    let between = |at: u32| {
+        let next = known.partition_point(|f| f.at <= at);
+        let before = next.checked_sub(1);
+        (before.map_or(0, |n| known[n].at + known[n].size), known.get(next).map_or(raw.len() as u32, |f| f.at), before)
+    };
+    // Every word that is in no function and may be a branch to what is in none either.
+    let mut strays: Vec<(u32, u32)> = Vec::new();
+    for at in (0..raw.len().saturating_sub(3) as u32).step_by(4) {
+        let w = word(&raw, at as usize)?;
+        if branch(w) && inside(goes(at, w)).is_none() {
+            strays.push((at, goes(at, w)));
+        }
+    }
+    let entry = word(file, 24)?;
+    // Whether the code at a place in no function can no more be come to when the functions of
+    // `ours` are gone: nothing that stays names it, branches to it or runs on into it. It may then
+    // name what was in one of them.
+    let dead = |at: u32, ours: &BTreeSet<usize>| {
+        let (from, to, before) = between(at);
+        let within = |at: u32| (from..to).contains(&at);
+        let stays = |at: u32| inside(at).is_none_or(|n| !ours.contains(&n));
+        let named = refs.iter().any(|r| within(r.target) && !within(r.at) && stays(r.at));
+        let come_to = strays.iter().any(|&(by, to)| within(to) && !within(by) && stays(by));
+        let run_into = before.is_some_and(|n| {
+            let f = &known[n];
+            let last = if f.size >= 8 { word(&raw, (f.at + f.size - 8) as usize).unwrap_or(1) } else { 1 };
+            let ends = f.import || last >> 26 == 2 || last >> 16 == 0x1000 || matches!(last & 0xfc00_003f, 8 | 0xc | 0xd);
+            f.at + f.size == from && !ours.contains(&n) && !ends
+        });
+        // A module may start anywhere, and what has no function before it may be one no list has.
+        !(named || come_to || run_into || within(entry) || before.is_none())
+    };
     loop {
         ours.retain(|&n| !stay.contains_key(&known[n].name));
         let gone = stay.len();
@@ -917,11 +1237,8 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
         for (n, f) in known.iter().enumerate().filter(|(n, _)| !ours.contains(n)) {
             for at in (f.at..f.at + f.size).step_by(4) {
                 let w = word(&raw, at as usize)?;
-                // The branches, those on the FPU's and the VFPU's flags among them.
-                let branch = matches!(w >> 26, 1 | 4..=7 | 20..=23) || matches!(w >> 26, 17 | 18) && w >> 21 & 31 == 8;
-                let to = at.wrapping_add(4).wrapping_add(low(w) << 2);
-                if branch
-                    && let Some(of) = inside(to)
+                if branch(w)
+                    && let Some(of) = inside(goes(at, w))
                     && ours.contains(&of)
                 {
                     stays(of, format!("{} goes on in it", f.name));
@@ -941,14 +1258,29 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
                 && ours.contains(&of)
                 && known[of].at != r.target
                 && inside(r.at).is_none_or(|by| !ours.contains(&by))
+                && !listed.contains(&r.at)
+                && !(r.kind == reloc::MIPS_26 && inside(r.at).is_none() && dead(r.at, &ours))
             {
                 stays(of, format!("{:#x} names what is in it", r.at));
+            }
+        }
+        if let Err(v) = planned(&raw, &ours)? {
+            let variable = &prx.variables[v];
+            for &n in &ours {
+                let named = variable.uses.iter().any(|&(_, place)| inside(place as u32) == Some(n));
+                let names = made.names.get(&known[n].name).into_iter().flatten().any(|r| variables.get(r.symbol.as_str()) == Some(&v));
+                if named || names {
+                    stays(n, format!("no list has the halves of the address of {} then", variable_name(variable)));
+                }
             }
         }
         if stay.len() == gone {
             break;
         }
     }
+    let planned = planned(&raw, &ours)?;
+    let mut lists =
+        planned.map_err(|v| anyhow::anyhow!("no list has the halves of the address of {}", variable_name(&prx.variables[v])))?;
 
     // Each stands where it was if it fits; else a jump there leads to where there is room.
     let gone = |at: u32| inside(at).is_some_and(|n| ours.contains(&n));
@@ -1004,8 +1336,36 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
         alone.push(key);
         front += 4;
     }
+    let first = front - 4 * alone.len() as u32;
+    for list in &mut lists {
+        let words = list.uses.len() as u32 + 1;
+        if words > list.room {
+            list.moved = Some(front);
+            front += 4 * words;
+        }
+    }
+    let rewritten: HashSet<u32> = lists.iter().flat_map(|list| (0..list.room).map(|n| list.old + 4 * n)).collect();
+    let entries: HashSet<u32> = lists.iter().filter(|list| list.moved.is_some()).map(|list| list.entry).collect();
+    // What the functions of C name that is no code, and what that names.
+    let mut parts: BTreeSet<&str> = BTreeSet::new();
+    let mut wanted: Vec<&str> =
+        ours.iter().flat_map(|&n| made.names.get(&known[n].name).into_iter().flatten()).map(|r| r.symbol.as_str()).collect();
+    while let Some(symbol) = wanted.pop() {
+        if let Some((title, data)) = made.data.get_key_value(symbol)
+            && parts.insert(title)
+        {
+            wanted.extend(data.names.iter().map(|r| r.symbol.as_str()));
+        }
+    }
+    let mut data_at: BTreeMap<&str, u32> = BTreeMap::new();
+    for title in parts {
+        let data = &made.data[title];
+        front = front.next_multiple_of(data.align);
+        data_at.insert(title, front);
+        front += (data.bytes.len() as u32).next_multiple_of(4);
+    }
     // As far as a module is aligned where it is loaded: halves of addresses that share one still do.
-    let up = front.next_multiple_of(256);
+    let up = front.next_multiple_of(MOST_ALIGNED);
     let mut image = vec![0u8; up as usize];
     image.extend_from_slice(&raw);
     let mut now: BTreeMap<usize, u32> = places.iter().map(|(&n, &at)| (n, at + up)).collect();
@@ -1018,7 +1378,10 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
     let more = |base: u32| if base == 0 { up } else { 0 };
 
     let mut records: Vec<Record> = Vec::new();
-    for r in refs.iter().filter(|r| !gone(r.at)) {
+    for list in &lists {
+        image[(list.old + up) as usize..][..4 * list.room as usize].fill(0);
+    }
+    for r in refs.iter().filter(|r| !gone(r.at) && !rewritten.contains(&r.at) && !entries.contains(&r.at)) {
         let at = (r.at + up) as usize;
         let has = word(&image, at)?;
         match r.kind {
@@ -1046,7 +1409,6 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
             }
         }
     }
-    let first = front - 4 * alone.len() as u32;
     for (n, key) in alone.iter().enumerate() {
         let at = first + 4 * n as u32;
         put(&mut image, at as usize, with_half(0, key.1.wrapping_add(more(key.0))));
@@ -1064,10 +1426,13 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
             records.push(Record { kind: reloc::MIPS_26, at: f.at + up, base: 0 });
         }
         for r in made.names.get(&f.name).into_iter().flatten() {
+            // A variable of another module's is nowhere yet: the loader adds where to what is here.
+            let variable = variables.contains_key(r.symbol.as_str());
             let of = match titles.get(r.symbol.as_str()) {
                 Some(&n) if r.kind == reloc::MIPS_26 => address(known[n].at),
                 Some(&n) => known[n].at + up,
-                None => up,
+                None if variable => 0,
+                None => data_at.get(r.symbol.as_str()).copied().unwrap_or(up),
             };
             let value = of.wrapping_add(r.more);
             let place = (at + r.at) as usize;
@@ -1079,7 +1444,38 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
                 _ => with_half(has, value),
             };
             put(&mut image, place, new);
-            records.push(Record { kind: r.kind, at: at + r.at, base: 0 });
+            if !variable {
+                records.push(Record { kind: r.kind, at: at + r.at, base: 0 });
+            }
+        }
+    }
+    for (title, &at) in &data_at {
+        let data = &made.data[*title];
+        image[at as usize..][..data.bytes.len()].copy_from_slice(&data.bytes);
+        for r in &data.names {
+            let of = match titles.get(r.symbol.as_str()) {
+                Some(&n) => known[n].at + up,
+                None => data_at.get(r.symbol.as_str()).copied().unwrap_or(up),
+            };
+            put(&mut image, (at + r.at) as usize, of.wrapping_add(r.more));
+            records.push(Record { kind: reloc::MIPS_32, at: at + r.at, base: 0 });
+        }
+    }
+    for list in &lists {
+        let at = list.moved.unwrap_or(list.old + up);
+        for (n, &(kind, place)) in list.uses.iter().enumerate() {
+            let place = match place {
+                Place::Kept(at) => at + up,
+                Place::New(n, offset) => now[&n] + offset,
+            };
+            ensure!(place < 1 << 28 && place % 4 == 0 && kind < 64, "no list of a variable's places can name {place:#x}");
+            let word = at + 4 * n as u32;
+            put(&mut image, word as usize, kind << 26 | place >> 2);
+            records.push(Record { kind: reloc::MIPS_26, at: word, base: 0 });
+        }
+        if list.moved.is_some() {
+            put(&mut image, (list.entry + up) as usize, at);
+            records.push(Record { kind: reloc::MIPS_32, at: list.entry + up, base: 0 });
         }
     }
     let packs = elf.segments.iter().position(|s| s.kind == psp::PT_PRXRELOC2);
@@ -1122,7 +1518,12 @@ fn link(file: &[u8], known: &[Known], made: &Object) -> Result<Built> {
         file,
         &new,
         up,
-        |at| gone(at) || refs.iter().any(|r| r.at == at && known.iter().any(|f| f.at == r.target)),
+        |at| {
+            gone(at)
+                || rewritten.contains(&at)
+                || entries.contains(&at)
+                || refs.iter().any(|r| r.at == at && known.iter().any(|f| f.at == r.target))
+        },
         &refs_places(&refs.iter().map(|r| r.at).collect::<Vec<_>>()),
     )?;
     Ok(Built {
@@ -1330,6 +1731,329 @@ mod tests {
         assert!(!numbered_early(&table));
         let early = packed(Vec::new(), 2, true).unwrap();
         assert!(numbered_early(&early) && early.len() % 2 == 0);
+    }
+
+    const JR_RA: u32 = 0x03e0_0008;
+    const LUI_V0: u32 = 0x3c02_0000;
+    const ADDIU_V0: u32 = 0x2442_0000;
+    const LW_V0: u32 = 0x8c42_0000;
+    const BREAK: u32 = 0x0000_000d;
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A module of one segment: its code, the places that name the one variable it has of another
+    /// module, each with its kind, and the jumps in its code.
+    fn module(code: &[u32], uses: &[(u32, u32)], jumps: &[u32]) -> Vec<u8> {
+        const START: u32 = 0x80;
+        let info = 4 * code.len() as u32;
+        let (entry, name, table) = (info + 52, info + 76, info + 80);
+        let list = table + 8;
+        let mut segment = bytes(code);
+        segment.extend([0, 0, 1, 1]);
+        segment.extend(b"tiny");
+        segment.extend([0; 24]);
+        let stubs = if uses.is_empty() { (0, 0) } else { (entry, entry + 24) };
+        segment.extend(bytes(&[0, 0, 0, stubs.0, stubs.1]));
+        segment.extend(bytes(&[name, 0, 6 | 1 << 8, 0, 0, table]));
+        segment.extend(b"Lib\0");
+        segment.extend(bytes(&[list, 7]));
+        segment.extend(bytes(&uses.iter().map(|&(kind, place)| kind << 26 | place >> 2).collect::<Vec<_>>()));
+        segment.extend([0; 4]);
+        let mut relocations = vec![(reloc::MIPS_32, entry), (reloc::MIPS_32, entry + 20), (reloc::MIPS_32, table)];
+        if !uses.is_empty() {
+            relocations.extend([(reloc::MIPS_32, info + 44), (reloc::MIPS_32, info + 48)]);
+        }
+        relocations.extend((0..uses.len() as u32).map(|n| (reloc::MIPS_26, list + 4 * n)));
+        relocations.extend(jumps.iter().map(|&at| (reloc::MIPS_26, at)));
+        let relocations: Vec<u32> = relocations.into_iter().flat_map(|(kind, at)| [at, kind]).collect();
+        let size = segment.len() as u32;
+        let mut file = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 8, 0];
+        file.extend(bytes(&[1, u32::MAX, 52, 0, 0x10a2_3001]));
+        file.extend([52, 0, 32, 0, 2, 0, 40, 0, 0, 0, 0, 0]);
+        file.extend(bytes(&[1, START, 0, START + info, size, size, 7, 16]));
+        file.extend(bytes(&[psp::PT_PRXRELOC, START + size, 0, 0, 4 * relocations.len() as u32, 0, 0, 4]));
+        file.resize(START as usize, 0);
+        file.extend(segment);
+        file.extend(bytes(&relocations));
+        file
+    }
+
+    fn known_of(functions: &[(u32, u32, &str)]) -> Vec<Known> {
+        functions.iter().map(|&(at, size, name)| Known { at, size, name: name.to_owned(), import: false }).collect()
+    }
+
+    fn name(kind: u32, at: u32, symbol: &str, more: u32) -> Named {
+        Named { kind, at, symbol: symbol.to_owned(), more }
+    }
+
+    fn object(name: &str, code: &[u32], names: Vec<Named>) -> Object {
+        let mut made = Object::default();
+        made.code.insert(name.to_owned(), bytes(code));
+        made.names.insert(name.to_owned(), names);
+        made
+    }
+
+    /// The words of a built module where it is loaded at `base`, and what it says of itself.
+    fn built(file: &[u8], base: u64) -> (Image, ra_asm_format::elf::Prx) {
+        let image = Image::psp_module(file.to_vec(), base).unwrap();
+        let prx = image.elf.as_ref().unwrap().prx.clone().unwrap();
+        (image, prx)
+    }
+
+    /// The address two halves of one make.
+    fn halves(image: &Image, upper: u64, lower: u64) -> u32 {
+        (image.u32(upper).unwrap() << 16).wrapping_add(low(image.u32(lower).unwrap()))
+    }
+
+    #[test]
+    fn an_object_keeps_what_is_no_code() {
+        // The sections: their names, types, flags, bytes, links, what they are of, and alignments.
+        let symbols = [[0, 0, 0, 0], [0, 0, 0, 3 | 3 << 16], [1, 0, 16, 0x12 | 1 << 16], [0, 0, 0, 3 | 4 << 16]];
+        let relocations = [0, 1 << 8 | reloc::MIPS_HI16, 4, 1 << 8 | reloc::MIPS_LO16];
+        let sections: [(&str, u32, u32, Vec<u8>, u32, u32, u32); 8] = [
+            ("", 0, 0, Vec::new(), 0, 0, 0),
+            (".text.f", 1, 6, bytes(&[LUI_V0, LW_V0 | 8, JR_RA, 0]), 0, 0, 4),
+            (".rel.text.f", 9, 0, bytes(&relocations), 6, 1, 4),
+            (".rodata.cst4", 1, 2, bytes(&[0x3fc0_0000, 0x4000_0000, 0x4040_0000]), 0, 0, 4),
+            (".bss", SHT_NOBITS, 3, vec![0; 8], 0, 0, 8),
+            (".rel.rodata.cst4", 9, 0, bytes(&[8, 3 << 8 | reloc::MIPS_32]), 6, 3, 4),
+            (".symtab", 2, 0, bytes(symbols.as_flattened()), 7, 0, 4),
+            (".strtab", 3, 0, b"\0f\0".to_vec(), 0, 0, 1),
+        ];
+        let mut titles = Vec::new();
+        let mut file = vec![0; 52];
+        let mut rows = Vec::new();
+        for (title, kind, flags, data, link, of, align) in &sections {
+            rows.push([titles.len() as u32, *kind, *flags, 0, file.len() as u32, data.len() as u32, *link, *of, *align, 0]);
+            titles.extend(title.bytes().chain([0]));
+            if *kind != SHT_NOBITS {
+                file.extend(data);
+            }
+        }
+        rows.push([titles.len() as u32, 3, 0, 0, file.len() as u32, titles.len() as u32 + 10, 0, 0, 1, 0]);
+        titles.extend(b".shstrtab\0");
+        file.extend(&titles);
+        let (end, count) = (file.len() as u32, rows.len() as u32);
+        put(&mut file, 32, end);
+        put(&mut file, 48, count | (count - 1) << 16);
+        file.extend(bytes(rows.as_flattened()));
+
+        let made = Object::read(&file).unwrap();
+        assert!(made.lost.is_empty());
+        assert_eq!(made.code["f"], bytes(&[LUI_V0, LW_V0 | 8, JR_RA, 0]));
+        let constants = &made.data[".rodata.cst4"];
+        assert_eq!((constants.bytes.len(), constants.align, &constants.lost), (12, 4, &None));
+        assert_eq!(constants.names, [name(reloc::MIPS_32, 8, ".bss", 0x4040_0000)]);
+        assert_eq!((made.data[".bss"].bytes.len(), made.data[".bss"].align), (8, 8));
+        let expected = [name(reloc::MIPS_HI16, 0, ".rodata.cst4", 8), name(reloc::MIPS_LO16, 4, ".rodata.cst4", 8)];
+        assert_eq!(made.names["f"], expected);
+    }
+
+    #[test]
+    fn what_an_object_has_that_is_no_code_goes_in_front() {
+        let file = module(&[LUI_V0, LW_V0, JR_RA, 0, 0, 0], &[], &[]);
+        let known = known_of(&[(0, 24, "f")]);
+        let text = ".rodata.str1.4";
+        let names = vec![name(reloc::MIPS_HI16, 0, ".rodata", 4), name(reloc::MIPS_LO16, 4, ".rodata", 4)];
+        let mut made = object("f", &[LUI_V0, LW_V0 | 4, JR_RA, 0], names);
+        let table = vec![name(reloc::MIPS_32, 4, text, 1), name(reloc::MIPS_32, 8, "f", 0), name(reloc::MIPS_32, 12, "ra_module", 0x10)];
+        made.data.insert(".rodata".to_owned(), Data { bytes: bytes(&[7, 0, 0, 0]), align: 8, names: table, lost: None });
+        made.data.insert(text.to_owned(), Data { bytes: b"text\0".to_vec(), align: 4, names: Vec::new(), lost: None });
+        // One that nothing names stays out.
+        made.data.insert(".data".to_owned(), Data { bytes: vec![1; 0x400], align: 4, names: Vec::new(), lost: None });
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!((new.c.as_slice(), new.stay.len(), new.front), (&["f".to_owned()][..], 0, 256));
+        for base in [0x0880_0000, 0x8804_0000u64] {
+            let (image, _) = built(&new.file, base);
+            let f = base + 256;
+            // The table is where eight bytes are aligned, and the function names its second word.
+            let at = u64::from(halves(&image, f, f + 4));
+            assert_eq!((at - 4) % 8, 0);
+            assert!((base..f).contains(&at));
+            assert_eq!(image.u32(at - 4).unwrap(), 7);
+            assert_eq!(image.cstr(u64::from(image.u32(at).unwrap()), 8).unwrap(), "ext");
+            assert_eq!(u64::from(image.u32(at + 4).unwrap()), f);
+            assert_eq!(u64::from(image.u32(at + 8).unwrap()), f + 0x10);
+        }
+        // What the object has not, no function can be given.
+        made.data.get_mut(text).unwrap().names.push(name(reloc::MIPS_32, 0, "other", 0));
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!(new.stay["f"], "it wants other");
+        assert_eq!((new.c.len(), new.front), (0, 0));
+    }
+
+    #[test]
+    fn a_variable_of_another_module_is_named_where_the_c_names_it() {
+        // Two functions name it: the first will be C, the second stays.
+        let f = [LUI_V0, ADDIU_V0, JR_RA, 0, 0, 0, 0, 0];
+        let g = [LUI_V0, LW_V0 | 8, JR_RA, 0];
+        let code = [&f[..], &g[..]].concat();
+        let uses = [(reloc::MIPS_HI16, 0), (reloc::MIPS_LO16, 4), (reloc::MIPS_HI16, 32), (reloc::MIPS_LO16, 36)];
+        let file = module(&code, &uses, &[]);
+        let known = known_of(&[(0, 32, "f"), (32, 16, "g")]);
+        let variable = "V_Lib_00000007";
+        let (_, prx) = built(&file, 0);
+        assert_eq!(variable_name(&prx.variables[0]), variable);
+        let list = prx.variables[0].list;
+        let at = 0x0a00_8000;
+        let bound = |file: &[u8], base: u64| {
+            let (mut image, prx) = built(file, base);
+            ra_asm_pe::psp_firmware::bind_variable(&mut image, &prx.variables[0].uses, at).unwrap();
+            (image, prx)
+        };
+
+        // The C names it once more than the original: the list has room for that.
+        let once = [name(reloc::MIPS_HI16, 4, variable, 12), name(reloc::MIPS_LO16, 8, variable, 12)];
+        let made = object("f", &[0, LUI_V0, ADDIU_V0 | 12, JR_RA, 0], once.to_vec());
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!((new.c.as_slice(), new.stay.len(), new.front), (&["f".to_owned()][..], 0, 0));
+        for base in [0x0880_0000, 0x8804_0000u64] {
+            let (image, prx) = bound(&new.file, base);
+            let expected = [(reloc::MIPS_HI16, 32), (reloc::MIPS_LO16, 36), (reloc::MIPS_HI16, 4), (reloc::MIPS_LO16, 8)];
+            assert_eq!(prx.variables[0].uses, expected.map(|(kind, place)| (kind, base + place)));
+            assert_eq!(prx.variables[0].list, base + list);
+            assert_eq!(halves(&image, base + 4, base + 8), at + 12);
+            assert_eq!(halves(&image, base + 32, base + 36), at + 8);
+            // Each word of the list is a place, which the loader moves with the module.
+            for n in 0..4 {
+                let moved = |r: &&ra_asm_format::elf::PrxRelocation| r.place == base + list + 4 * n && r.kind == reloc::MIPS_26;
+                assert_eq!(prx.relocations.iter().filter(moved).count(), 1);
+            }
+        }
+
+        // Named twice, with an upper half for each of two lower ones, the list is too long for its place.
+        let mut twice = once.to_vec();
+        twice.extend([name(reloc::MIPS_LO16, 16, variable, 0), name(reloc::MIPS_HI16, 12, variable, 0)]);
+        let made = object("f", &[0, LUI_V0, ADDIU_V0 | 12, LUI_V0, ADDIU_V0, JR_RA, 0], twice);
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!((new.c.len(), new.front), (1, 256));
+        for base in [0x0880_0000, 0x8804_0000u64] {
+            let (image, prx) = bound(&new.file, base);
+            let f = 256;
+            let expected = [
+                (5, f + 32),
+                (6, f + 36),
+                (reloc::MIPS_HI16, f + 4),
+                (reloc::MIPS_LO16, f + 8),
+                (reloc::MIPS_HI16, f + 12),
+                (reloc::MIPS_LO16, f + 16),
+            ];
+            assert_eq!(prx.variables[0].uses, expected.map(|(kind, place)| (kind, base + place)));
+            assert!(prx.variables[0].list < base + f);
+            assert_eq!(halves(&image, base + f + 4, base + f + 8), at + 12);
+            assert_eq!(halves(&image, base + f + 12, base + f + 16), at);
+            assert_eq!(halves(&image, base + f + 32, base + f + 36), at + 8);
+            // Where it was is nothing now.
+            assert_eq!(image.u32(base + f + list).unwrap(), 0);
+        }
+
+        // C that does not name it was made of a number, and one that names what is far from it no
+        // loader can be told.
+        let made = object("f", &[JR_RA, 0], Vec::new());
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!(new.stay["f"], "its C does not name the variable at 0x0");
+        assert_eq!(new.c.len(), 0);
+        let far = vec![name(reloc::MIPS_HI16, 0, variable, 0x1_0000), name(reloc::MIPS_LO16, 4, variable, 0)];
+        let new = link(&file, &known, &object("f", &[LUI_V0 | 1, ADDIU_V0, JR_RA, 0], far)).unwrap();
+        assert_eq!(new.stay["f"], format!("it names {variable} as no loader gives it"));
+    }
+
+    #[test]
+    fn an_upper_half_of_a_variables_address_is_listed_before_its_lower_one() {
+        let (upper, lower) = (reloc::MIPS_HI16, reloc::MIPS_LO16);
+        // Each with how much it has with it; those with as much are together.
+        let halves =
+            [(upper, 0, 'a'), (lower, 8, 'b'), (upper, 8, 'c'), (lower, 0, 'd'), (lower, 0, 'e'), (upper, 8, 'f'), (upper, 8, 'g')];
+        let listed: String = in_order(&halves).unwrap().into_iter().map(|(_, name)| name).collect();
+        assert_eq!(listed, "adecfgb");
+        // Two lower ones share the upper ones between them.
+        let more = [(upper, 0, 'a'), (upper, 0, 'b'), (upper, 0, 'c'), (lower, 0, 'd'), (lower, 0, 'e')];
+        assert_eq!(in_order(&more).unwrap().into_iter().map(|(_, name)| name).collect::<String>(), "abdce");
+        // An upper one is not completed by a lower one that has another number, nor are many by one.
+        assert!(in_order(&[(upper, 0, 'a'), (lower, 8, 'b')]).is_none());
+        assert!(in_order(&[(reloc::MIPS_32, 0, 'a')]).is_none());
+        let run = |n: usize| [vec![(upper, 0, 'a'); n], vec![(lower, 0, 'b')]].concat();
+        assert!(in_order(&run(MOST_UPPER)).is_some() && in_order(&run(MOST_UPPER + 1)).is_none());
+    }
+
+    #[test]
+    fn a_lower_half_others_need_stays_or_is_there_anew() {
+        // The first function has only the upper half of the variable's address: the second has the
+        // lower one that completes both.
+        let code = [LUI_V0, JR_RA, 0, 0, LUI_V0, LW_V0 | 8, JR_RA, 0];
+        let (upper, lower) = (reloc::MIPS_HI16, reloc::MIPS_LO16);
+        let file = module(&code, &[(upper, 0), (upper, 16), (lower, 20)], &[]);
+        let known = known_of(&[(0, 16, "f"), (16, 16, "g")]);
+        let variable = "V_Lib_00000007";
+        let of = |function: &str, with: u32| {
+            let names = vec![name(upper, 0, variable, with), name(lower, 4, variable, with)];
+            object(function, &[LUI_V0, LW_V0 | with, JR_RA, 0], names)
+        };
+        let uses = |new: &Built| built(&new.file, 0).1.variables[0].uses.clone();
+        // The second is C, and its lower half has as much with it: it completes the first's too.
+        let new = link(&file, &known, &of("g", 8)).unwrap();
+        assert_eq!((new.c.as_slice(), new.stay.len()), (&["g".to_owned()][..], 0));
+        assert_eq!(uses(&new), [(upper, 0), (upper, 16), (lower, 20)]);
+        // With another number it would complete the first's wrongly.
+        let new = link(&file, &known, &of("g", 4)).unwrap();
+        assert_eq!(new.stay["g"], format!("no list has the halves of the address of {variable} then"));
+        assert_eq!(uses(&new), [(upper, 0), (upper, 16), (lower, 20)]);
+        // The first is C and has both halves now: the list is longer, and in front of the module.
+        let new = link(&file, &known, &of("f", 8)).unwrap();
+        assert_eq!((new.c.as_slice(), new.stay.len(), new.front), (&["f".to_owned()][..], 0, 256));
+        assert_eq!(uses(&new), [(upper, 272), (lower, 276), (upper, 256), (lower, 260)]);
+    }
+
+    #[test]
+    fn code_in_no_function_holds_back_only_what_can_come_to_it() {
+        // After the first function are two breaks and a jump back into it, in no function.
+        let f = [0, 0, 0, 0, JR_RA, 0];
+        let between = [BREAK, BREAK, 0x0800_0000 | 8 >> 2, 0];
+        let code = |g: [u32; 4]| [&f[..], &between[..], &g[..]].concat();
+        let known = known_of(&[(0, 24, "f"), (40, 16, "g")]);
+        let made = object("f", &[JR_RA, 0], Vec::new());
+        // Nothing comes to it once the function is C.
+        let file = module(&code([0, 0, JR_RA, 0]), &[], &[32]);
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!((new.c.as_slice(), new.stay.len()), (&["f".to_owned()][..], 0));
+        // A function that stays branches to it.
+        let file = module(&code([0x1480_0000 | 0xfffb, 0, JR_RA, 0]), &[], &[32]);
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!(new.stay["f"], "0x20 names what is in it");
+        // One that stays jumps to it.
+        let file = module(&code([0x0800_0000 | 24 >> 2, 0, JR_RA, 0]), &[], &[32, 40]);
+        let new = link(&file, &known, &made).unwrap();
+        assert_eq!(new.stay["f"], "0x20 names what is in it");
+        // The function before it stays and may run on into it.
+        let known = known_of(&[(0, 8, "f"), (8, 16, "e"), (40, 16, "g")]);
+        let code = [JR_RA, 0, 0, 0, 0, 0, BREAK, BREAK, 0x0800_0000 | 4 >> 2, 0, 0, 0, JR_RA, 0];
+        let new = link(&module(&code, &[], &[32]), &known, &made).unwrap();
+        assert_eq!(new.stay["f"], "0x20 names what is in it");
+    }
+
+    #[test]
+    fn a_variable_of_another_module_is_told_from_the_module() {
+        let (first, other) = (VARIABLES + VARIABLE_STEP, VARIABLES + VARIABLE_STEP + VARIABLES_APART);
+        let text = |at: u32, far: u32| {
+            format!(
+                "x = U32({:#x}) + {:#x};",
+                at.wrapping_add(far),
+                0x0881_1234u32.wrapping_add(if at == first { 0 } else { APART as u32 })
+            )
+        };
+        let names = ["V_a_00000001".to_owned(), "V_b_00000002".to_owned()];
+        let told = |far: u32| symbolic(&text(first, far), &text(other, far), 0x2000).and_then(|text| named(&text, &names));
+        assert_eq!(told(0).as_deref(), Some("x = U32(OF(V_b_00000002, 0x0)) + AT(0x1234);"));
+        assert_eq!(told(0x7ff0).as_deref(), Some("x = U32(OF(V_b_00000002, 0x7ff0)) + AT(0x1234);"));
+        assert_eq!(told(8u32.wrapping_neg()).as_deref(), Some("x = U32(OF(V_b_00000002, -0x8)) + AT(0x1234);"));
+        // A variable the module has not is none, and a number made of one's address is no address.
+        assert_eq!(told(VARIABLE_STEP), None);
+        assert_eq!(symbolic(&format!("{:#x}", first >> 2), &format!("{:#x}", other >> 2), 0x2000), None);
+        assert_eq!(symbolic(&format!("{:#x}", first & SEGMENT), &format!("{:#x}", other & SEGMENT), 0x2000), None);
+        assert_eq!(variable_at(BASE, 1), first);
+        assert_eq!(variable_at(BASE + APART, 1), other);
     }
 
     #[test]

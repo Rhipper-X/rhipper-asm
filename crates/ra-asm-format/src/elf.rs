@@ -575,9 +575,16 @@ pub struct PspVariable {
     /// The attributes of the library's import entry.
     pub attributes: u16,
     pub nid: u32,
+    /// Where the entry's table has the address of the list of its places, and the list.
+    pub entry: u64,
+    pub list: u64,
     /// The places that get its address added, each with its `reloc::MIPS_*` kind.
     pub uses: Vec<(u32, u64)>,
 }
+
+/// A variable as its entry's table has it: its NID, where the table names its list, the list, and
+/// the places in it.
+type PspVariableRead = (u32, u64, u64, Vec<(u32, u64)>);
 
 /// What a PRX's module information, `.rodata.sceModuleInfo`, holds, and its relocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1235,9 +1242,14 @@ impl ElfFile {
             let attributes = d.u16(at + 6, &what("attribute"))?;
             if variables != 0 {
                 match self.read_variables(d, load, at, size, variables.into()) {
-                    Ok(read) => {
-                        imported.extend(read.into_iter().map(|(nid, uses)| PspVariable { library: name.clone(), attributes, nid, uses }))
-                    }
+                    Ok(read) => imported.extend(read.into_iter().map(|(nid, entry, list, uses)| PspVariable {
+                        library: name.clone(),
+                        attributes,
+                        nid,
+                        entry,
+                        list,
+                        uses,
+                    })),
                     Err(e) => warnings.push(format!("the variables imported from {name}: {e:#}")),
                 }
             }
@@ -1261,9 +1273,10 @@ impl ElfFile {
     /// The variables of the import entry at file offset `at`, `size` words long: each NID and the
     /// places that name it. The entry's sixth word is a table of a pointer and a NID for each; the
     /// pointer is to a list of words that ends in zero, the relocation's kind over the place.
-    fn read_variables(&self, d: Data<'_>, load: u64, at: usize, size: usize, count: usize) -> Result<Vec<(u32, Vec<(u32, u64)>)>> {
+    fn read_variables(&self, d: Data<'_>, load: u64, at: usize, size: usize, count: usize) -> Result<Vec<PspVariableRead>> {
         ensure!(size >= 6, "the entry has {size} words, none for its variables");
-        let table = self.offset_or(u64::from(d.u32(at + 20, "the variable table")?), "the variable table")?;
+        let table_at = u64::from(d.u32(at + 20, "the variable table")?);
+        let table = self.offset_or(table_at, "the variable table")?;
         let mut variables = Vec::with_capacity(count);
         for i in 0..count {
             let list = u64::from(d.u32(table + 8 * i, "a variable's places")?);
@@ -1278,7 +1291,7 @@ impl ElfFile {
                 uses.push((word >> 26, u64::from((word & 0x03ff_ffff) << 2) + load));
                 place += 4;
             }
-            variables.push((nid, uses));
+            variables.push((nid, table_at + 8 * i as u64 + load, list + load, uses));
         }
         Ok(variables)
     }

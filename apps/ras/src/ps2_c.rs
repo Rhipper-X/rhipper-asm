@@ -410,7 +410,7 @@ fn address(text: &str) -> u64 {
 }
 
 /// What became of each function of a program in `folder`: by its build, or by what was written.
-fn rows(folder: &Path) -> Result<Vec<crate::source::Row>> {
+pub(crate) fn rows(folder: &Path) -> Result<Vec<crate::source::Row>> {
     use crate::source::{KEPT, UNUSED, USED};
     let report = folder.join("c/report.json");
     if report.is_file() {
@@ -440,7 +440,7 @@ fn rows(folder: &Path) -> Result<Vec<crate::source::Row>> {
 }
 
 /// What became of the functions of a ROM's modules.
-fn module_rows(folder: &Path) -> Result<Vec<crate::source::Row>> {
+pub(crate) fn module_rows(folder: &Path) -> Result<Vec<crate::source::Row>> {
     use crate::source::{KEPT, UNUSED, USED};
     let report = json(&folder.join("report.json")).ok();
     let mut taken: Vec<PathBuf> = std::fs::read_dir(folder)?.map(|entry| Ok(entry?.path())).collect::<Result<_>>()?;
