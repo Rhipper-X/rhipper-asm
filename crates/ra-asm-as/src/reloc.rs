@@ -68,7 +68,24 @@ pub enum RelocKind {
     PpcTocLo16,
     /// PowerPC `S@toc@l` in `ld`, `std` and their kin.
     PpcTocLo16Ds,
-    /// ARM `b` and `bl`: the low 24 bits hold `(S - (P + 8)) / 4`, signed.
+    /// Four bytes of data: `S - P`, signed.
+    PpcRel32,
+    /// Eight bytes of data: `S - P`, on a machine of 64 bits.
+    PpcRel64,
+    /// PowerPC `S@tprel`: the low 16 bits hold how far `S`, in a thread's own data, is from what
+    /// the thread's register points at, signed.
+    PpcThread16,
+    /// PowerPC `S@tprel` in `ld`, `std` and their kin: the same distance, a multiple of four,
+    /// without its low two bits.
+    PpcThread16Ds,
+    /// PowerPC `S@tprel@ha`: the upper half of that distance, one more when the lower half is
+    /// negative.
+    PpcThreadHa16,
+    /// PowerPC `S@tprel@l`: the lower half of that distance.
+    PpcThreadLo16,
+    /// PowerPC `S@tprel@l` in `ld`, `std` and their kin.
+    PpcThreadLo16Ds,
+    /// ARM `b` and `bl`:the low 24 bits hold `(S - (P + 8)) / 4`, signed.
     ArmBranch24,
     /// ARM `blx` to Thumb code: the low 24 bits hold `(S - (P + 8)) / 4`, signed, and bit 24 the
     /// two bytes over that.
@@ -114,8 +131,14 @@ impl RelocKind {
             | RelocKind::ThumbBranch8
             | RelocKind::ThumbBranch11
             | RelocKind::ThumbPc8 => 2,
-            RelocKind::Abs64 | RelocKind::PpcTocBase => 8,
-            RelocKind::PpcToc16
+            RelocKind::Abs64 | RelocKind::PpcTocBase | RelocKind::PpcRel64 => 8,
+            RelocKind::PpcRel32
+            | RelocKind::PpcThread16
+            | RelocKind::PpcThread16Ds
+            | RelocKind::PpcThreadHa16
+            | RelocKind::PpcThreadLo16
+            | RelocKind::PpcThreadLo16Ds
+            | RelocKind::PpcToc16
             | RelocKind::PpcToc16Ds
             | RelocKind::PpcTocHa16
             | RelocKind::PpcTocLo16
@@ -146,7 +169,7 @@ impl RelocKind {
     /// goes: the assembler fills such a place in when the symbol is in the same section.
     pub fn relative(self) -> bool {
         matches!(self, RelocKind::MipsBranch16 | RelocKind::ShBranch8 | RelocKind::ShBranch12 | RelocKind::ShWord8 | RelocKind::ShLong8)
-            || matches!(self, RelocKind::PpcRel24 | RelocKind::PpcRel14)
+            || matches!(self, RelocKind::PpcRel24 | RelocKind::PpcRel14 | RelocKind::PpcRel32 | RelocKind::PpcRel64)
             || matches!(self, RelocKind::ArmBranch24 | RelocKind::ArmBlx24 | RelocKind::ArmLiteral12 | RelocKind::ArmAdr)
             || matches!(
                 self,
@@ -170,7 +193,18 @@ impl RelocKind {
         };
         match self {
             // A doubleword is more than a word holds: the object's image writes it itself.
-            RelocKind::Abs64 => Err(Error::Range(format!("{value:#x} is a doubleword, which no instruction's word holds"))),
+            RelocKind::Abs64 | RelocKind::PpcRel64 => {
+                Err(Error::Range(format!("{value:#x} is a doubleword, which no instruction's word holds")))
+            }
+            RelocKind::PpcRel32 => i32::try_from(value.wrapping_sub(place) as i64)
+                .map(i32::cast_unsigned)
+                .map_err(|_| Error::Range(format!("{value:#x} is out of reach from {place:#x}"))),
+            // Only a linker knows where the threads' data is, as it is with the table of contents.
+            RelocKind::PpcThread16
+            | RelocKind::PpcThread16Ds
+            | RelocKind::PpcThreadHa16
+            | RelocKind::PpcThreadLo16
+            | RelocKind::PpcThreadLo16Ds => Err(Error::Range(format!("{value:#x} is no place in a thread's own data"))),
             RelocKind::PpcTocBase
             | RelocKind::PpcToc16
             | RelocKind::PpcToc16Ds

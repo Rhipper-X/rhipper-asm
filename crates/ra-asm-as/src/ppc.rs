@@ -8,7 +8,8 @@
 //! for registers one and two. A bit of the condition register is its number, or `eq`, or
 //! `4*cr7+eq`. A 16-bit operand may be a half of an address: `name@ha`, `name@h`, `name@l`, with
 //! `name+8@l` and `(name+8)@l` for a sum. On a 64-bit machine it may be a distance from the table
-//! of contents in `r2`: `name@toc`, `name@toc@ha`, `name@toc@l`.
+//! of contents in `r2` (`name@toc`, `name@toc@ha`, `name@toc@l`), or from where the register of a
+//! thread's own data points (`name@tprel`, `name@tprel@ha`, `name@tprel@l`).
 //!
 //! A name may end in `.` where the instruction has a form that records in the condition
 //! register, and in `o` before it where it has one that records an overflow.
@@ -31,8 +32,11 @@
 //! - the paired singles of the processor two Nintendo consoles share ([`Ppc::paired`]);
 //! - `AltiVec` ([`Ppc::vector`]).
 //!
-//! What is absent: a `+` or `-` after a branch's name, which predicts it (the bits that say so
-//! differ between the processors); the data stream touches (`dst` and its kin); the 128-register
+//! A `+` or a `-` after the name of a branch on a condition or on the count says that it will be
+//! taken or will not (`bne-`, `bdnz+`, `beqlr+`), on the 64-bit processors alone.
+//!
+//! What is absent: that on the 32-bit processors, whose one bit for it means the other thing in a
+//! branch back, and in the branches on both a condition and the count; the data stream touches (`dst` and its kin); the 128-register
 //! vector unit of the Xbox 360; the decimal and the later vector units.
 //!
 //! What is checked and what is not. The words of the integer machine, of the branches and of the
@@ -188,23 +192,28 @@ fn half(operand: &str, range: Range<i64>, quad: bool, late: &mut Late) -> Result
     if let Some((inner, which)) = operand.rsplit_once('@') {
         // `name@toc` counts from the table of contents, alone or with a half after it.
         let (inner, which) = (inner.trim(), which.trim());
-        let (inner, toc, which) = match inner.strip_suffix("@toc") {
-            Some(inner) => (inner.trim(), true, which),
-            None if which == "toc" => (inner, true, ""),
-            None => (inner, false, which),
+        // `name@tprel` does from where a thread's register points.
+        let (inner, from, which) = match inner.rsplit_once('@') {
+            Some((inner, from @ ("toc" | "tprel"))) => (inner.trim(), from, which),
+            None if matches!(which, "toc" | "tprel") => (inner, which, ""),
+            _ => (inner, "", which),
         };
-        let inner = inner.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')).unwrap_or(inner);
         let expr = text::expr(inner).ok_or_else(|| bad(operand))?;
-        let kind = match (toc, which, quad) {
-            (false, "ha", false) => RelocKind::PpcHa16,
-            (false, "h", false) => RelocKind::PpcHi16,
-            (false, "l", false) => RelocKind::PpcLo16,
-            (false, "l", true) => RelocKind::PpcLo16Ds,
-            (true, "", false) => RelocKind::PpcToc16,
-            (true, "", true) => RelocKind::PpcToc16Ds,
-            (true, "ha", false) => RelocKind::PpcTocHa16,
-            (true, "l", false) => RelocKind::PpcTocLo16,
-            (true, "l", true) => RelocKind::PpcTocLo16Ds,
+        let kind = match (from, which, quad) {
+            ("", "ha", false) => RelocKind::PpcHa16,
+            ("", "h", false) => RelocKind::PpcHi16,
+            ("", "l", false) => RelocKind::PpcLo16,
+            ("", "l", true) => RelocKind::PpcLo16Ds,
+            ("toc", "", false) => RelocKind::PpcToc16,
+            ("toc", "", true) => RelocKind::PpcToc16Ds,
+            ("toc", "ha", false) => RelocKind::PpcTocHa16,
+            ("toc", "l", false) => RelocKind::PpcTocLo16,
+            ("toc", "l", true) => RelocKind::PpcTocLo16Ds,
+            ("tprel", "", false) => RelocKind::PpcThread16,
+            ("tprel", "", true) => RelocKind::PpcThread16Ds,
+            ("tprel", "ha", false) => RelocKind::PpcThreadHa16,
+            ("tprel", "l", false) => RelocKind::PpcThreadLo16,
+            ("tprel", "l", true) => RelocKind::PpcThreadLo16Ds,
             _ => return Err(bad(operand)),
         };
         return if late.replace((kind, expr)).is_some() { Err(bad(operand)) } else { Ok(0) };
@@ -1119,8 +1128,26 @@ const ENDINGS: &[(&str, Way, u32)] = &[
     ("ctrl", Way::CountRegister, 1),
 ];
 
+/// The options of a branch whose name ends in `+`, which says it will be taken, or `-`, which
+/// says it will not: as the 64-bit processors have it, in the two bits of the options that the
+/// condition or the count leaves free. `None` of a branch with no room for that.
+fn predicted(options: u32, taken: bool) -> Option<u32> {
+    let taken = u32::from(taken);
+    Some(match options {
+        // A condition alone: 0b001at and 0b011at.
+        4 | 12 => options | 2 | taken,
+        // The count alone: 0b1a00t and 0b1a01t.
+        16 | 18 => options | 8 | taken,
+        _ => return None,
+    })
+}
+
 /// The word of a branch, or `None` when the name is no branch's.
-fn branch(name: &str, o: &[&str]) -> Option<Result<(u32, Late), Error>> {
+fn branch(ppc: Ppc, spelled: &str, o: &[&str]) -> Option<Result<(u32, Late), Error>> {
+    let (name, hint) = match spelled.strip_suffix('+') {
+        Some(name) => (name, Some(true)),
+        None => spelled.strip_suffix('-').map_or((spelled, None), |name| (name, Some(false))),
+    };
     let (root, way, link) = ROOTS.iter().find_map(|&(root, kind)| {
         let ending = name.strip_prefix(root)?;
         let &(_, way, link) = ENDINGS.iter().find(|(text, ..)| *text == ending)?;
@@ -1144,6 +1171,14 @@ fn branch(name: &str, o: &[&str]) -> Option<Result<(u32, Late), Error>> {
         if rest.len() != targets {
             return Err(wrong());
         }
+        // The 32-bit processors say it by one bit whose sense turns with the branch's direction.
+        let options = match hint {
+            None => options,
+            Some(taken) if ppc.doubleword && !matches!(root, Root::Always | Root::Options) => {
+                predicted(options, taken).ok_or_else(|| Error::Mnemonic(spelled.to_owned()))?
+            }
+            Some(_) => return Err(Error::Mnemonic(spelled.to_owned())),
+        };
         let conditional = (options << 21) | (tested << 16) | link;
         let target = |kind: RelocKind| text::expr(rest[0]).map(|expr| (kind, expr)).ok_or_else(|| bad(rest[0]));
         Ok(match (way, root) {
@@ -1163,7 +1198,7 @@ fn branch(name: &str, o: &[&str]) -> Option<Result<(u32, Late), Error>> {
 
 /// The word of a line before a target or a half of an address is filled in, and that.
 fn build(ppc: Ppc, name: &str, operands: &[&str]) -> Result<(u32, Late), Error> {
-    if let Some(result) = branch(name, operands) {
+    if let Some(result) = branch(ppc, name, operands) {
         return result;
     }
     // The name as it is, then without a `.`, then without an `o` before that.
@@ -1411,6 +1446,33 @@ mod tests {
         assert!(matches!(fixup("ld 4, text@toc@ha(4)"), Err(Error::Operands(_))));
         // A number has no place there: only a linker knows where the table is.
         assert!(matches!(fixup("addi 4, 2, 8@toc"), Err(Error::Symbol(_))));
+    }
+
+    #[test]
+    fn a_place_in_a_thread_s_own_data() {
+        let fixup = |line: &str| encode(ALL, line, 0).map(|(word, fixup)| (word, fixup.map(|f| (f.kind, f.symbol, f.addend))));
+        assert_eq!(fixup("addis 3, 13, own@tprel@ha"), Ok((0x3c6d_0000, Some((RelocKind::PpcThreadHa16, "own".to_owned(), 0)))));
+        assert_eq!(fixup("lwz 3, own+4@tprel@l(3)"), Ok((0x8063_0000, Some((RelocKind::PpcThreadLo16, "own".to_owned(), 4)))));
+        assert_eq!(fixup("ld 3, own@tprel@l(3)"), Ok((0xe863_0000, Some((RelocKind::PpcThreadLo16Ds, "own".to_owned(), 0)))));
+        assert_eq!(fixup("lwz 3, own@tprel(13)"), Ok((0x806d_0000, Some((RelocKind::PpcThread16, "own".to_owned(), 0)))));
+        assert_eq!(fixup("ld 3, own@tprel(13)"), Ok((0xe86d_0000, Some((RelocKind::PpcThread16Ds, "own".to_owned(), 0)))));
+        assert!(matches!(fixup("lwz 3, own@got@l(3)"), Err(Error::Operands(_))));
+    }
+
+    #[test]
+    fn a_branch_with_a_hint() {
+        assert_eq!(word("beq+ cr7, 0x110", 0x100), Ok(0x41fe_0010));
+        assert_eq!(word("beq- cr7, 0x110", 0x100), Ok(0x41de_0010));
+        assert_eq!(word("bne+ 0xf8", 0x100), Ok(0x40e2_fff8));
+        assert_eq!(word("bne- 0xf8", 0x100), Ok(0x40c2_fff8));
+        assert_eq!(word("bdnz+ 0x100", 0x100), Ok(0x4320_0000));
+        assert_eq!(word("bdz- 0x100", 0x100), Ok(0x4340_0000));
+        assert_eq!(word("bnelr-", 0), Ok(0x4cc2_0020));
+        assert_eq!(word("beqctrl+", 0), Ok(0x4de2_0421));
+        assert_eq!(word("b+ 0x100", 0x100), Err(Error::Mnemonic("b+".to_owned())));
+        assert_eq!(word("bdnzt+ eq, 0x100", 0x100), Err(Error::Mnemonic("bdnzt+".to_owned())));
+        // The older processors say it in another way.
+        assert_eq!(encode(Ppc::default(), "beq+ 0x110", 0x100), Err(Error::Mnemonic("beq+".to_owned())));
     }
 
     #[test]
