@@ -123,7 +123,7 @@ fn a_program_is_what_the_consoles_reader_takes() {
 
     // The library the loader links: its name, the function's number, and the place it fills,
     // which the stub reads the descriptor's address from.
-    assert!(module.exports.is_empty());
+    assert_eq!(module.exports, []);
     let [library] = &module.imports[..] else { panic!("one imported library") };
     assert_eq!((library.name.as_deref(), library.functions.len()), (Some("other"), 1));
     let (id, place) = library.functions[0];

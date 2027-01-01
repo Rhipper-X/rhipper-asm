@@ -1,0 +1,20 @@
+[package]
+name = "ra-asm-sdk-ps3"
+description = "The PlayStation 3's SDK: the start code of a program, wrappers of the kernel's calls and their numbers, the errors, and a header for C, as sources this project's assembler and linker build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# The sample is built by this project's own tools, and run on the repository's own kernel.
+ra-asm-as = { path = "../ra-asm-as" }
+ra-asm-link = { path = "../ra-asm-link" }
+ra-asm-format.workspace = true
+ra-asm-platform.workspace = true

@@ -384,6 +384,53 @@ A program is entered with the registers its console gives it, whatever the kerne
 in them when it had set itself up: the library goes on to the kernel's own code, which enters
 the program.
 
+### The PlayStation 3's SDK
+
+`crates/ra-asm-sdk-ps3` is what a new program for the console is built from, with this project's
+own tools. The other consoles' SDK crates are Rust over their devices; this one is source for the
+assembler, since nothing here compiles Rust or C for the 64-bit PowerPC yet.
+
+What it has:
+
+- The start code (`asm/start.s`): entered with the registers the kernel gives a program (the
+  arguments in `r3` and `r4`, the environment in `r5` and `r6`, the first thread's id in `r7`, a
+  thread's own data in `r8` to `r10`, the start's descriptor in `r11`, the heap's page size in
+  `r12`), it sets the table of contents, gives the first thread its own data, calls `main` and
+  ends the process with what `main` gave.
+- A function for each of 26 of the kernel's calls (`asm/calls.s`): the process's id and end,
+  threads, mutexes, time, memory, the terminal, and a file's open, read, write and close. The
+  same calls are data in `src/call.rs`, and declared for C in `include/ra_ps3.h`.
+- The kernel's error codes (`src/error.rs`).
+- A sample (`asm/hello.s`) that writes a line to the terminal and ends with a code.
+
+The tools it is built with:
+
+- `ra-asm-as` assembles 64-bit PowerPC source with function descriptors (`.opd`), a table of
+  contents (`.tc`, `name@toc` and its halves, `.TOC.@tocbase`) and doublewords that name a
+  symbol, and writes the object as a relocatable 64-bit ELF file (`Object::to_elf64`).
+- `ra-asm-link` links such objects into a program (`ra_asm_link::ps3`): descriptors in the
+  console's form of two words, one table of contents, a stub for each function of another
+  module with the table the loader fills, and the segments of parameters. What comes out is the
+  ELF file `ras info` and the repository's own kernel read.
+
+The crate's tests build the sample and two more programs (a call of another module's function
+through its stub, and a thread with a mutex) with those tools and run them on the repository's
+kernel. That kernel enters a program through the firmware's own library, which is in no test: a
+stand-in of three instructions, built by the same tools, is in its place.
+
+What it has not:
+
+- **A way onto a retail console. Programs built with it are unsigned: a retail console will not
+  start them, and this project does not get around that.** They run on this repository's kernel.
+- Any module of the firmware: graphics, sound, the controller, the network, the kernel's own
+  library. The linker makes stubs and tables for what a program imports; the SDK names no
+  library's functions.
+- A C library, a heap, constructors, and a compiler: the C header is for the day this project's
+  back end writes 64-bit PowerPC objects. Stock compilers for that processor write descriptors
+  of three doublewords and addresses of 64 bits, which the linker narrows for descriptors only.
+- Modules (the relocatable kind), archives, a thread's own data past the first thread, and the
+  packaging of a program for the console's menu.
+
 ## Carriers
 
 **The interpreter** (`crates/ra-asm-lift/src/run/console.rs`). `ras run` on an image of a

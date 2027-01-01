@@ -1376,6 +1376,31 @@ mod tests {
     }
 
     #[test]
+    fn what_a_64_bit_program_is_made_of() {
+        assert_eq!(word("ld 3, 8(4)", 0), Ok(0xe864_0008));
+        assert_eq!(word("ldu 3, 8(4)", 0), Ok(0xe864_0009));
+        assert_eq!(word("std 3, 8(4)", 0), Ok(0xf864_0008));
+        assert_eq!(word("ldx 3, 4, 5", 0), Ok(0x7c64_282a));
+        assert_eq!(word("stdx 3, 4, 5", 0), Ok(0x7c64_292a));
+        assert_eq!(word("clrldi 3, 4, 32", 0), Ok(0x7883_0020));
+        assert_eq!(word("sldi 3, 4, 3", 0), Ok(0x7883_1f24));
+        assert_eq!(word("srdi 3, 4, 3", 0), Ok(0x7883_e8c2));
+        assert_eq!(word("rldic 3, 4, 2, 30", 0), Ok(0x7883_1788));
+        assert_eq!(word("rldimi 3, 4, 2, 30", 0), Ok(0x7883_178c));
+        assert_eq!(word("sld 3, 4, 5", 0), Ok(0x7c83_2836));
+        assert_eq!(word("srd 3, 4, 5", 0), Ok(0x7c83_2c36));
+        assert_eq!(word("srad 3, 4, 5", 0), Ok(0x7c83_2e34));
+        assert_eq!(word("sradi 3, 4, 3", 0), Ok(0x7c83_1e74));
+        assert_eq!(word("mulld 3, 4, 5", 0), Ok(0x7c64_29d2));
+        assert_eq!(word("divd 3, 4, 5", 0), Ok(0x7c64_2bd2));
+        assert_eq!(word("divdu 3, 4, 5", 0), Ok(0x7c64_2b92));
+        assert_eq!(word("extsw 3, 4", 0), Ok(0x7c83_07b4));
+        assert_eq!(word("cmpd 3, 4", 0), Ok(0x7c23_2000));
+        assert_eq!(word("cmpld 3, 4", 0), Ok(0x7c23_2040));
+        assert_eq!(word("cmpldi 3, 5", 0), Ok(0x2823_0005));
+    }
+
+    #[test]
     fn a_place_in_the_table_of_contents() {
         let fixup = |line: &str| encode(ALL, line, 0).map(|(word, fixup)| (word, fixup.map(|f| (f.kind, f.symbol, f.addend))));
         assert_eq!(fixup("ld 4, text@toc(2)"), Ok((0xe882_0000, Some((RelocKind::PpcToc16Ds, "text".to_owned(), 0)))));

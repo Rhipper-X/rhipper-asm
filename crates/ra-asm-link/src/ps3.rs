@@ -414,9 +414,9 @@ impl Program {
             put16(&mut out, entry + 4, if library.is_some() { 1 } else { 0x8000 });
             put16(&mut out, entry + 6, list.len() as u16);
             let numbers = at + out.len() as u32;
-            list.iter().for_each(|export| out.extend_from_slice(&export.id.to_be_bytes()));
+            out.extend(list.iter().flat_map(|export| export.id.to_be_bytes()));
             let addresses = at + out.len() as u32;
-            list.iter().for_each(|export| out.extend_from_slice(&address_of(&export.symbol).to_be_bytes()));
+            out.extend(list.iter().flat_map(|export| address_of(&export.symbol).to_be_bytes()));
             let name = library.map_or(0, |name| named(&mut out, name));
             put(&mut out, entry + 0x10, name);
             put(&mut out, entry + 0x14, numbers);
@@ -430,7 +430,7 @@ impl Program {
             put16(&mut out, entry + 4, 9);
             put16(&mut out, entry + 6, list.len() as u16);
             let numbers = at + out.len() as u32;
-            list.iter().for_each(|&import| out.extend_from_slice(&self.imports[import].id.to_be_bytes()));
+            out.extend(list.iter().flat_map(|&import| self.imports[import].id.to_be_bytes()));
             let name = named(&mut out, library);
             put(&mut out, entry + 0x10, name);
             put(&mut out, entry + 0x14, numbers);

@@ -1,6 +1,6 @@
 [package]
 name = "ra-asm-link"
-description = "The linker of console programs: relocatable MIPS and SuperH objects and archives into an image, by a layout that is data"
+description = "The linker of console programs: relocatable MIPS and SuperH objects and archives into an image, by a layout that is data, and 64-bit PowerPC objects into a PlayStation 3 program"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2456,6 +2456,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ra-asm-sdk-ps3"
+version = "0.2.0"
+dependencies = [
+ "ra-asm-as",
+ "ra-asm-format",
+ "ra-asm-link",
+ "ra-asm-platform",
+]
+
+[[package]]
 name = "ra-asm-sdk-psp"
 version = "0.2.0"
 dependencies = [
