@@ -7,7 +7,7 @@
 //! also exports a function, so that a call through a stub is run and not only looked at.
 
 use ra_asm_as::{Cpu, assemble_source};
-use ra_asm_link::ps3::{Export, Import, Program};
+use ra_asm_link::ps3::{Export, Import, MODULE_START, Program};
 use ra_asm_platform::ps3::kernel::{Kernel, Outcome, Places};
 use ra_asm_sdk_ps3::{CALLS, HELLO, START};
 
@@ -41,24 +41,35 @@ fn stand_in() -> Vec<u8> {
     "start".clone_into(&mut program.entry);
     program.add("stand_in.o", &object(STAND_IN)).unwrap();
     // The number a module's start has among its own entries.
-    program.exports.push(Export { library: None, symbol: "start".to_owned(), id: 0xbc9a_0086 });
+    program.exports.push(Export { library: None, symbol: "start".to_owned(), id: MODULE_START });
     program.exports.push(Export { library: Some("stand_in".to_owned()), symbol: "seven".to_owned(), id: 7 });
     program.link().unwrap_or_else(|error| panic!("{error}")).file
 }
 
 /// A program of the start code, the calls and a `main`.
 fn program(main: &str) -> Vec<u8> {
+    program_with(main, |_| {})
+}
+
+/// The same, with what `set` says of it.
+fn program_with(main: &str, set: impl Fn(&mut Program)) -> Vec<u8> {
     let mut program = Program::new();
     program.add("start.o", &object(START)).unwrap();
     program.add("calls.o", &object(CALLS)).unwrap();
     program.add("main.o", &object(main)).unwrap();
     program.imports.push(Import { library: "stand_in".to_owned(), symbol: "seven".to_owned(), id: 7 });
+    set(&mut program);
     program.link().unwrap_or_else(|error| panic!("{error}")).file
 }
 
 /// Runs a program for at most a second of the console's time. Gives how it ended and what it
 /// wrote to the terminal.
 fn run(name: &str, program: &[u8]) -> (Outcome, String) {
+    run_beside(name, program, &[])
+}
+
+/// The same, with other files beside the program's.
+fn run_beside(name: &str, program: &[u8], beside: &[(&str, &[u8])]) -> (Outcome, String) {
     let root = std::env::temp_dir().join(format!("ra-sdk-ps3-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (firmware, files) = (root.join("firmware"), root.join("files"));
@@ -66,6 +77,9 @@ fn run(name: &str, program: &[u8]) -> (Outcome, String) {
     std::fs::create_dir_all(files.join("dev_hdd0")).unwrap();
     std::fs::write(firmware.join("dev_flash/sys/external/liblv2.sprx"), stand_in()).unwrap();
     std::fs::write(files.join("dev_hdd0/program.elf"), program).unwrap();
+    for (name, bytes) in beside {
+        std::fs::write(files.join("dev_hdd0").join(name), bytes).unwrap();
+    }
     let mut kernel = Kernel::new(Places { firmware, files: Some(files) });
     kernel.start("/dev_hdd0/program.elf").unwrap_or_else(|error| panic!("{error}"));
     let outcome = kernel.run(1_000_000_000);
@@ -184,4 +198,131 @@ const THREADS: &str = "
 fn a_thread_is_made_joined_and_gives_what_it_ended_with() {
     let (outcome, _) = run("threads", &program(THREADS));
     assert_eq!(outcome, Outcome::Exit(77), "the argument it was given, and seven");
+}
+
+/// A module: its start counts in its own data, its `add` adds another module's answer, asked
+/// through a pointer to the function, to what it is given, and `number` is a variable of its own.
+const MODULE: &str = "
+    .section .opd
+    .global module_start, add
+    module_start: .quad .module_start, .TOC.@tocbase, 0
+    add:    .quad .add, .TOC.@tocbase, 0
+    .text
+    .module_start:
+            lis   4, number@ha
+            lwz   3, number@l(4)
+            addi  3, 3, 30
+            stw   3, number@l(4)
+            li    3, 0
+            blr
+    .add:   mflr  0
+            std   0, 16(1)
+            stdu  1, -128(1)
+            std   3, 112(1)
+            ld    11, .seven_at@toc(2)
+            std   2, 40(1)
+            lwz   0, 0(11)
+            lwz   2, 4(11)
+            mtctr 0
+            bctrl
+            ld    2, 40(1)
+            ld    4, 112(1)
+            add   3, 3, 4
+            addis 4, 2, one@toc@ha
+            lwz   4, one@toc@l(4)
+            add   3, 3, 4
+            addi  1, 1, 128
+            ld    0, 16(1)
+            mtlr  0
+            blr
+    .section .toc
+    .seven_at: .tc seven[TC], seven
+    .rodata
+    one:    .long 1
+    .data
+    .global number
+    number: .long 10";
+
+fn module() -> Vec<u8> {
+    let mut module = Program::module("a_module");
+    module.add("module.o", &object(MODULE)).unwrap();
+    module.imports.push(Import { library: "stand_in".to_owned(), symbol: "seven".to_owned(), id: 7 });
+    let library = Some("a_module".to_owned());
+    module.exports.push(Export { library: None, symbol: "module_start".to_owned(), id: MODULE_START });
+    module.exports.push(Export { library: library.clone(), symbol: "add".to_owned(), id: 1 });
+    module.variable_exports.push(Export { library, symbol: "number".to_owned(), id: 2 });
+    module.link().unwrap_or_else(|error| panic!("{error}")).file
+}
+
+/// `main` loads the module, calls its start as the kernel names it, calls its function through a
+/// stub, and adds its variable, whose address the loader wrote.
+const LOADS: &str = "
+    .section .opd
+    .global main
+    main:   .quad .main, .TOC.@tocbase, 0
+    .text
+    .main:  mflr  0
+            std   0, 16(1)
+            stdu  1, -160(1)
+            ld    3, .path_at@toc(2)
+            li    4, 0
+            li    5, 0
+            bl    sys_prx_load_module
+            nop
+            std   3, 112(1)
+            li    0, 24
+            std   0, 120(1)
+            li    0, 1
+            std   0, 128(1)
+            li    4, 0
+            addi  5, 1, 120
+            bl    sys_prx_start_module
+            nop
+            ld    11, 136(1)
+            std   2, 40(1)
+            lwz   0, 0(11)
+            lwz   2, 4(11)
+            mtctr 0
+            bctrl
+            ld    2, 40(1)
+            li    0, 2
+            std   0, 128(1)
+            ld    3, 112(1)
+            li    4, 0
+            addi  5, 1, 120
+            bl    sys_prx_start_module
+            nop
+            li    3, 100
+            bl    add
+            nop
+            ld    4, .number_at@toc(2)
+            lwz   4, 0(4)
+            add   3, 3, 4
+            addi  1, 1, 160
+            ld    0, 16(1)
+            mtlr  0
+            blr
+    .section .toc
+    .path_at: .tc path[TC], path
+    .number_at: .tc number[TC], number
+    .rodata
+    path:   .asciz \"/dev_hdd0/module.sprx\"";
+
+#[test]
+fn a_module_is_loaded_started_and_called() {
+    let program = program_with(LOADS, |program| {
+        let import = |symbol: &str, id| Import { library: "a_module".to_owned(), symbol: symbol.to_owned(), id };
+        program.imports.push(import("add", 1));
+        program.variable_imports.push(import("number", 2));
+    });
+    let (outcome, _) = run_beside("module", &program, &[("module.sprx", &module())]);
+    assert_eq!(outcome, Outcome::Exit(100 + 7 + 1 + 10 + 30), "the other module's seven, and the variable its start changed");
+}
+
+#[test]
+fn a_program_without_what_nothing_reaches_runs_the_same() {
+    let small = program_with(HELLO, |program| program.drop_unreached = true);
+    assert!(small.len() <= program(HELLO).len());
+    let (outcome, written) = run("dropped", &small);
+    assert_eq!((outcome, written.as_str()), (Outcome::Exit(42), "hello from our own tools\n"));
 }

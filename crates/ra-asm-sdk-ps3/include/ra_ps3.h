@@ -48,6 +48,15 @@ typedef struct ra_ps3_thread_entry {
     uint32_t thread_data;
 } ra_ps3_thread_entry;
 
+/* What `sys_prx_start_module` is given: the size of this, a command, and an address. By command 1
+ * the kernel writes the address of the descriptor of the module's start, all ones when it has
+ * none; the program calls that and says by command 2 that it did. */
+typedef struct ra_ps3_module_start {
+    uint64_t size;
+    uint64_t command;
+    uint64_t start;
+} ra_ps3_module_start;
+
 /* The process. */
 int sys_process_getpid(void);
 int sys_process_exit(int code);
@@ -81,6 +90,10 @@ int sys_memory_free(uint32_t address);
 
 /* The terminal. */
 int sys_tty_write(uint32_t channel, const void *text, uint32_t size, uint32_t *written);
+
+/* Modules. What the first gives is the module's id, or an error. */
+int sys_prx_load_module(const char *path, uint64_t flags, const void *options);
+int sys_prx_start_module(uint32_t module, uint64_t flags, ra_ps3_module_start *options);
 
 /* Files. */
 int sys_fs_open(const char *path, int flags, uint32_t *file, uint32_t mode, const void *argument, uint64_t size);
