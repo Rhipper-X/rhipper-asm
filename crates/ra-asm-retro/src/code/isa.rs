@@ -68,6 +68,13 @@ impl Insn {
         self.holes.push(Hole { put, at });
     }
 
+    /// Adds a register whose number is a field.
+    pub fn register(&mut self, name: &str, number: u32, put: Put, at: usize) {
+        use std::fmt::Write;
+        let _ = write!(self.text, "{name}{number}");
+        self.holes.push(Hole { put, at });
+    }
+
     pub fn push(&mut self, text: &str) -> &mut Self {
         self.text.push_str(text);
         self
@@ -118,8 +125,15 @@ pub trait Isa: Sync {
         None
     }
 
+    /// What its registers are called before their number, where the number is a field of the
+    /// instruction like any other: `D` of `D3`.
+    fn registers(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// The functions that compare, as `CMP`, with what each condition is of the two operands:
-    /// `("Z", "==")`.
+    /// `("Z", "==")`, or `("LT", "S16<")` where both are in an `S16()`. One that has a single
+    /// operand compares it with 0.
     fn compares(&self) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
         &[]
     }
@@ -233,8 +247,9 @@ pub fn compare(text: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// The key of a statement in a [`Table`], and the numbers that are its holes: hexadecimal ones are
-/// left out of the key but for how many digits they have, and so is the space between words.
-pub fn key(text: &str) -> (String, Vec<(u32, usize)>) {
+/// left out of the key but for how many digits they have, and so is the space between words. The
+/// number of one of the `registers` is one of them, with no digits.
+pub fn key(registers: &[&str], text: &str) -> (String, Vec<(u32, usize)>) {
     let bytes = text.as_bytes();
     let (mut out, mut numbers) = (String::with_capacity(text.len()), Vec::new());
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -258,7 +273,25 @@ pub fn key(text: &str) -> (String, Vec<(u32, usize)>) {
                     out.push('#');
                     out.push(char::from_digit(digits as u32, 16).unwrap_or('8'));
                 }
-                None => out.push_str(token),
+                None => {
+                    // The part of a register that is meant may follow its number: `D3w`.
+                    let register = registers.iter().find_map(|name| {
+                        let rest = token.strip_prefix(name)?;
+                        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                        let (number, part) = rest.split_at(end);
+                        let plain = (number.len() == 1 || !number.starts_with('0')) && part.bytes().all(|b| b.is_ascii_lowercase());
+                        Some((*name, number.parse().ok().filter(|_| plain)?, part))
+                    });
+                    match register {
+                        Some((name, number, part)) => {
+                            numbers.push((number, 0));
+                            out.push_str(name);
+                            out.push('%');
+                            out.push_str(part);
+                        }
+                        None => out.push_str(token),
+                    }
+                }
             }
             i = end;
         } else {
@@ -273,6 +306,7 @@ pub fn key(text: &str) -> (String, Vec<(u32, usize)>) {
 #[derive(Debug, Clone)]
 struct Shape {
     base: Vec<u8>,
+    mode: u8,
     holes: Vec<Hole>,
     tells: Option<&'static str>,
     writes: u16,
@@ -295,14 +329,14 @@ pub struct Made {
 }
 
 /// What a statement does with the program's flow, as the start of its key.
-fn prefix(set: &str, flow: Flow, cond: Option<&str>) -> String {
+fn prefix(registers: &[&str], set: &str, flow: Flow, cond: Option<&str>) -> String {
     let verb = match flow {
         Flow::On | Flow::Back | Flow::Out => "",
         Flow::Goto => "goto",
         Flow::Call => "call",
     };
     match cond {
-        Some(cond) => format!("{set}if({}){verb}:", key(cond).0),
+        Some(cond) => format!("{set}if({}){verb}:", key(registers, cond).0),
         None => format!("{set}{verb}:"),
     }
 }
@@ -315,10 +349,12 @@ impl Table {
                 let Some(insn) = isa.read(&base, 0x1000, mode, *live) else { continue };
                 // Without a target the statement is all there is of a jump: `text` says it.
                 let flow = if insn.target.is_some() { insn.flow } else { Flow::On };
-                let all = shapes.entry(prefix(isa.set(mode), flow, insn.cond.as_deref()) + &key(&insn.text).0).or_default();
+                let names = isa.registers();
+                let start = prefix(names, isa.set(mode), flow, insn.cond.as_deref());
+                let all = shapes.entry(start + &key(names, &insn.text).0).or_default();
                 let base = base[..insn.len].to_vec();
                 if !all.iter().any(|s| s.base == base) {
-                    all.push(Shape { base, holes: insn.holes, tells: insn.tells, writes: insn.writes });
+                    all.push(Shape { base, mode, holes: insn.holes, tells: insn.tells, writes: insn.writes });
                 }
             }
         }
@@ -328,17 +364,24 @@ impl Table {
     /// The encodings of a statement at the address `at`, the best first; `target` is where a jump
     /// or a call goes.
     pub fn make(&self, set: &str, flow: Flow, cond: Option<&str>, text: &str, target: Option<u32>, at: u32) -> Vec<Made> {
-        let start = prefix(set, if target.is_some() { flow } else { Flow::On }, cond);
-        let (name, numbers) = key(text);
-        let of_cond = cond.map(|c| key(c).1).unwrap_or_default();
+        let start = prefix(self.isa.registers(), set, if target.is_some() { flow } else { Flow::On }, cond);
+        let (name, numbers) = self.key(text);
+        let of_cond = cond.map(|c| self.key(c).1).unwrap_or_default();
         let made = self.with(&(start.clone() + &name), &of_cond, &numbers, target, at).filter(|m| !m.is_empty() || target.is_some());
         made.unwrap_or_else(|| {
             // Numbers with fewer digits than the instruction has, or decimal ones.
             widen(text)
                 .iter()
-                .find_map(|wider| self.with(&(start.clone() + &key(wider).0), &of_cond, &numbers_of(wider), target, at))
+                .find_map(|wider| {
+                    let (name, numbers) = self.key(wider);
+                    self.with(&(start.clone() + &name), &of_cond, &numbers, target, at).filter(|m| !m.is_empty())
+                })
                 .unwrap_or_default()
         })
+    }
+
+    pub fn key(&self, text: &str) -> (String, Vec<(u32, usize)>) {
+        key(self.isa.registers(), text)
     }
 
     fn with(&self, name: &str, of_cond: &[(u32, usize)], numbers: &[(u32, usize)], target: Option<u32>, at: u32) -> Option<Vec<Made>> {
@@ -352,19 +395,40 @@ impl Table {
                     return None;
                 }
             }
-            holes.next().is_none().then_some(Made { bytes, which, tells: shape.tells, writes: shape.writes })
+            // Which register it tells of may be one of the numbers.
+            let tells = match shape.tells {
+                Some(_) if !self.isa.registers().is_empty() => self.isa.read(&bytes, at, shape.mode, 0).and_then(|i| i.tells),
+                tells => tells,
+            };
+            holes.next().is_none().then_some(Made { bytes, which, tells, writes: shape.writes })
         };
         self.shapes.get(name).map(|all| all.iter().enumerate().filter_map(|(i, s)| made(i, s)).collect())
     }
 
+    /// The register whose value the flags are of after a statement, wherever the statement is: an
+    /// address that would not fit from some place does not change it.
+    pub fn tells(&self, set: &str, text: &str) -> Option<&'static str> {
+        let (name, numbers) = self.key(text);
+        let shape = self.shapes.get(&(prefix(self.isa.registers(), set, Flow::On, None) + &name))?.first()?;
+        shape.tells?;
+        if self.isa.registers().is_empty() {
+            return shape.tells;
+        }
+        let mut bytes = shape.base.clone();
+        for (hole, (value, _)) in shape.holes.iter().zip(&numbers) {
+            (hole.put)(*value, &mut bytes, hole.at, 0x1000);
+        }
+        self.isa.read(&bytes, 0x1000, shape.mode, 0)?.tells
+    }
+
     /// Whether there is an instruction for such a jump, call or return under the condition.
     pub fn has(&self, set: &str, flow: Flow, cond: Option<&str>, text: &str) -> bool {
-        self.shapes.contains_key(&(prefix(set, flow, cond) + &key(text).0))
+        self.shapes.contains_key(&(prefix(self.isa.registers(), set, flow, cond) + &self.key(text).0))
     }
 
     /// The statements that begin as `text` does, for a message about one there is no instruction for.
     pub fn like(&self, set: &str, text: &str) -> Vec<String> {
-        let (name, _) = key(text);
+        let (name, _) = self.key(text);
         let start: String = name.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
         let mut out: Vec<String> = self
             .shapes
@@ -377,10 +441,6 @@ impl Table {
         out.truncate(4);
         out
     }
-}
-
-fn numbers_of(text: &str) -> Vec<(u32, usize)> {
-    key(text).1
 }
 
 /// The ways to write the numbers of `text` with more digits, or its decimal numbers as hexadecimal
@@ -458,6 +518,13 @@ pub mod put {
         true
     }
 
+    /// An address as a signed pair of bytes, the high one first, from where they are.
+    pub fn be_rel16(value: u32, bytes: &mut [u8], at: usize, here: u32) -> bool {
+        let away = value.wrapping_sub(here.wrapping_add(at as u32)) as i32;
+        be16(away as u32 & 0xffff, bytes, at, here);
+        i16::try_from(away).is_ok()
+    }
+
     /// The amount a signed byte takes away.
     pub fn minus(value: u32, bytes: &mut [u8], at: usize, _: u32) -> bool {
         bytes[at] = value.wrapping_neg() as u8;
@@ -484,9 +551,10 @@ mod tests {
 
     #[test]
     fn a_key_leaves_the_numbers_out() {
-        assert_eq!(key("A = U8(0x0012 + X)"), ("A=U8(#4+X)".to_owned(), vec![(0x12, 4)]));
-        assert_eq!(key("push  A").0, "push A");
-        assert_eq!(key("R1 = 12").0, "R1=12");
+        assert_eq!(key(&[], "A = U8(0x0012 + X)"), ("A=U8(#4+X)".to_owned(), vec![(0x12, 4)]));
+        assert_eq!(key(&[], "push  A").0, "push A");
+        assert_eq!(key(&[], "R1 = 12").0, "R1=12");
+        assert_eq!(key(&["R"], "R1w = R12 + RX + R01"), ("R%w=R%+RX+R01".to_owned(), vec![(1, 0), (12, 0)]));
     }
 
     #[test]

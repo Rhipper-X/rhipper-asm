@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ra_asm_retro::code::{Flow, Table};
-use ra_asm_retro::{m6502, sm83, spc700, w65816, z80};
+use ra_asm_retro::{m68k, m6502, sm83, spc700, w65816, z80};
 
 /// A processor under test, with 64 KB of memory.
 struct Subject {
@@ -63,8 +63,10 @@ fn check(subject: &Subject) {
             let Some(empty) = isa.read(&bytes, subject.at, mode, live) else { continue };
             for hole in &empty.holes {
                 let value = next(&mut random);
-                let _ = [value, value & 0xffff, value & 0x7f, value & 0x7e | 2, 4, 1].iter().any(|v| {
-                    bytes.clone_from(&base);
+                let before = bytes.clone();
+                let near = subject.at + 0x10;
+                let _ = [value, value & 0xffff, value & 0x7f, value & 0x7e | 2, value >> 9 & 7, near, 4, 1].iter().any(|v| {
+                    bytes.clone_from(&before);
                     (hole.put)(*v, &mut bytes, hole.at, subject.at)
                 });
             }
@@ -85,7 +87,7 @@ fn check(subject: &Subject) {
     let folder = std::env::temp_dir().join(format!("ra-asm-retro-native-{}-{}", subject.name, std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let mut c = format!(
-        "#include \"{}.h\"\n#include <stdio.h>\n#include <string.h>\nstatic uint8_t memory[65536];\nstatic unsigned TAKEN;\n{}\n",
+        "#include \"{}.h\"\n#include <stdio.h>\n#include <string.h>\nstatic uint8_t memory[65536 + 16];\nstatic unsigned TAKEN;\n{}\n",
         isa.name(),
         subject.extra
     );
@@ -109,7 +111,7 @@ fn check(subject: &Subject) {
     c.push_str("};\nint main(int argc, char **argv) {\n  uint32_t in[64];\n  static uint8_t pattern[131072];\n  for (uint32_t i = 0; i < 131072; i++) pattern[i] = (uint8_t)(i * 0x9e3779b1u >> 13);\n  FILE *file = fopen(argv[1], \"rb\");\n");
     let count = subject.registers.len();
     let _ = writeln!(c, "  while (fread(in, 4, {}, file) == {}) {{", count + 2, count + 2);
-    c.push_str("    memcpy(memory, pattern + (in[1] & 0xffff), 65536);\n    TAKEN = 0;\n");
+    c.push_str("    memcpy(memory, pattern + (in[1] & 0xffff), 65536);\n    memset(memory + 65536, 0, 16);\n    TAKEN = 0;\n");
     for (i, (name, bits)) in subject.registers.iter().enumerate() {
         let _ = writeln!(c, "    {name} = in[{}]{};", i + 2, if *bits == 1 { " & 1" } else { "" });
     }
@@ -487,6 +489,87 @@ fn the_spc700_in_c_is_the_spc700() {
         at: 0x8000,
         run: |code, _, r, memory| run_spc700(code, r, memory),
         skip: &[],
+    });
+}
+
+/// Memory whose values of several bytes are in this machine's order, as the C has them, with a
+/// little room after its end for one that begins in its last bytes.
+struct Wide<'a> {
+    memory: &'a mut [u8],
+    after: [u8; 16],
+    code: &'a [u8],
+    at: u32,
+}
+
+impl Wide<'_> {
+    fn byte(&mut self, at: usize) -> &mut u8 {
+        if at < 0x1_0000 { &mut self.memory[at] } else { &mut self.after[at - 0x1_0000] }
+    }
+}
+
+impl m68k::Bus for Wide<'_> {
+    fn read(&mut self, at: u32, size: u8) -> u32 {
+        let at = at as usize & 0xffff;
+        (0..usize::from(size)).rev().fold(0, |all, n| all << 8 | u32::from(*self.byte(at + n)))
+    }
+
+    fn write(&mut self, at: u32, size: u8, value: u32) {
+        let at = at as usize & 0xffff;
+        (0..usize::from(size)).for_each(|n| *self.byte(at + n) = (value >> (n * 8)) as u8);
+    }
+
+    fn fetch(&mut self, at: u32) -> u16 {
+        let away = at.wrapping_sub(self.at) as usize;
+        self.code.get(away..away + 2).map_or(0x4e71, |b| u16::from_be_bytes([b[0], b[1]]))
+    }
+}
+
+fn run_m68k(code: &[u8], r: &mut [u32], memory: &mut [u8]) {
+    let mut core = m68k::Core::default();
+    core.d.copy_from_slice(&r[..8]);
+    core.a.copy_from_slice(&r[8..16]);
+    core.pc = 0x8000;
+    core.sr = r[16..21].iter().fold(0x2700, |sr, flag| (sr & 0xffe0) | (sr & 15) << 1 | *flag as u16);
+    core.step(&mut Wide { memory, after: [0; 16], code, at: 0x8000 });
+    r[..8].copy_from_slice(&core.d);
+    r[8..16].copy_from_slice(&core.a);
+    (0..5).for_each(|n| r[16 + n] = u32::from(core.sr >> (4 - n) & 1));
+    r[21] = u32::from(core.pc != 0x8000 + code.len() as u32);
+}
+
+#[test]
+fn the_68000_in_c_is_the_68000() {
+    check(&Subject {
+        name: "68000",
+        table: m68k::table(),
+        registers: &[
+            ("dr[0].l", 32),
+            ("dr[1].l", 32),
+            ("dr[2].l", 32),
+            ("dr[3].l", 32),
+            ("dr[4].l", 32),
+            ("dr[5].l", 32),
+            ("dr[6].l", 32),
+            ("dr[7].l", 32),
+            ("ar[0].l", 32),
+            ("ar[1].l", 32),
+            ("ar[2].l", 32),
+            ("ar[3].l", 32),
+            ("ar[4].l", 32),
+            ("ar[5].l", 32),
+            ("ar[6].l", 32),
+            ("ar[7].l", 32),
+            ("X", 1),
+            ("N", 1),
+            ("Z", 1),
+            ("V", 1),
+            ("C", 1),
+        ],
+        flags: &["X", "N", "Z", "V", "C"],
+        extra: "Reg dr[8], ar[8]; uint8_t *mem_at(uint32_t a) { return memory + (a & 0xffff); } void DIVIDE_BY_ZERO(void) {}",
+        at: 0x8000,
+        run: |code, _, r, memory| run_m68k(code, r, memory),
+        skip: &["SET_SR", "GET_SR", "SET_USP", "GET_USP", "STOP", "RESET"],
     });
 }
 

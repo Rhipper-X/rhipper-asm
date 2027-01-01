@@ -16,6 +16,9 @@ pub mod coleco;
 pub mod gb;
 pub mod lynx;
 pub mod m6502;
+pub mod m68k;
+pub mod md;
+pub mod md_video;
 pub mod nes;
 pub mod pce;
 pub mod psg;
@@ -30,6 +33,7 @@ pub mod superfx;
 pub mod trace;
 pub mod vdp;
 pub mod w65816;
+pub mod ym2612;
 pub mod z80;
 
 use std::path::Path;
@@ -154,6 +158,14 @@ pub static CONSOLES: &[Console] = &[
         open: |rom, beside| Ok(Box::new(snes::Snes::new(rom, beside)?)),
         cpus: || vec![w65816::table(), spc700::table()],
         mend: snes::mend,
+    },
+    Console {
+        name: "md",
+        title: "Mega Drive",
+        extensions: &["md", "gen"],
+        open: |rom, beside| Ok(Box::new(md::MegaDrive::new(rom, beside)?)),
+        cpus: || vec![m68k::table(), z80::table()],
+        mend: md::mend,
     },
 ];
 

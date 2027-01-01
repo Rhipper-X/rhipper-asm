@@ -160,9 +160,16 @@ fn steps(program: &Program, code: &Code, function: &Function, table: &Table, nam
             let was = &lines[before].insn;
             let compared = isa.compares().iter().find_map(|(function, conds)| {
                 let operands = out[before].text.strip_prefix(function)?.strip_prefix('(')?.strip_suffix(')')?;
-                let (left, right) = operands.split_once(", ")?;
-                let operator = conds.iter().find(|(c, _)| c == cond)?.1;
-                Some(format!("{left} {operator} {right}"))
+                let how = conds.iter().find(|(c, _)| c == cond)?.1;
+                let around = how.trim_end_matches(['<', '>', '=', '!']);
+                let operator = &how[around.len()..];
+                let side = |side: &str| if around.is_empty() { side.to_owned() } else { format!("{around}({side})") };
+                let Some((left, right)) = operands.split_once(", ") else {
+                    // Against 0. A register that is known already is not tested, so that one is.
+                    let known = before > 0 && !targets[before] && lines[before - 1].insn.tells == Some(operands);
+                    return (!known).then(|| format!("{} {operator} 0", side(operands)));
+                };
+                Some(format!("{} {operator} {}", side(left), side(right)))
             });
             if let Some(text) = compared.filter(|_| live & was.writes == 0 && out[before].mark.is_empty()) {
                 step.cond = Some(text);
@@ -237,7 +244,7 @@ impl Writer<'_> {
     fn against(&self, i: usize) -> Option<String> {
         let cond = self.steps[i].cond.as_deref()?;
         let other = contrary(self.table.isa, cond);
-        (key(&contrary(self.table.isa, &other)) == key(cond)).then_some(other)
+        (key(&[], &contrary(self.table.isa, &other)) == key(&[], cond)).then_some(other)
     }
 
     fn block(&mut self, lo: usize, hi: usize, depth: usize, around: Option<Loop>, inside: Option<usize>) {

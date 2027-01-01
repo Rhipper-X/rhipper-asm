@@ -634,17 +634,16 @@ impl Reader<'_> {
             return cond.to_owned();
         }
         let say = |text: String| Op { cond: None, verb: Verb::Say(text), which: 0, line };
-        let known = |text: &str| table.make(set, Flow::On, None, text, None, 0x1000);
         for register in isa.tellers() {
             for (flag, told) in isa.told() {
-                if key(&told.replace('R', register)) != key(cond) {
+                if key(&[], &told.replace('R', register)) != key(&[], cond) {
                     continue;
                 }
                 // A label nothing goes to is no other way to here.
                 let goes = |l: usize| body.ops.iter().any(|o| o.verb == Verb::Goto(To::Label(l))) || body.named.values().any(|n| *n == l);
                 let last = body.ops.iter().rev().find(|o| !matches!(o.verb, Verb::Label(l) if !goes(l)));
                 let before = match last {
-                    Some(Op { cond: None, verb: Verb::Say(text), .. }) => known(text).first().and_then(|m| m.tells),
+                    Some(Op { cond: None, verb: Verb::Say(text), .. }) => table.tells(set, text),
                     _ => None,
                 };
                 if before != Some(*register)
@@ -657,10 +656,25 @@ impl Reader<'_> {
         }
         if let Some((left, operator, right)) = compare(cond) {
             for (function, conds) in isa.compares() {
-                let text = format!("{function}({left}, {right})");
-                if let Some((flag, _)) = conds.iter().find(|(_, o)| *o == operator).filter(|_| !known(&text).is_empty()) {
-                    body.ops.push(say(text));
-                    return (*flag).to_owned();
+                for (flag, how) in conds.iter().filter(|(_, o)| o.ends_with(operator)) {
+                    let around = how.trim_end_matches(['<', '>', '=', '!']);
+                    if how.len() != around.len() + operator.len() {
+                        continue;
+                    }
+                    // Without what both sides are in.
+                    let bare = |side: &str| match around {
+                        "" => Some(side.to_owned()),
+                        _ => Some(side.strip_prefix(around)?.strip_prefix('(')?.strip_suffix(')')?.to_owned()),
+                    };
+                    let text = match (right, bare(left), bare(right)) {
+                        ("0", Some(left), _) => format!("{function}({left})"),
+                        (_, Some(left), Some(right)) => format!("{function}({left}, {right})"),
+                        _ => continue,
+                    };
+                    if table.has(set, Flow::On, None, &text) {
+                        body.ops.push(say(text));
+                        return (*flag).to_owned();
+                    }
                 }
             }
         }
