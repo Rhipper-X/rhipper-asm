@@ -21,7 +21,7 @@ pub(crate) fn is_c(from: &Path) -> bool {
     code::read::is_source(from)
 }
 
-fn open(console: &Console, path: &Path, bios: Option<&Path>, save: Option<Vec<u8>>) -> Result<(Box<dyn Machine>, usize)> {
+pub(crate) fn open(console: &Console, path: &Path, bios: Option<&Path>, save: Option<Vec<u8>>) -> Result<(Box<dyn Machine>, usize)> {
     let read = |path: &Path| std::fs::read(path).with_context(|| format!("cannot read {}", path.display()));
     let rom = read(path)?;
     let size = rom.len();

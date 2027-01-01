@@ -107,9 +107,17 @@ fn of_another_model(path: &str) -> bool {
 
 /// The files on the flash of a console of the first model with the firmware unpacked into `folder`.
 pub fn flash(folder: &Path) -> Result<Vec<(usize, String, Vec<u8>)>, String> {
-    let mut all = files(&folder.join("F0"), 0)?;
+    let mut all = flash_at(&folder.join("F0"))?;
     // A new console has nothing on its second partition.
-    all.extend(files(&folder.join("F1"), 1).unwrap_or_default());
+    let mut second = files(&folder.join("F1"), 1).unwrap_or_default();
+    second.retain(|(_, path, _)| !of_another_model(path));
+    all.extend(second);
+    Ok(all)
+}
+
+/// The files of the first model on the first partition of a flash whose root is `root`.
+pub fn flash_at(root: &Path) -> Result<Vec<(usize, String, Vec<u8>)>, String> {
+    let mut all = files(root, 0)?;
     all.retain(|(_, path, _)| !of_another_model(path));
     Ok(all)
 }
@@ -118,21 +126,33 @@ pub fn flash(folder: &Path) -> Result<Vec<(usize, String, Vec<u8>)>, String> {
 /// list of modules it starts for the menu. The first revisions have one program and a text list;
 /// the later ones have a program and a table for each model, of which this is the first's.
 pub fn start_up(folder: &Path) -> Result<(Vec<u8>, &'static str), String> {
+    Ok((stage(folder)?, list(&folder.join("F0"))))
+}
+
+/// The start-up program of the firmware unpacked into `folder`.
+pub fn stage(folder: &Path) -> Result<Vec<u8>, String> {
     let program = |name: &str| kept(&folder.join("PSARDUMPER").join(name));
-    let stage = match program("reboot.bin")? {
-        Some(stage) => stage,
-        None => program("reboot_01g.bin")?.ok_or_else(|| format!("{}: no start-up program", folder.display()))?,
-    };
-    let table = folder.join("F0/kd/pspbtcnf.bin").is_file();
-    Ok((stage, if table { "/kd/pspbtcnf.bin" } else { "/kd/pspbtcnf.txt" }))
+    match program("reboot.bin")? {
+        Some(stage) => Ok(stage),
+        None => program("reboot_01g.bin")?.ok_or_else(|| format!("{}: no start-up program", folder.display())),
+    }
+}
+
+/// The path of the list of modules that the flash whose root is `root` starts for the menu.
+pub fn list(root: &Path) -> &'static str {
+    if root.join("kd/pspbtcnf.bin").is_file() { "/kd/pspbtcnf.bin" } else { "/kd/pspbtcnf.txt" }
 }
 
 impl Console {
     /// The console with the firmware that was unpacked into `folder`, started for its menu.
     pub fn open(folder: &Path, places: Places) -> Result<Self, String> {
-        let all = flash(folder)?;
         let (stage, list) = start_up(folder)?;
-        let mut machine = Machine::new(&stage, &all, list)?;
+        Self::with(&stage, &flash(folder)?, list, places)
+    }
+
+    /// The console with the files `all` on its flash, started by `stage` for the menu of `list`.
+    pub fn with(stage: &[u8], all: &[(usize, String, Vec<u8>)], list: &str, places: Places) -> Result<Self, String> {
+        let mut machine = Machine::new(stage, all, list)?;
         if let Some(path) = &places.stick {
             let image = if let Some(image) = kept(path)? {
                 image

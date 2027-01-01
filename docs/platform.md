@@ -192,8 +192,11 @@ builds them; each goes where the original's was if it fits and in front of the m
 the module's relocations are written anew, in the plain or the packed form the file has. A function's
 address stays the original's, since the kernel knows a system call by it. A thread the original gives
 hardly any stack gets more (`RA_STACK`), as a compiler's frames may be larger. What C has no word for
-stays machine code, and `functions.txt` says why. There is no native program of a whole PSP, so
-`ras export` has nothing to make of a firmware.
+stays machine code, and `functions.txt` says why. A variable a module imports from another is
+named in the C (`OF(V_<library>_<NID>, offset)`), and the lists by which the loader puts its address
+in are written anew for the new code. What the compiler puts in read-only data, a float or a string
+added to the C, goes in front of the module with the functions. There is no native program of a
+whole PSP, so `ras export` has nothing to make of a firmware.
 
 **Dreamcast (`dreamcast`).** Holly: the three interrupt status registers and the masks of the
 three levels; the Maple bus, whose command table is run from RAM (a controller in each port the
@@ -285,6 +288,29 @@ What does not work, or was not tried:
 - Code that a program unpacks into memory is not found; code it copies there as it is, is.
 - Sound was measured as not silent and not listened to through.
 - Nothing was tried on a real console.
+
+## C and back: what made it, how much of it, and whether it starts
+
+Four paths write a program as C and build it again: a PlayStation program or ROM, a PlayStation 2
+disc or ROM, a PSP module or firmware, and a ROM of an older console. Three commands are the same
+for all of them.
+
+- `ras decompile` and `ras rebuild` leave `ras.json` in the folder of the C: the version of `ras`,
+  the input and its hash, a hash of the C as it was written, and the last rebuild. `ras status
+  FOLDER` says whether the folder is current (made by the version that runs, from an input that
+  has not changed) and whether the C was edited since; it fails when it is not current, or when
+  an older build made the folder and it has no stamp.
+- `ras report FOLDER` says how much is C: the functions and bytes that are C and built in, those
+  whose C was written but whose original bytes were kept, and those that are machine code only,
+  with the reasons in a few groups that are the same for every console, and the programs or
+  modules with the least C. The entries of other modules' functions are counted apart. A
+  PlayStation program's folder does not tell built-in from left out, which the report says.
+- `ras boots ORIGINAL REBUILT` runs both from new for the same frames and holds their pictures
+  against each other at each quarter and at the end: the same, close, or different with the first
+  frame where they part. `--pad` presses buttons in both and `--out` keeps the pictures. It takes
+  a PSP firmware's folder or flash, a ROM of an older console and a PlayStation boot ROM. A new
+  PSP with no input stops at the notice that its settings are gone, not at the menu, so that is
+  how far a firmware is compared by default.
 
 ## Carriers
 
