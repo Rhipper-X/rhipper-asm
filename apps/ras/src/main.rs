@@ -521,6 +521,10 @@ enum Command {
     /// Compiles the C that `decompile` wrote of a PlayStation 2 disc or boot ROM, or of PSP modules,
     /// with the console's own compilers, and writes a copy of the disc (an ISO), the ROM or the
     /// modules that runs it.
+    ///
+    /// The C of a ROM of an 8- or 16-bit console or an older handheld needs no compiler: each of
+    /// its statements is an instruction, and the unchanged C gives the ROM back byte for byte. A
+    /// function that no longer fits where it was goes to free room, with a jump where it was.
     Rebuild {
         /// The directory of the C.
         from: PathBuf,

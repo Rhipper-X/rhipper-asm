@@ -204,6 +204,89 @@ beam's status; the clock. The SH-4's own: the three timers on the peripheral clo
 serial port with its FIFO, which is the console's text. A render a program starts ends at once
 with its interrupts.
 
+## The 8- and 16-bit consoles and the older handhelds
+
+These are in a crate of their own, `ra-asm-retro`, and do not go through the IR. A ROM is run in
+the console's machine for a minute (with a window, or without one and buttons pressed at random),
+and what ran is the code; from there the jumps and calls that can be followed are. `ras decompile`
+writes that code as C in which every statement is one instruction (`A = U8(0x10);`,
+`r0 = r1 + (r2 << 0x02);`, `if (Z) goto L_8123;`) with the loops and conditions found over it, and
+the rest of the ROM as data. `ras rebuild` reads the C back with the same table of the processor
+that wrote it, so the unchanged C gives the ROM byte for byte and needs no compiler. A changed
+function that still fits stays where it was; one that grew goes to free room of its bank or
+region, with a jump where it started. The checksum in the header is worked out again.
+
+A header (`<processor>.h`) gives each statement a meaning in C, and a test builds every statement
+of every processor with the host's `clang` and compares it with the interpreter on the same
+registers and memory, 24 times each. The C of a whole ROM is not yet built for a host: it is what
+the ROM is rebuilt from, and what is read and changed.
+
+`ras info`, `ras run` (in a window with picture, sound and a pad, or `--headless`), `ras decompile`
+and `ras rebuild` take a ROM by its file's extension. What a cartridge keeps is `<name>.sav` in the
+folder of `--files`.
+
+| Console | Files | Processor | What is there |
+|---|---|---|---|
+| NES (`nes`) | `.nes` | 6502 | the picture chip by the dot, five voices, bank chips 0, 1, 2, 3, 4, 7, 9, 11, 34, 66 and 71 |
+| Atari 2600 (`a2600`) | `.a26` | 6507 | the TIA by the colour clock, the RIOT, cartridges of 2 to 32 KB with the usual bank switches and the one chip with data fetchers |
+| Atari Lynx (`lynx`) | `.lnx` | 65C02 | Suzy's sprites and arithmetic, Mikey's timers, sound and display; the console's ROM beside it (`--bios`) or a loader of our own |
+| PC Engine (`pce`) | `.pce` | HuC6280 | the tiled plane and sprites, six voices, the timer |
+| Game Boy, Color (`gb`) | `.gb`, `.gbc` | SM83 | the picture by the dot, four voices, bank chips 1, 2, 3 (with its clock) and 5 |
+| Master System, Game Gear (`sms`, `gg`) | `.sms`, `.gg` | Z80 | Sega's picture chip in its fourth mode, the SN76489, the usual bank registers |
+| ColecoVision (`coleco`) | `.col` | Z80 | the TMS9918, the SN76489; needs the console's ROM (`--bios`) |
+| Super Nintendo (`snes`) | `.sfc`, `.smc` | 65816, SPC700 | the picture's eight modes, the sound unit with its own processor, the copy channels, the SuperFX |
+| Mega Drive (`md`) | `.md`, `.gen` | 68000, Z80 | the picture chip, the YM2612 and the SN76489, the pad with three buttons |
+| Game Boy Advance (`gba`) | `.gba` | ARM7TDMI | the six picture modes with sprites, windows and blending, timers, copiers, the six voices, the three kinds of cartridge memory; the console's ROM beside it (`--bios`) or our own answers to its calls |
+
+What was measured, on the ROMs the author has (none is in the repository): how many rebuild to the
+same bytes from the unchanged C, and how much of the code a run executed is in a C function.
+
+| Console | ROMs | Same bytes | Run code in C |
+|---|---|---|---|
+| NES | 1 | 1 | 100% |
+| Atari 2600 | 44 | 44 | 99.9 to 100% |
+| Atari Lynx | 15 | 15 | 100% |
+| PC Engine | 3 | 3 | 100% |
+| Game Boy and Color | 5 | 5 | 100% |
+| Master System | 4 (the console's own ROMs) | 4 | 100% |
+| ColecoVision | 2 | 2 | 100% |
+| Super Nintendo | 3 | 3 | 100% |
+| Mega Drive | 3 | 3 | 100% |
+| Game Boy Advance | 2 | 2 | 100% |
+
+The second measure is a change: a number that a function loads is made another one in the C, the
+ROM is built of it, and the built ROM is run to see whether its picture differs and it still
+plays. That showed on 1 of 1 for the NES, 38 of 44 for the Atari 2600 (the other six were not
+measured), 15 of 15 for the Lynx, 2 of 3 for the PC Engine, 5 of 5 for the Game Boy and its Color,
+2 of 2 for the ColecoVision, 4 of 4 for the Master System's own ROMs, 2 of 3 for the Super
+Nintendo, 2 of 3 for the Mega Drive and 2 of 2 for the Game Boy Advance. Where it did not show,
+none of the forty numbers tried changed a picture in the frames that were run; nothing failed to
+build.
+
+"Run code" is what a minute of play with random buttons reached, which is a part of a game: what
+nothing ran and no jump leads to stays data in the C, and is still rebuilt as it was.
+
+What does not work, or was not tried:
+
+- Bank chips other than those named, and cartridges with a processor of their own other than the
+  SuperFX. The SuperFX's own programs stay data.
+- The Super Nintendo's picture modes of 512 dots are drawn at 256.
+- The Master System: the mode of 224 lines, the FM sound unit, other mappers. No game of the
+  Master System or the Game Gear was at hand; only the console's own ROMs were run.
+- The Mega Drive: the pad with six buttons, cartridges that keep their scores in a serial chip,
+  the second interlace mode; the FM chip is simplified. A few loose encodings stay `RAW(..)`.
+- The Game Boy Advance: the cable, the clock and the sensors some cartridges have, the mosaic, and
+  the limit on sprites a line has time for. A THUMB function that grows by more than its branches
+  reach (2 KB) cannot be placed. Without the console's ROM its less common calls (the arc tangent,
+  the Huffman and filter unpackers, the sound driver's own) are not answered.
+- The Lynx: a changed cartridge runs in this machine and would not start on the console, whose
+  loader checks a signature. Nothing here gets around that.
+- The Atari 2600: most cartridges have no free byte, so a function can change and not grow.
+- The HuC6280's T flag is known only where it is set by its own instruction.
+- Code that a program unpacks into memory is not found; code it copies there as it is, is.
+- Sound was measured as not silent and not listened to through.
+- Nothing was tried on a real console.
+
 ## Carriers
 
 **The interpreter** (`crates/ra-asm-lift/src/run/console.rs`). `ras run` on an image of a
