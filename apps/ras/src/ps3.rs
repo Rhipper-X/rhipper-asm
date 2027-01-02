@@ -323,6 +323,27 @@ pub(crate) fn run(folder: &Path, options: &Run) -> Result<()> {
             kernel.rsx.listed = Some((from, to));
         }
     }
+    // `RAS_PS3_SHAPES=picture` says each shape of one picture as it is drawn: where to, how it is
+    // mixed and tested, its first vertices placed, its textures and its pixels' program. With a
+    // folder after a comma, the picture each shape is drawn to is written there after it.
+    if let Ok(shapes) = std::env::var("RAS_PS3_SHAPES") {
+        let (picture, folder) = shapes.split_once(',').map_or((shapes.as_str(), None), |(picture, folder)| (picture, Some(folder)));
+        if let Ok(picture) = picture.trim().parse() {
+            kernel.rsx.draw.told = Some((picture, folder.map(std::path::PathBuf::from)));
+        }
+    }
+    // `RAS_PS3_LEAVE=from-to,...` leaves shapes out of every picture, by their numbers within it
+    // as `RAS_PS3_SHAPES` says them: the first and the one after the last, or one alone.
+    if let Ok(left) = std::env::var("RAS_PS3_LEAVE") {
+        kernel.rsx.draw.left = left
+            .split(',')
+            .filter_map(|part| {
+                let (from, to) = part.split_once('-').unwrap_or((part, ""));
+                let from: u64 = from.trim().parse().ok()?;
+                Some((from, to.trim().parse().unwrap_or(from + 1)))
+            })
+            .collect();
+    }
     // The firmware's code runs compiled for the host: what earlier runs and `ras port` compiled
     // is loaded, and what this run meets besides is compiled behind it. The interpreter runs all
     // of it only to debug: under the switches that follow or watch a thread an instruction at a

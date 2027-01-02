@@ -668,6 +668,16 @@ one says so through `ra_asm_platform::notice`, a channel that nothing is sent on
 listens, and the bar is drawn on the overlay's own thread. A run without a window has neither, and
 `RAS_PS3_OVERLAY=none` runs in a window without them.
 
+What the graphics chip draws wrongly is found a shape at a time. `RAS_PS3_SHAPES=picture` has a
+run say each shape of that one picture (counted by the pictures shown before it) as it is drawn:
+where it is drawn to, how it is mixed and tested, its arrays, the program that places its
+vertices with the first of them placed, the textures its pixels' program reads with a few of
+their texels, and that program's steps. With a folder after a comma
+(`RAS_PS3_SHAPES=640,shapes`) the picture each shape was drawn to is written there after it as
+`<shape>.png`, so the shape that first goes wrong is the first file that looks wrong.
+`RAS_PS3_LEAVE=6,35-42` draws every picture without those of its shapes, which shows what a
+shape adds.
+
 The firmware's code runs compiled for the host. `lift64::counted` lifts one function of it at a
 time over the record the interpreter works on (`ps3/ppu.rs`, whose `LAYOUT` says where each
 register is) and the table of the pages of memory, and what an instruction does is what the
