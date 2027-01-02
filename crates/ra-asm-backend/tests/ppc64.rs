@@ -4,6 +4,8 @@
 #[path = "support/ppc64.rs"]
 mod support;
 
+use std::fmt::Write;
+
 use support::{assembly, check, check_in, listing, refusal};
 
 const HEAD: &str = "target datalayout = \"E-m:e-Fi64-i64:64-n32:64-S128\"\n";
@@ -503,6 +505,141 @@ good:
     check(&m, "high", &[(&[a, u64::MAX - 5], high(a, u64::MAX - 5)), (&[1 << 63, 1 << 63], high(1 << 63, 1 << 63))]);
     // The slot is the frame's top: the frame is the linkage and the slot, and nothing more.
     check(&m, "entry", &[(&[1], 0)]);
+}
+
+#[test]
+fn what_an_assembly_destroys_holds_none_of_its_operands() {
+    let m = module(
+        "define i64 @f(i64 %a, i64 %b) {
+  %x = mul i64 %a, 3
+  %y = add i64 %b, 5
+  %s = call i64 asm sideeffect \"li 3,0\\0A\\09li 4,0\\0A\\09li 5,0\\0A\\09li 11,0\\0A\\09li 12,0\\0A\\09subf $0,$2,$1\", \"=r,b,b,~{r3},~{r4},~{r5},~{r11},~{r12}\"(i64 %x, i64 %y)
+  ret i64 %s
+}
+",
+    );
+    check(&m, "f", &[(&[100, 7], 288), (&[1, 1], (-3i64) as u64)]);
+    // Nothing is ever in a vector register, so a caller's own are all that matter.
+    let m = |n: u32| module(&format!("define void @f() {{\n  call void asm sideeffect \"nop\", \"~{{v{n}}}\"()\n  ret void\n}}\n"));
+    assert!(listing(&m(19), "f").iter().any(|line| line.contains("nop")));
+    assert!(refusal(&m(20)).contains("destroys `v20`"));
+}
+
+#[test]
+fn what_is_not_there_at_the_same_time_shares_its_place() {
+    let module = "
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+define i64 @add(ptr %p, i64 %a) {
+  %q = getelementptr i64, ptr %p, i64 63
+  store i64 %a, ptr %q
+  %v = load i64, ptr %q
+  %s = add i64 %v, 1
+  ret i64 %s
+}
+define i64 @after(i64 %a) {
+  %x = alloca [64 x i64], align 16
+  %y = alloca [64 x i64], align 16
+  call void @llvm.lifetime.start.p0(i64 512, ptr %x)
+  %r = call i64 @add(ptr %x, i64 %a)
+  call void @llvm.lifetime.end.p0(i64 512, ptr %x)
+  call void @llvm.lifetime.start.p0(i64 512, ptr %y)
+  %s = call i64 @add(ptr %y, i64 %r)
+  call void @llvm.lifetime.end.p0(i64 512, ptr %y)
+  ret i64 %s
+}
+define i64 @round(i64 %a) {
+entry:
+  %x = alloca [64 x i64], align 16
+  %y = alloca [64 x i64], align 16
+  call void @llvm.lifetime.start.p0(i64 512, ptr %x)
+  %r = call i64 @add(ptr %x, i64 %a)
+  br label %loop
+loop:
+  %n = phi i64 [ 0, %entry ], [ %m, %loop ]
+  call void @llvm.lifetime.start.p0(i64 512, ptr %y)
+  %t = call i64 @add(ptr %y, i64 %n)
+  call void @llvm.lifetime.end.p0(i64 512, ptr %y)
+  %m = add i64 %n, 1
+  %done = icmp eq i64 %m, 5
+  br i1 %done, label %out, label %loop
+out:
+  %q = getelementptr i64, ptr %x, i64 63
+  %v = load i64, ptr %q
+  call void @llvm.lifetime.end.p0(i64 512, ptr %x)
+  ret i64 %v
+}
+";
+    let frame = |function: &str| -> i64 {
+        let code = listing(module, function);
+        let line = code.iter().find(|line| line.contains("stdu")).expect("a frame").clone();
+        line.split(['\t', ' ', ',', '(']).find_map(|word| word.parse::<i64>().ok().filter(|size| *size < 0)).expect("its size").abs()
+    };
+    assert!((512..1024).contains(&frame("after")), "{}", frame("after"));
+    assert!(frame("round") > 1024, "{}", frame("round"));
+    check(module, "after", &[(&[5], 7)]);
+    check(module, "round", &[(&[77], 77)]);
+}
+
+/// More values at once than there are registers: the numbers and addresses among them are made
+/// again, and the slots of the others are used again after them.
+#[test]
+fn more_values_than_registers_keep_what_they_are() {
+    let mut module = String::from(
+        "declare i64 @none(i64)\ndefine i64 @many(i64 %a, ptr %p) {\n  %s0 = alloca i64\n  store i64 9, ptr %s0\n  %w0 = add i64 0, 0\n",
+    );
+    for round in 0..3u32 {
+        for n in 0..40u32 {
+            let _ = writeln!(module, "  %v{round}_{n} = mul i64 %a, {}", 3 + n + 100 * round);
+        }
+        let _ = writeln!(module, "  %t{round}_0 = load i64, ptr %s0");
+        for n in 0..40u32 {
+            let _ = writeln!(module, "  %x{round}_{n} = xor i64 %t{round}_{n}, %v{round}_{}", 39 - n);
+            let _ = writeln!(module, "  %t{round}_{} = add i64 %x{round}_{n}, {}", n + 1, 0x1_2345 + n);
+        }
+        let _ = writeln!(module, "  %w{} = add i64 %w{round}, %t{round}_40", round + 1);
+    }
+    module += "  ret i64 %w3\n}\n";
+    let expected = |a: u64| {
+        (0..3u64).fold(0u64, |sum, round| {
+            sum.wrapping_add((0..40u64).fold(9u64, |t, n| (t ^ a.wrapping_mul(3 + 39 - n + 100 * round)).wrapping_add(0x1_2345 + n)))
+        })
+    };
+    check(&module, "many", &[(&[1, 0], expected(1)), (&[0xdead_beef_0123, 0], expected(0xdead_beef_0123))]);
+}
+
+#[test]
+fn an_integer_of_sixteen_bytes_in_memory() {
+    let m = module(
+        "@one = constant i128 9, align 16
+define i64 @g() {
+  %v = load i128, ptr @one, align 16
+  %t = trunc i128 %v to i64
+  %high = lshr i128 %v, 64
+  %h = trunc i128 %high to i64
+  %r = sub i64 %t, %h
+  ret i64 %r
+}
+define i64 @f(i64 %a, i64 %b) {
+  %from = alloca [2 x i64], align 16
+  %to = alloca i128, align 16
+  %second = getelementptr inbounds i8, ptr %from, i64 8
+  store i64 %a, ptr %from, align 16
+  store i64 %b, ptr %second, align 8
+  %v = load i128, ptr %from, align 16
+  store i128 %v, ptr %to, align 1
+  %w = load i128, ptr %to, align 1
+  %high = lshr i128 %w, 64
+  %h = trunc i128 %high to i64
+  %l = trunc i128 %w to i64
+  %m = mul i64 %h, 1000
+  %r = add i64 %m, %l
+  ret i64 %r
+}
+",
+    );
+    check(&m, "f", &[(&[12, 34], 12034)]);
+    check(&m, "g", &[(&[], 9)]);
 }
 
 #[test]

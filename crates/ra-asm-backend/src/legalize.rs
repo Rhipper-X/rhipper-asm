@@ -79,6 +79,10 @@ struct Lower<'a> {
     signed: HashMap<V, u32>,
     /// The parts of each local that is a struct or an array, in the order of its fields.
     aggs: HashMap<u32, Vec<Val>>,
+    /// The place in the frame each `alloca` shares with others, and the slot of each place that
+    /// has one.
+    places: HashMap<u32, u32>,
+    placed: HashMap<u32, u32>,
 }
 
 type Res<T> = Result<T, Error>;
@@ -686,6 +690,7 @@ impl Lower<'_> {
         let shape = self.shape(ty)?;
         if let Type::Int(bits) = ty
             && !matches!(bits, 1 | 8 | 16 | 32 | 64)
+            && (*bits != 128 || self.caps.word != 64)
         {
             return self.err(format!("an i{bits} in memory"));
         }
@@ -1988,9 +1993,22 @@ impl Lower<'_> {
                     if align > most {
                         return self.err(format!("an alloca with align {align}: the stack holds nothing aligned to more than {most}"));
                     }
-                    self.func.slots.push((size as u32, align as u32));
+                    let (size, align) = (size as u32, align as u32);
+                    let place = inst.dst.and_then(|local| self.places.get(&local).copied());
+                    let slot = match place.and_then(|place| self.placed.get(&place).copied()) {
+                        Some(slot) => {
+                            let held = &mut self.func.slots[slot as usize];
+                            *held = (held.0.max(size), held.1.max(align));
+                            slot
+                        }
+                        None => {
+                            self.func.slots.push((size, align));
+                            self.func.slots.len() as u32 - 1
+                        }
+                    };
+                    self.placed.extend(place.map(|place| (place, slot)));
                     let v = self.fresh();
-                    self.push(Inst::Frame(v, self.func.slots.len() as u32 - 1, 0));
+                    self.push(Inst::Frame(v, slot, 0));
                     Some(Val::I(v))
                 }
                 InstKind::Gep { base_ty, ptr, indices } => {
@@ -2242,6 +2260,8 @@ pub fn lower(module: &Module, function: &Function, caps: Caps) -> Result<Func, E
         narrow: HashMap::new(),
         signed: HashMap::new(),
         aggs: HashMap::new(),
+        places: crate::lifetimes::places(function),
+        placed: HashMap::new(),
     };
     if function.varargs {
         return lower.err(format!("@{}: a function that takes a variable number of arguments", function.name));

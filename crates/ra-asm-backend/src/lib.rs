@@ -192,6 +192,7 @@ mod data;
 pub mod ir;
 mod legalize;
 mod lex;
+mod lifetimes;
 pub mod lir;
 mod ll;
 mod ppc64;

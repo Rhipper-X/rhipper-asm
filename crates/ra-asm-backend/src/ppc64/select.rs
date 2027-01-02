@@ -11,6 +11,8 @@
 //! processor: a value crosses through a doubleword of the frame.
 
 use super::{ARG_REGS, CALLEE_SAVED, CALLER_SAVED, DOUBLE, FPR, INT, Kind, MI, Place, PowerPc64, SINGLE, StackOp, Test, Where};
+use std::collections::{HashMap, HashSet};
+
 use crate::Error;
 use crate::lir::{AbiVal, AsmOperand, AsmPlace, B, Callee, Class, Cond, Conv, FOp, Func, Inst, Mem, Op, Rhs, Term, V};
 use crate::regalloc::{Reg, Role};
@@ -46,6 +48,32 @@ struct Sel<'a> {
     frame: Frame,
     /// The inline assemblies so far: each one's labels are its own.
     assemblies: u32,
+    /// The registers that are only ever the address of a place in a slot, and that place: a load
+    /// or a store names the place itself.
+    places: HashMap<V, (u32, i32)>,
+    /// Those of them that something else reads, which are made.
+    made: HashSet<V>,
+    /// The registers that only ever hold a number, and it.
+    numbers: HashMap<V, u64>,
+    /// The registers that only ever hold the low 32 bits of another that is written once, and
+    /// that other, with whether the bits over them are the sign's.
+    widened: HashMap<V, (V, bool)>,
+}
+
+/// The one instruction that leaves of a register the bits a mask has, if there is one.
+fn masked(mask: u64) -> Option<String> {
+    let run = |mask: u64| mask != 0 && (mask >> mask.trailing_zeros()).wrapping_add(1).is_power_of_two();
+    if mask == 0 || mask == u64::MAX {
+        None
+    } else if mask & 1 != 0 && run(mask) {
+        Some(format!("clrldi\t{{0}},{{1}},{}", mask.leading_zeros()))
+    } else if run(!mask) && !mask & 1 != 0 {
+        Some(format!("rldicr\t{{0}},{{1}},0,{}", 63 - mask.trailing_zeros()))
+    } else if u32::try_from(mask).is_ok() && run(mask) {
+        Some(format!("rlwinm\t{{0}},{{1}},0,{},{}", mask.leading_zeros() - 32, 31 - mask.trailing_zeros()))
+    } else {
+        None
+    }
 }
 
 fn v(v: V) -> Reg {
@@ -131,6 +159,27 @@ impl Sel<'_> {
     }
 
     fn bin(&mut self, op: Op, d: V, a: V, b: Rhs) {
+        // A number in a register is as good as one in the instruction, if there is room there.
+        let (a, b) = match b {
+            Rhs::V(b) if !matches!(op, Op::Sub | Op::Shl | Op::Lshr | Op::Ashr) && !self.numbers.contains_key(&b) => {
+                if self.numbers.contains_key(&a) { (b, Rhs::V(a)) } else { (a, Rhs::V(b)) }
+            }
+            b => (a, b),
+        };
+        let number = match b {
+            Rhs::V(b) => self.numbers.get(&b).copied(),
+            Rhs::Imm(b) => Some(i64::from(b as i32) as u64),
+        };
+        if op == Op::And
+            && let Some(text) = number.and_then(masked)
+        {
+            self.push(plain(text, &[(v(d), Def), (v(a), Use)]));
+            return;
+        }
+        let b = match number {
+            Some(number) if (-0x8000..0x8000).contains(&(number as i64)) => Rhs::Imm(number as u32),
+            _ => b,
+        };
         let regs = |b: V| [(v(d), Def), (v(a), Use), (v(b), Use)];
         let two = [(v(d), Def), (v(a), Use)];
         let b = match b {
@@ -206,6 +255,48 @@ impl Sel<'_> {
     fn compare(&mut self, cond: Cond, a: V, b: Rhs) -> (Test, bool) {
         let signed = matches!(cond, Cond::Slt | Cond::Sle | Cond::Sgt | Cond::Sge);
         let unsigned = matches!(cond, Cond::Ult | Cond::Ule | Cond::Ugt | Cond::Uge);
+        if !self.compare_words(signed, unsigned, a, b) {
+            self.compare_whole(signed, unsigned, a, b);
+        }
+        match cond {
+            Cond::Eq => (Test::Eq, true),
+            Cond::Ne => (Test::Eq, false),
+            Cond::Slt | Cond::Ult => (Test::Lt, true),
+            Cond::Sge | Cond::Uge => (Test::Lt, false),
+            Cond::Sgt | Cond::Ugt => (Test::Gt, true),
+            Cond::Sle | Cond::Ule => (Test::Gt, false),
+        }
+    }
+
+    /// Compares the low words of what two registers were widened from, where both were alike
+    /// and as the condition needs them.
+    fn compare_words(&mut self, signed: bool, unsigned: bool, a: V, b: Rhs) -> bool {
+        let Some(&(a, sign)) = self.widened.get(&a) else { return false };
+        if signed && !sign || unsigned && sign {
+            return false;
+        }
+        let number = match b {
+            Rhs::Imm(b) => Some(i64::from(b as i32)),
+            Rhs::V(b) => self.numbers.get(&b).map(|&number| number as i64),
+        };
+        match (number, b) {
+            (Some(number), _) if sign && fits16(number) => self.push(plain(format!("cmpwi\t{{0}},{number}"), &[(v(a), Use)])),
+            (Some(number), _) if !sign && (0..0x1_0000).contains(&number) => {
+                self.push(plain(format!("cmplwi\t{{0}},{number}"), &[(v(a), Use)]));
+            }
+            (None, Rhs::V(b))
+                if let Some(&(b, other)) = self.widened.get(&b)
+                    && sign == other =>
+            {
+                let name = if sign { "cmpw" } else { "cmplw" };
+                self.push(plain(format!("{name}\t{{0}},{{1}}"), &[(v(a), Use), (v(b), Use)]));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn compare_whole(&mut self, signed: bool, unsigned: bool, a: V, b: Rhs) {
         let name = if unsigned { "cmpld" } else { "cmpd" };
         match b {
             Rhs::V(b) => self.push(plain(format!("{name}\t{{0}},{{1}}"), &[(v(a), Use), (v(b), Use)])),
@@ -220,14 +311,6 @@ impl Sel<'_> {
                     self.through_r0(b, &format!("{name}\t{{0}},0"), &regs);
                 }
             }
-        }
-        match cond {
-            Cond::Eq => (Test::Eq, true),
-            Cond::Ne => (Test::Eq, false),
-            Cond::Slt | Cond::Ult => (Test::Lt, true),
-            Cond::Sge | Cond::Uge => (Test::Lt, false),
-            Cond::Sgt | Cond::Ugt => (Test::Gt, true),
-            Cond::Sle | Cond::Ule => (Test::Gt, false),
         }
     }
 
@@ -247,6 +330,12 @@ impl Sel<'_> {
             (Mem::F32, false) => ("stfs", false),
             (Mem::F64, false) => ("stfd", false),
         };
+        if let Some(&(slot, at)) = self.places.get(&addr) {
+            let kind = Kind::Stack(StackOp::Access(name, fours), Place::Slot(slot, at + off));
+            let regs = vec![(v(value), if load { Def } else { Use })];
+            self.push(MI { kind, text: String::new(), regs, clobbers: 0, toc: None });
+            return;
+        }
         let regs = [(v(value), if load { Def } else { Use }), (v(addr), Use)];
         if fits16(i64::from(off)) && (!fours || off % 4 == 0) {
             self.push(plain(format!("{name}\t{{0}},{off}({{1}})"), &regs));
@@ -374,6 +463,9 @@ impl Sel<'_> {
                 }
                 // Nothing of these lives from one instruction to the next.
                 "ctr" | "xer" | "memory" | "cc" | "cr0" | "cr1" | "cr5" | "cr6" | "cr7" => {}
+                // No value of a function's is ever in the vector unit, but the registers of it
+                // that a function keeps for its caller are not saved.
+                _ if name.strip_prefix('v').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n < 20) => {}
                 _ => match named(name) {
                     Some(reg) if ![1, 2, 13].contains(&reg) => mask |= 1 << reg,
                     _ => return Err(refuse(format!("that destroys `{name}`"))),
@@ -381,12 +473,14 @@ impl Sel<'_> {
             }
         }
         self.frame.saved |= (mask | destroyed) & CALLEE_SAVED;
+        // The text may write such a register before it has read its operands: none is in one.
+        regs.extend((0..64).filter(|unit| mask >> unit & 1 != 0).map(|unit| (Reg::P(unit), Tmp)));
         let text = self.assembly_text(text, &fields)?;
         if !text.is_empty() {
-            self.push(MI { kind: Kind::Plain, text, regs, clobbers: mask, toc: None });
+            self.push(MI { kind: Kind::Plain, text, regs, clobbers: 0, toc: None });
         } else if !regs.is_empty() {
             // No instruction, and still the place where the registers are read and written.
-            self.push(MI { kind: Kind::Plain, text: String::new(), regs, clobbers: mask, toc: None });
+            self.push(MI { kind: Kind::Plain, text: String::new(), regs, clobbers: 0, toc: None });
         }
         self.out.extend(after);
         Ok(())
@@ -519,6 +613,7 @@ impl Sel<'_> {
                 let toc = Some((symbol.clone(), i64::from(*addend)));
                 self.push(MI { kind: Kind::Plain, text: text.to_owned(), regs: vec![(v(*d), Def)], clobbers: 0, toc });
             }
+            Inst::Frame(d, ..) if self.places.contains_key(d) && !self.made.contains(d) => {}
             Inst::Frame(d, slot, off) => {
                 let kind = Kind::Stack(StackOp::Addr, Place::Slot(*slot, *off));
                 self.push(MI { kind, text: String::new(), regs: vec![(v(*d), Def)], clobbers: 0, toc: None });
@@ -690,7 +785,72 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
             Class::D => DOUBLE,
         })
         .collect();
-    let mut sel = Sel { target, name: &func.name, out: Vec::new(), classes, frame: Frame::default(), assemblies: 0 };
+    let (mut places, mut made) = (HashMap::new(), HashSet::new());
+    let mut writes: HashMap<V, u32> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        if let Inst::Frame(d, slot, off) = *inst {
+            places.insert(d, (slot, off));
+        }
+        inst.regs(&mut |_| {}, &mut |v| *writes.entry(v).or_default() += 1);
+        match inst {
+            Inst::Load { .. } => {}
+            Inst::Store { src, .. } => {
+                made.insert(*src);
+            }
+            _ => inst.regs(
+                &mut |v| {
+                    made.insert(v);
+                },
+                &mut |_| {},
+            ),
+        }
+    }
+    places.retain(|d, _| writes[d] == 1);
+    for block in &func.blocks {
+        let mut note = |v: V| {
+            made.insert(v);
+        };
+        match &block.term {
+            Term::Br(_, a, b, ..) => {
+                note(*a);
+                if let Rhs::V(b) = b {
+                    note(*b);
+                }
+            }
+            Term::Ret(Some(value)) => value.each(&mut note),
+            _ => {}
+        }
+    }
+    let once = |v: V| writes.get(&v) == Some(&1);
+    let mut numbers = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        match *inst {
+            Inst::Const(d, number) if once(d) => numbers.insert(d, u64::from(number)),
+            Inst::Const64(d, number) if once(d) => numbers.insert(d, number),
+            _ => None,
+        };
+    }
+    let mut params = HashSet::new();
+    for param in &func.params {
+        param.each(&mut |v| {
+            params.insert(v);
+        });
+    }
+    // A parameter is written once too, if no instruction writes it.
+    let steady = |v: V| if params.contains(&v) { !writes.contains_key(&v) } else { once(v) };
+    let mut widened = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        let (d, s, signed) = match *inst {
+            Inst::Ext { dst, src, bits: 32, signed } => (dst, src, signed),
+            Inst::Bin(Op::And, d, s, Rhs::V(mask)) if numbers.get(&mask) == Some(&0xffff_ffff) => (d, s, false),
+            _ => continue,
+        };
+        if once(d) && steady(s) {
+            widened.insert(d, (s, signed));
+        }
+    }
+    let frame = Frame::default();
+    let mut sel = Sel { target, name: &func.name, out: Vec::new(), classes, frame, assemblies: 0, places, made, numbers, widened };
     // The place of each block in the layout.
     let mut place = vec![usize::MAX; func.blocks.len()];
     for (n, &block) in func.order.iter().enumerate() {
@@ -726,5 +886,36 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
         }
         succs.push(to);
     }
+    drop_unread(&mut blocks);
     Ok(Selected { blocks, succs, classes: sel.classes, frame: sel.frame })
+}
+
+/// Takes out what makes only a register that nothing reads: numbers that went into the
+/// instructions that read them, and what was widened for a comparison of words.
+fn drop_unread(blocks: &mut [Vec<MI>]) {
+    const MAKES: [&str; 14] =
+        ["li", "lis", "ori", "oris", "addi", "clrldi", "rldicr", "rlwinm", "extsw", "extsh", "extsb", "sldi", "and", "add"];
+    let only_makes = |mi: &MI| match &mi.kind {
+        Kind::Copy(_) => matches!(mi.regs[1].0, Reg::V(_)),
+        Kind::Stack(StackOp::Addr, _) => true,
+        Kind::Plain => mi.text.lines().all(|line| MAKES.contains(&line.split('\t').next().unwrap_or_default())),
+        _ => false,
+    };
+    loop {
+        let mut read: HashSet<V> = HashSet::new();
+        for (reg, role) in blocks.iter().flatten().flat_map(|mi| &mi.regs) {
+            if let (Reg::V(v), Use | UseDef) = (reg, role) {
+                read.insert(*v);
+            }
+        }
+        let unread = |mi: &MI| {
+            let mut made = mi.regs.iter().filter(|(_, role)| !matches!(role, Use));
+            mi.clobbers == 0 && only_makes(mi) && made.all(|(reg, role)| matches!((reg, role), (Reg::V(v), Def) if !read.contains(v)))
+        };
+        let before: usize = blocks.iter().map(Vec::len).sum();
+        blocks.iter_mut().for_each(|block| block.retain(|mi| !unread(mi)));
+        if blocks.iter().map(Vec::len).sum::<usize>() == before {
+            return;
+        }
+    }
 }

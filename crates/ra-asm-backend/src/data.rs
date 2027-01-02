@@ -39,6 +39,14 @@ impl Data<'_> {
 
     /// The low `size` bytes of a number in the machine's order.
     fn number(&mut self, value: u64, size: u64) {
+        // Of more than a doubleword only the low one is ever anything but zeros.
+        if size > 8 {
+            let (high, low) = (0, value);
+            let (first, second) = if self.module.layout.big_endian { (high, low) } else { (low, high) };
+            self.number(first, size - 8);
+            self.number(second, 8);
+            return;
+        }
         let size = size as usize;
         if self.module.layout.big_endian {
             self.bytes(&value.to_be_bytes()[8 - size..]);

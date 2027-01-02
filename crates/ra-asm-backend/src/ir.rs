@@ -348,6 +348,7 @@ impl Module {
                 16 => 2,
                 32 => 4,
                 64 => 8,
+                128 if self.layout.ptr_bytes == 8 => 16,
                 _ => return Err(format!("an i{bits} in memory")),
             },
             Type::Float => 4,

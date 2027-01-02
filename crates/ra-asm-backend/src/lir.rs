@@ -11,7 +11,7 @@
 //! an [`Inst::Const64`] and never an [`Inst::Const`], the shifts count below 64, and the
 //! conversions between integers and floating point are of 64-bit integers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A virtual register.
 pub type V = u32;
@@ -547,6 +547,154 @@ pub fn join_moves(func: &mut Func) {
             }
         }
     }
+}
+
+/// How many instructions write each register; a parameter is written where the function starts.
+pub fn writes(func: &Func) -> Vec<u32> {
+    let mut writes = vec![0u32; func.classes.len()];
+    for param in &func.params {
+        param.each(&mut |v| writes[v as usize] += 1);
+    }
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        inst.regs(&mut |_| {}, &mut |v| writes[v as usize] += 1);
+    }
+    writes
+}
+
+/// Has what reads a copy read what it was made from: anywhere, where that is written once as the
+/// copy is, and else as far as the block goes before it is written again.
+pub fn forward_copies(func: &mut Func) {
+    let writes = writes(func);
+    let once = |v: V| writes[v as usize] == 1;
+    let mut from: HashMap<V, V> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        if let Inst::Copy(d, s) = *inst
+            && once(d)
+            && once(s)
+            && func.classes[d as usize] == func.classes[s as usize]
+        {
+            from.insert(d, s);
+        }
+    }
+    let first = |mut v: V| {
+        // No ring, but in code no path reaches.
+        for _ in 0..1000 {
+            let Some(&s) = from.get(&v) else { break };
+            v = s;
+        }
+        v
+    };
+    for block in &mut func.blocks {
+        let mut here: HashMap<V, V> = HashMap::new();
+        for inst in &mut block.insts {
+            let mut written = Vec::new();
+            inst.regs(&mut |_| {}, &mut |v| written.push(v));
+            inst.each_mut(&mut |v| {
+                if !written.contains(v) {
+                    *v = first(*v);
+                    *v = here.get(v).copied().unwrap_or(*v);
+                }
+            });
+            here.retain(|_, s| !written.contains(s));
+            if let Inst::Copy(d, s) = *inst
+                && once(d)
+                && d != s
+                && func.classes[d as usize] == func.classes[s as usize]
+            {
+                here.insert(d, s);
+            }
+        }
+        let read = |v: &mut V| {
+            *v = first(*v);
+            *v = here.get(v).copied().unwrap_or(*v);
+        };
+        if let Term::Br(_, a, b, ..) = &mut block.term {
+            read(a);
+            if let Rhs::V(b) = b {
+                read(b);
+            }
+        }
+    }
+}
+
+/// What a register is the sum of: another register or the address of a slot, and a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    Reg(V),
+    Slot(u32),
+}
+
+/// Gives each load and store the register its address was first made from, with the numbers that
+/// were added since as its displacement, where `reaches` says that an access of that kind has
+/// room for it; and makes the address of a place in a slot in one step. Only of registers that
+/// are written once, whose value is the same wherever it is read.
+pub fn fold_addresses(func: &mut Func, reaches: impl Fn(i64, Mem) -> bool) {
+    let writes = writes(func);
+    let once = |v: V| writes[v as usize] == 1;
+    let mut made: HashMap<V, (Base, i64)> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        let (d, from) = match *inst {
+            Inst::Frame(d, slot, off) => (d, (Base::Slot(slot), i64::from(off))),
+            Inst::Copy(d, s) if once(s) => (d, (Base::Reg(s), 0)),
+            Inst::Bin(Op::Add, d, a, Rhs::Imm(n)) if once(a) => (d, (Base::Reg(a), i64::from(n as i32))),
+            Inst::Bin(Op::Sub, d, a, Rhs::Imm(n)) if once(a) => (d, (Base::Reg(a), -i64::from(n as i32))),
+            _ => continue,
+        };
+        if once(d) {
+            made.insert(d, from);
+        }
+    }
+    // From a register to the first of the sums it is the last of.
+    let root = |v: V| {
+        let (mut base, mut off) = (Base::Reg(v), 0i64);
+        // Each is written once, by what was there before it: no ring, but for code that no
+        // path reaches.
+        for _ in 0..1000 {
+            let Base::Reg(reg) = base else { break };
+            let Some(&(next, step)) = made.get(&reg) else { break };
+            (base, off) = (next, off.saturating_add(step));
+        }
+        (base, off)
+    };
+    let mut classes = std::mem::take(&mut func.classes);
+    for block in &mut func.blocks {
+        let mut out = Vec::with_capacity(block.insts.len());
+        for mut inst in std::mem::take(&mut block.insts) {
+            match &mut inst {
+                Inst::Load { addr, off, mem, .. } | Inst::Store { addr, off, mem, .. } => {
+                    let (base, more) = root(*addr);
+                    let total = more.saturating_add(i64::from(*off));
+                    if let Ok(whole) = i32::try_from(total)
+                        && reaches(total, *mem)
+                    {
+                        match base {
+                            Base::Reg(reg) => (*addr, *off) = (reg, whole),
+                            Base::Slot(slot) => {
+                                // A register for this place alone, which the target need not make.
+                                classes.push(Class::I);
+                                let here = classes.len() as V - 1;
+                                out.push(Inst::Frame(here, slot, whole));
+                                (*addr, *off) = (here, 0);
+                            }
+                        }
+                    }
+                }
+                Inst::Bin(Op::Add | Op::Sub, d, _, Rhs::Imm(_)) => {
+                    let d = *d;
+                    if made.contains_key(&d)
+                        && let (Base::Slot(slot), off) = root(d)
+                        && let Ok(off) = i32::try_from(off)
+                    {
+                        inst = Inst::Frame(d, slot, off);
+                    }
+                }
+                _ => {}
+            }
+            out.push(inst);
+        }
+        block.insts = out;
+    }
+    func.classes = classes;
 }
 
 /// Takes out the instructions whose results nothing reads, until none is left.

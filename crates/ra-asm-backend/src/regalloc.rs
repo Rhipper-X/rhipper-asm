@@ -15,7 +15,9 @@
 //! When no unit is free, the interval that ends last goes to a slot of the frame: each
 //! instruction that reads it loads it into a register of its own just before, each that writes
 //! it stores it just after, and the scan runs again. Those short registers are never spilled,
-//! so the scan ends.
+//! so the scan ends. A value that one instruction makes of nothing (a number, an address) has no
+//! slot: it is made again where it is read. In the end, slots whose values are never there at
+//! the same time are one.
 
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +46,15 @@ pub trait MachInst {
     fn clobbers(&self) -> u64;
     /// Whether this is a move from its first register to its second.
     fn is_copy(&self) -> bool;
+    /// Whether this writes the one register it names with what would be the same wherever in the
+    /// function it was written, at no more cost than a load.
+    fn is_constant(&self) -> bool {
+        false
+    }
+    /// The slot of the allocator's that this loads from, or else stores to.
+    fn slot(&mut self) -> Option<(&mut u32, bool)> {
+        None
+    }
 }
 
 pub trait Machine<I> {
@@ -55,6 +66,11 @@ pub trait Machine<I> {
     /// stores it.
     fn load(&self, slot: u32, class: u8, to: Reg) -> I;
     fn store(&self, slot: u32, class: u8, from: Reg) -> I;
+    /// Whether [`MachInst::slot`] says of each instruction which slot it names, so that slots may
+    /// be shared.
+    fn names_slots(&self) -> bool {
+        false
+    }
 }
 
 /// A function's instructions in the order they are laid out.
@@ -194,9 +210,79 @@ fn analyse<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M) -> (Vec<Inte
     (intervals, blocked)
 }
 
+/// Puts values that are never in the frame at the same time in the same slot, and gives what
+/// slots are left.
+fn share_slots<I: MachInst>(code: &mut Code<I>, slots: &[u8]) -> Vec<u8> {
+    let words = slots.len().div_ceil(64).max(1);
+    let count = code.blocks.len();
+    let (mut live_in, mut killed) = (vec![vec![0u64; words]; count], vec![vec![0u64; words]; count]);
+    for (b, block) in code.blocks.iter_mut().enumerate() {
+        for (&mut slot, loads) in block.iter_mut().filter_map(MachInst::slot) {
+            if !loads {
+                set_bit(&mut killed[b], slot);
+            } else if !bit(&killed[b], slot) {
+                set_bit(&mut live_in[b], slot);
+            }
+        }
+    }
+    let mut live_out = vec![vec![0u64; words]; count];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..count).rev() {
+            for &succ in &code.succs[b] {
+                for w in 0..words {
+                    let add = live_in[succ][w] & !live_out[b][w];
+                    if add != 0 {
+                        live_out[b][w] |= add;
+                        live_in[b][w] |= add & !killed[b][w];
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    // Which others are there when each is written.
+    let mut against = vec![vec![0u64; words]; slots.len()];
+    for (b, block) in code.blocks.iter_mut().enumerate() {
+        let mut live = live_out[b].clone();
+        for (&mut slot, loads) in block.iter_mut().rev().filter_map(MachInst::slot) {
+            if loads {
+                set_bit(&mut live, slot);
+                continue;
+            }
+            live[slot as usize / 64] &= !(1 << (slot % 64));
+            for (w, live) in live.iter().enumerate() {
+                against[slot as usize][w] |= live;
+            }
+        }
+    }
+    for slot in 0..slots.len() {
+        for other in 0..slots.len() {
+            if bit(&against[slot], other as u32) {
+                set_bit(&mut against[other], slot as u32);
+            }
+        }
+    }
+    let mut given: Vec<u32> = Vec::new();
+    let mut left: Vec<u8> = Vec::new();
+    for (slot, &class) in slots.iter().enumerate() {
+        let taken: HashSet<u32> = (0..slot).filter(|&other| bit(&against[slot], other as u32)).map(|other| given[other]).collect();
+        let free = (0..left.len() as u32).find(|&at| !taken.contains(&at));
+        given.push(free.unwrap_or_else(|| {
+            left.push(class);
+            left.len() as u32 - 1
+        }));
+    }
+    for (slot, _) in code.blocks.iter_mut().flatten().filter_map(MachInst::slot) {
+        *slot = given[*slot as usize];
+    }
+    left
+}
+
 /// Gives every virtual register a unit, rewriting the instructions round the values that go to
 /// the frame.
-pub fn allocate<I: MachInst, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> Result<Alloc, String> {
+pub fn allocate<I: MachInst + Clone, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> Result<Alloc, String> {
     let mut slots: Vec<u8> = Vec::new();
     let mut short: HashSet<u32> = HashSet::new();
     for _ in 0..64 {
@@ -263,10 +349,35 @@ pub fn allocate<I: MachInst, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> 
             }
         }
         if spilled.is_empty() {
+            if machine.names_slots() && !slots.is_empty() {
+                slots = share_slots(code, &slots);
+            }
             return Ok(Alloc { units, slots, used });
         }
-        // Every spilled register gets a slot, and each instruction that names it a register of
-        // its own.
+        // What one instruction makes of nothing is made again where it is read.
+        let mut writes: HashMap<u32, (u32, Option<I>)> = HashMap::new();
+        for inst in code.blocks.iter().flatten() {
+            for &(reg, role) in inst.regs() {
+                if let Reg::V(v) = reg
+                    && role != Role::Use
+                    && spilled.contains(&v)
+                {
+                    let entry = writes.entry(v).or_insert((0, None));
+                    *entry = (entry.0 + 1, inst.is_constant().then(|| inst.clone()));
+                }
+            }
+        }
+        let constants: HashMap<u32, I> =
+            writes.into_iter().filter_map(|(v, (count, inst))| inst.filter(|_| count == 1).map(|inst| (v, inst))).collect();
+        spilled.retain(|v| !constants.contains_key(v));
+        let constant = |reg: Reg, to: Reg| {
+            let Reg::V(v) = reg else { return None };
+            let mut inst = constants.get(&v)?.clone();
+            inst.regs_mut()[0].0 = to;
+            Some(inst)
+        };
+        // Every other spilled register gets a slot, and each instruction that names it a
+        // register of its own.
         let mut slot_of: HashMap<u32, u32> = HashMap::new();
         let mut ordered: Vec<u32> = spilled.iter().copied().collect();
         ordered.sort_unstable();
@@ -274,6 +385,7 @@ pub fn allocate<I: MachInst, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> 
             slot_of.insert(v, slots.len() as u32);
             slots.push(code.classes[v as usize]);
         }
+        let class_of = code.classes.clone();
         let classes = &mut code.classes;
         let mut temp = |class: u8, short: &mut HashSet<u32>| {
             classes.push(class);
@@ -287,8 +399,21 @@ pub fn allocate<I: MachInst, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> 
                     Reg::V(v) => slot_of.get(&v).map(|&slot| (slot, slots[slot as usize])),
                     Reg::P(_) => None,
                 };
+                if inst.is_constant() && matches!(inst.regs()[0].0, Reg::V(v) if constants.contains_key(&v)) {
+                    continue;
+                }
                 if inst.is_copy() {
                     let (src, dst) = (inst.regs()[0].0, inst.regs()[1].0);
+                    if matches!(src, Reg::V(v) if constants.contains_key(&v)) {
+                        if let Some((to, class)) = slot(dst) {
+                            let through = temp(class, &mut short);
+                            out.extend(constant(src, through));
+                            out.push(machine.store(to, class, through));
+                        } else {
+                            out.extend(constant(src, dst));
+                        }
+                        continue;
+                    }
                     match (slot(src), slot(dst)) {
                         (Some((from, class)), None) => out.push(machine.load(from, class, dst)),
                         (None, Some((to, class))) => out.push(machine.store(to, class, src)),
@@ -300,6 +425,20 @@ pub fn allocate<I: MachInst, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> 
                         (None, None) => out.push(inst),
                     }
                     continue;
+                }
+                let mut again: Vec<(Reg, Reg)> = Vec::new();
+                for &(reg, _) in inst.regs() {
+                    if let Reg::V(v) = reg
+                        && constants.contains_key(&v)
+                        && !again.iter().any(|&(old, _)| old == reg)
+                    {
+                        let class = class_of[v as usize];
+                        again.push((reg, temp(class, &mut short)));
+                    }
+                }
+                for &(old, new) in &again {
+                    out.extend(constant(old, new));
+                    inst.regs_mut().iter_mut().filter(|(reg, _)| *reg == old).for_each(|(reg, _)| *reg = new);
                 }
                 let mut replaced: Vec<(Reg, Reg, u32, u8, bool, bool)> = Vec::new();
                 for &(reg, role) in inst.regs() {

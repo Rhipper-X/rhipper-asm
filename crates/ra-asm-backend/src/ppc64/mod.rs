@@ -11,7 +11,7 @@ mod select;
 
 use crate::Error;
 use crate::ir::Layout;
-use crate::lir::{AbiVal, Func, V};
+use crate::lir::{AbiVal, Func, Mem, V};
 use crate::regalloc::{self, Code, MachInst, Machine, Reg, Role};
 use crate::target::{Caps, Target};
 
@@ -66,6 +66,8 @@ enum StackOp {
     Store(u8),
     /// A single as the four bytes an argument in memory is.
     LoadSingle,
+    /// A load or a store by its name, and whether its displacement is a multiple of four.
+    Access(&'static str, bool),
 }
 
 /// The bit of the condition register's first field a branch tests.
@@ -122,6 +124,24 @@ impl MachInst for MI {
     fn is_copy(&self) -> bool {
         matches!(self.kind, Kind::Copy(_))
     }
+
+    fn is_constant(&self) -> bool {
+        let number = |line: &str| ["li\t", "lis\t", "ori\t", "oris\t", "clrldi\t"].iter().any(|name| line.starts_with(name));
+        self.regs.len() == 1
+            && self.regs[0].1 == Role::Def
+            && match &self.kind {
+                Kind::Stack(StackOp::Addr, _) => true,
+                Kind::Plain => self.text.lines().count() <= 2 && self.text.lines().all(number),
+                _ => false,
+            }
+    }
+
+    fn slot(&mut self) -> Option<(&mut u32, bool)> {
+        match &mut self.kind {
+            Kind::Stack(op, Place::Spill(slot)) => Some((slot, matches!(op, StackOp::Load(_)))),
+            _ => None,
+        }
+    }
 }
 
 /// The units the allocator may give: the registers a call destroys first, from the
@@ -149,6 +169,10 @@ impl Machine<MI> for PowerPc64 {
             clobbers: 0,
             toc: None,
         }
+    }
+
+    fn names_slots(&self) -> bool {
+        true
     }
 
     fn store(&self, slot: u32, class: u8, from: Reg) -> MI {
@@ -242,6 +266,12 @@ impl Target for PowerPc64 {
 
     fn function(&self, func: &Func, out: &mut String) -> Result<(), Error> {
         let named = |error: Error| Error::at(error.line, format!("{}: {}", func.name, error.message));
+        let mut func = func.clone();
+        let fours = |mem: Mem| mem == Mem::I64;
+        crate::lir::forward_copies(&mut func);
+        crate::lir::fold_addresses(&mut func, |off, mem| i16::try_from(off).is_ok() && (!fours(mem) || off % 4 == 0));
+        crate::lir::remove_dead(&mut func);
+        let func = &func;
         let selected = select::select(*self, func).map_err(named)?;
         let mut code = Code { blocks: selected.blocks, succs: selected.succs, classes: selected.classes };
         let alloc = regalloc::allocate(&mut code, self).map_err(|message| Error::at(0, format!("{}: {message}", func.name)))?;

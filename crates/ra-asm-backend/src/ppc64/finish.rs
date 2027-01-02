@@ -142,6 +142,7 @@ impl Finish<'_> {
             StackOp::Load(_) => self.memory("lfd", reg, off, false),
             StackOp::Store(_) => self.memory("stfd", reg, off, false),
             StackOp::LoadSingle => self.memory("lfs", reg, off, false),
+            StackOp::Access(name, fours) => self.memory(name, reg, off, fours),
         }
     }
 
