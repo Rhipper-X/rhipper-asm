@@ -92,6 +92,8 @@ struct Sel<'a> {
     offsets: HashMap<V, (V, u64)>,
     /// How many instructions read each register.
     reads: HashMap<V, u32>,
+    /// The numbers a copy in the block that makes them reads.
+    near: HashSet<V>,
     /// The registers a halfword or a word is loaded into that are only read to carry its sign
     /// up into a register that is written once, and that register: the load writes it.
     signs: HashMap<V, V>,
@@ -135,7 +137,7 @@ const BITS_SINGLE: &str = "stfs\t{1},{T}(1)\nlwz\t{0},{T}(1)";
 const BITS_DOUBLE: &str = "stfd\t{1},{T}(1)\nld\t{0},{T}(1)";
 
 /// The one instruction that leaves of a register the bits a mask has, if there is one.
-fn masked(mask: u64) -> Option<String> {
+pub(super) fn masked(mask: u64) -> Option<String> {
     let run = |mask: u64| mask != 0 && (mask >> mask.trailing_zeros()).wrapping_add(1).is_power_of_two();
     if mask == 0 || mask == u64::MAX {
         None
@@ -334,8 +336,14 @@ impl Sel<'_> {
             self.push(plain(text, &[(v(d), Def), (v(a), Use)]));
             return;
         }
+        // A number in a register is taken as a number only where the instruction carries it:
+        // the register is there already, and to make the number again would cost more.
+        let carried = |number: i64| match op {
+            Op::And | Op::Or | Op::Xor => (-1..0x8000).contains(&number),
+            _ => (-0x8000..0x8000).contains(&number),
+        };
         let b = match number {
-            Some(number) if (-0x8000..0x8000).contains(&(number as i64)) => Rhs::Imm(number as u32),
+            Some(number) if matches!(b, Rhs::V(_)) && carried(number as i64) => Rhs::Imm(number as u32),
             _ => b,
         };
         let regs = |b: V| [(v(d), Def), (v(a), Use), (v(b), Use)];
@@ -1009,9 +1017,13 @@ impl Sel<'_> {
             }
             Inst::Trap => self.push(plain("trap", &[])),
             // A number is put where it goes, where that takes no more instructions than
-            // putting it in a register of its own and moving it.
+            // putting it in a register of its own and moving it: one instruction makes it, or
+            // this copy is all that reads it and is in the block that makes it.
             Inst::Copy(d, s)
-                if self.numbers.get(s).is_some_and(|&value| number("0", value).len() == 1 || self.reads.get(s) == Some(&1)) =>
+                if self
+                    .numbers
+                    .get(s)
+                    .is_some_and(|&value| number("0", value).len() == 1 || self.reads.get(s) == Some(&1) && self.near.contains(s)) =>
             {
                 self.push(plain(number("{0}", self.numbers[s]).join("\n"), &[(v(*d), Def)]));
             }
@@ -1253,12 +1265,27 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
     }
     let once = |v: V| writes.get(&v) == Some(&1);
     let mut numbers = HashMap::new();
-    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
-        match *inst {
-            Inst::Const(d, number) if once(d) => numbers.insert(d, u64::from(number)),
-            Inst::Const64(d, number) if once(d) => numbers.insert(d, number),
-            _ => None,
-        };
+    // The numbers copied in the block that makes them: one made before a loop and copied
+    // within it is made once, and making it at the copy would make it on every pass.
+    let mut near = HashSet::new();
+    for block in &func.blocks {
+        let mut here = HashSet::new();
+        for inst in &block.insts {
+            match *inst {
+                Inst::Const(d, number) if once(d) => {
+                    numbers.insert(d, u64::from(number));
+                    here.insert(d);
+                }
+                Inst::Const64(d, number) if once(d) => {
+                    numbers.insert(d, number);
+                    here.insert(d);
+                }
+                Inst::Copy(_, s) if here.contains(&s) => {
+                    near.insert(s);
+                }
+                _ => {}
+            }
+        }
     }
     let mut params = HashSet::new();
     for param in &func.params {
@@ -1486,6 +1513,7 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
         masks,
         offsets,
         reads,
+        near,
         signs,
         loaded,
     };
