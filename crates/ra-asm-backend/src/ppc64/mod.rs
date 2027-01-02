@@ -276,6 +276,13 @@ impl Target for PowerPc64 {
         crate::lir::fold_addresses(&mut func, |off, mem| i16::try_from(off).is_ok() && (!fours(mem) || off % 4 == 0));
         crate::once::once(&mut func, self.caps());
         crate::lir::remove_dead(&mut func);
+        crate::hoist::hoist(&mut func, 64, [[20, 14], [22, 14]], |op, n| {
+            use crate::lir::Op::{And, Or, Xor};
+            i16::try_from(n).is_ok()
+                || u16::try_from(n).is_ok()
+                || op == Some(And)
+                || matches!(op, Some(Or | Xor)) && n.trailing_zeros() >= 16 && u32::try_from(n).is_ok_and(|n| n < 1 << 31)
+        });
         let func = &func;
         let selected = select::select(*self, func).map_err(named)?;
         let mut code = Code { blocks: selected.blocks, succs: selected.succs, classes: selected.classes };

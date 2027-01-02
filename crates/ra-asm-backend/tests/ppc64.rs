@@ -1746,3 +1746,243 @@ fn loops_of_other_shapes_and_blocks_that_only_moved() {
     assert!(!found.iter().any(|&(.., always)| always), "{found:x?}");
     check(&m, "pick", &[(&[1, 5], 9), (&[5, 1], 6), (&[3, 3], 6)]);
 }
+
+/// The instructions of a listing from where each branch back goes to the branch: the loops,
+/// the innermost first where one is in another.
+fn loops(lines: &[String]) -> Vec<&[String]> {
+    let mut loops: Vec<&[String]> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(n, line)| {
+            let target = line.rsplit_once("0x").filter(|_| line.starts_with('b') && !line.starts_with("bl "))?.1;
+            let target = usize::from_str_radix(target, 16).ok()? / 4;
+            (target <= n).then(|| &lines[target..=n])
+        })
+        .collect();
+    loops.sort_by_key(|body| body.len());
+    loops
+}
+
+fn has(body: &[String], name: &str) -> bool {
+    body.iter().any(|line| line.split(' ').next() == Some(name))
+}
+
+#[test]
+fn what_stays_the_same_in_a_loop_is_made_once_before_it() {
+    let m = module(
+        "@data = global [4 x i64] [i64 3, i64 5, i64 7, i64 11], align 8
+@table = global [4 x i64] [i64 100, i64 200, i64 300, i64 400], align 8
+define i64 @f(i64 %n, i64 %k) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %u, %loop ]
+  %a = and i64 %i, 3
+  %q = getelementptr [4 x i64], ptr @data, i64 0, i64 %a
+  %x = load i64, ptr %q, align 8
+  %m = mul i64 %k, 12345678901
+  %y = xor i64 %x, 81985529216486895
+  %g = getelementptr [4 x i64], ptr @table, i64 0, i64 %a
+  %w = load i64, ptr %g, align 8
+  %z = add i64 %y, %w
+  %v = add i64 %z, %m
+  %c = icmp ugt i64 %v, 2147483648
+  %e = zext i1 %c to i64
+  %s = add i64 %v, %e
+  %u = add i64 %t, %s
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %u
+}
+define i64 @s(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi double [ 1.0, %entry ], [ %u, %loop ]
+  %p = fmul double %t, 1.5
+  %u = fadd double %p, 0.3
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  %b = bitcast double %u to i64
+  ret i64 %b
+}
+",
+    );
+    let f = |n: u64, k: u64| {
+        (0..n).fold(0u64, |t, i| {
+            let at = (i & 3) as usize;
+            let v = ([3u64, 5, 7, 11][at] ^ 0x0123_4567_89ab_cdef)
+                .wrapping_add([100, 200, 300, 400][at])
+                .wrapping_add(k.wrapping_mul(12_345_678_901));
+            t.wrapping_add(v).wrapping_add(u64::from(v > 0x8000_0000))
+        })
+    };
+    check(&m, "f", &[(&[1, 2], f(1, 2)), (&[9, 0x1234_5678_9abc], f(9, 0x1234_5678_9abc)), (&[6, u64::MAX], f(6, u64::MAX))]);
+    let s = |n: u64| (0..n).fold(1.0f64, |t, _| t * 1.5 + 0.3).to_bits();
+    check(&m, "s", &[(&[1], s(1)), (&[12], s(12))]);
+    // The numbers, the address of the table and the product are made before the loop: in it are
+    // the loads and the sums.
+    let lines = listing(&m, "f");
+    let body = loops(&lines)[0];
+    assert!(has(body, "ldx") && has(body, "add"), "{body:#?}");
+    for made in ["lis", "ori", "oris", "mulld", "addis"] {
+        assert!(!has(body, made) && has(&lines, made), "`{made}` in the loop, or nowhere\n{lines:#?}");
+    }
+    // A double is made through the frame: the loop multiplies and adds, and reads nothing.
+    let lines = listing(&m, "s");
+    let body = loops(&lines)[0];
+    assert!(has(body, "fmul") && !has(body, "lfd") && !has(body, "std") && has(&lines, "lfd"), "{lines:#?}");
+}
+
+#[test]
+fn a_loop_come_to_from_two_blocks_and_one_in_another() {
+    // The header of the outer loop is come to from two blocks, so what is made before it has a
+    // block of its own; the numbers a phi chooses between are each made once, and the phi still
+    // changes on every pass.
+    let m = module(
+        "define i64 @g(i64 %n, i64 %c) {
+entry:
+  %z = icmp eq i64 %c, 0
+  br i1 %z, label %outer, label %other
+other:
+  br label %outer
+outer:
+  %o = phi i64 [ 0, %entry ], [ 0, %other ], [ %o2, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ 7, %other ], [ %acc3, %latch ]
+  br label %inner
+inner:
+  %i = phi i64 [ 0, %outer ], [ %j, %join ]
+  %t = phi i64 [ %acc, %outer ], [ %u, %join ]
+  %odd = and i64 %i, 1
+  %is = icmp eq i64 %odd, 0
+  br i1 %is, label %even, label %join
+even:
+  br label %join
+join:
+  %pick = phi i64 [ 4886718345, %even ], [ 78187493530, %inner ]
+  %e = add i64 %t, %pick
+  %u = xor i64 %e, 1311768467463790320
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, 5
+  br i1 %more, label %inner, label %latch
+latch:
+  %acc3 = add i64 %u, %o
+  %o2 = add i64 %o, 1
+  %again = icmp ult i64 %o2, %n
+  br i1 %again, label %outer, label %done
+done:
+  ret i64 %acc3
+}
+",
+    );
+    let g = |n: u64, c: u64| {
+        let mut acc: u64 = if c == 0 { 0 } else { 7 };
+        let mut o = 0u64;
+        loop {
+            for i in 0..5u64 {
+                let pick: u64 = if i & 1 == 0 { 4_886_718_345 } else { 78_187_493_530 };
+                acc = acc.wrapping_add(pick) ^ 0x1234_5678_9abc_def0;
+            }
+            acc = acc.wrapping_add(o);
+            o += 1;
+            if o >= n {
+                return acc;
+            }
+        }
+    };
+    check(&m, "g", &[(&[1, 0], g(1, 0)), (&[1, 1], g(1, 1)), (&[4, 0], g(4, 0)), (&[7, 9], g(7, 9))]);
+    let lines = listing(&m, "g");
+    let found = loops(&lines);
+    assert_eq!(found.len(), 2, "{lines:#?}");
+    for body in found {
+        assert!(has(body, "xor") && !has(body, "lis") && !has(body, "sldi"), "{lines:#?}");
+    }
+}
+
+#[test]
+fn what_a_loop_reads_from_memory_stays_in_it() {
+    // The address is the same on every pass, and is nothing a load may read where the loop
+    // does not come to the load: the load stays where it is.
+    let m = module(
+        "@cell = global i64 41, align 8
+define i64 @h(i64 %n, i64 %none) {
+entry:
+  %no = icmp ne i64 %none, 0
+  %p = select i1 %no, ptr null, ptr @cell
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %next ]
+  %t = phi i64 [ 0, %entry ], [ %u, %next ]
+  br i1 %no, label %next, label %read
+read:
+  %x = load i64, ptr %p, align 8
+  %d = udiv i64 1000, %x
+  br label %next
+next:
+  %v = phi i64 [ 1, %loop ], [ %d, %read ]
+  %u = add i64 %t, %v
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %u
+}
+",
+    );
+    check(&m, "h", &[(&[5, 1], 5), (&[5, 0], 5 * (1000 / 41)), (&[1, 0], 1000 / 41)]);
+    let lines = listing(&m, "h");
+    let body = loops(&lines)[0];
+    assert!(has(body, "ld") && has(body, "divdu"), "{lines:#?}");
+}
+
+#[test]
+fn an_address_made_far_from_a_loop_is_made_again_before_it() {
+    // More values live through the loop than there are registers, and the address of the array
+    // lives longest of all: it would be made on every pass where the loop reads it.
+    let mut body = String::from("@vals = global [30 x i64] [");
+    body += &(1..=30).map(|n| format!("i64 {}", n * 1000)).collect::<Vec<_>>().join(", ");
+    body += "], align 8\ndefine i64 @w(i64 %n) {\nentry:\n  %a = alloca [8 x i64], align 8\n";
+    for k in 0..8 {
+        body += &format!("  %s{k} = getelementptr [8 x i64], ptr %a, i64 0, i64 {k}\n  store i64 {}, ptr %s{k}, align 8\n", 3 * k + 1);
+    }
+    for k in 0..30 {
+        body += &format!("  %p{k} = getelementptr [30 x i64], ptr @vals, i64 0, i64 {k}\n  %v{k} = load i64, ptr %p{k}, align 8\n");
+    }
+    body += "  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %u, %loop ]
+  %k = and i64 %i, 7
+  %q = getelementptr [8 x i64], ptr %a, i64 0, i64 %k
+  %x = load i64, ptr %q, align 8
+  %u = add i64 %t, %x
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  %r0 = add i64 %u, 0
+";
+    for k in 0..30 {
+        body += &format!("  %r{} = add i64 %r{k}, %v{k}\n", k + 1);
+    }
+    body += "  %k2 = and i64 %n, 7
+  %q2 = getelementptr [8 x i64], ptr %a, i64 0, i64 %k2
+  %x2 = load i64, ptr %q2, align 8
+  %r = add i64 %r30, %x2
+  ret i64 %r
+}
+";
+    let m = module(&body);
+    let w = |n: u64| (0..n).map(|i| 3 * (i & 7) + 1).sum::<u64>() + (1..=30).map(|n| n * 1000).sum::<u64>() + 3 * (n & 7) + 1;
+    check(&m, "w", &[(&[1], w(1)), (&[13], w(13)), (&[200], w(200))]);
+    let lines = listing(&m, "w");
+    let body = loops(&lines)[0];
+    let address = |line: &String| line.starts_with("addi ") && line.contains(", 1, ");
+    assert!(has(body, "ldx") && !body.iter().any(address) && lines.iter().any(address), "{lines:#?}");
+}
