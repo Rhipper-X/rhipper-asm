@@ -1,6 +1,7 @@
-/* The PlayStation 3's SDK for C: the kernel's calls this project's SDK has a function for.
+/* The PlayStation 3's SDK for C: the kernel's calls this project's SDK has a function for, and a
+ * small runtime over them: threads with their own data, a heap, and four functions on memory.
  *
- * Each function is the call itself: its number and `sc`. What it gives is zero when done, or
+ * Each `sys_` function is the call itself: its number and `sc`. What it gives is zero when done, or
  * one of the errors below. Where the kernel writes something back, the argument's type says
  * how wide: a thread's id and a count of bytes read or written are 64 bits, a mutex's id, a
  * file's number and an address are 32.
@@ -9,12 +10,14 @@
  *
  *     int main(int argc, char **argv, char **envp);
  *
- * and ends the process with what it gives. A program built with this is plain and unsigned: a
+ * once it has run the functions of `.init_array`, and ends the process with what it gives; what
+ * is in `.fini_array` is not run. A program built with this is plain and unsigned: a
  * retail console does not start it.
  */
 #ifndef RA_PS3_H
 #define RA_PS3_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -61,7 +64,8 @@ typedef struct ra_ps3_module_start {
 int sys_process_getpid(void);
 int sys_process_exit(int code);
 
-/* Threads. A thread's function ends the thread itself, with `sys_ppu_thread_exit`. */
+/* Threads as the kernel has them. A function of a thread made by `sys_ppu_thread_create` ends
+ * the thread itself, with `sys_ppu_thread_exit`, and has the `__thread` data its maker gave it. */
 int sys_ppu_thread_exit(uint64_t value);
 int sys_ppu_thread_yield(void);
 int sys_ppu_thread_join(uint32_t thread, uint64_t *value);
@@ -70,6 +74,24 @@ int sys_ppu_thread_set_priority(uint32_t thread, int priority);
 int sys_ppu_thread_get_priority(uint32_t thread, int32_t *priority);
 int sys_ppu_thread_create(uint64_t *thread, const ra_ps3_thread_entry *entry, uint64_t argument, uint64_t unused, int priority, uint32_t stack, uint64_t flags, const char *name);
 int sys_ppu_thread_start(uint32_t thread);
+
+/* Threads of the runtime. The first makes and starts one that runs `function` with `argument`, and
+ * has `__thread` data of its own; the function may return, and what it gives is what who joins the
+ * thread gets. `flags` of 1 lets it be joined; `name` may be zero. It gives zero or an error.
+ * The second ends such a thread, or the first one, from anywhere in it. */
+int ra_thread_create(uint64_t *thread, uint64_t (*function)(uint64_t), uint64_t argument, int priority, uint32_t stack, uint64_t flags, const char *name);
+void ra_thread_exit(uint64_t value);
+
+/* The heap. What it gives is a multiple of 16, or zero when there is no room; what it takes back
+ * is that or zero, and anything else stops the program. Any thread may call it. */
+void *ra_malloc(size_t size);
+void ra_free(void *block);
+
+/* Memory and text, as C has them. */
+void *memcpy(void *to, const void *from, size_t size);
+void *memset(void *at, int byte, size_t size);
+int memcmp(const void *left, const void *right, size_t size);
+size_t strlen(const char *text);
 
 /* Mutexes. The first word of the attributes is the order those that wait get it in. */
 int sys_mutex_create(uint32_t *mutex, const void *attributes);

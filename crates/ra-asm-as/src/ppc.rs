@@ -382,7 +382,7 @@ const GROUPS: &[Group] = &[
             ("tlbia", x(31, 370)),
         ],
     ),
-    group(Double, &[], &[("rfid", x(19, 18))]),
+    group(Double, &[], &[("rfid", x(19, 18)), ("lwsync", x(31, 598) | (1 << 21)), ("ptesync", x(31, 598) | (2 << 21))]),
     // The compares and the traps.
     group(Base, &[Crf(23), U(21, 1), G(16), Si], &[("cmpi", op(11))]),
     group(Base, &[Crf(23), U(21, 1), G(16), Ui], &[("cmpli", op(10))]),
@@ -1349,6 +1349,7 @@ mod tests {
     fn the_system_and_the_doubleword() {
         assert_eq!(word("sync", 0), Ok(0x7c00_04ac));
         assert_eq!(word("isync", 0), Ok(0x4c00_012c));
+        assert_eq!(["lwsync", "ptesync"].map(|name| word(name, 0)), [Ok(0x7c20_04ac), Ok(0x7c40_04ac)]);
         assert_eq!(word("eieio", 0), Ok(0x7c00_06ac));
         assert_eq!(word("rfi", 0), Ok(0x4c00_0064));
         assert_eq!(word("mfmsr 3", 0), Ok(0x7c60_00a6));
