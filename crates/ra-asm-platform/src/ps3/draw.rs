@@ -1287,6 +1287,11 @@ impl Kernel {
         let (in_width, in_height) = (in_size & 0xffff, in_size >> 16);
         // Where to start is in sixteenths of a pixel, and the steps in parts of two to the twentieth.
         let (first_x, first_y) = (u64::from(start & 0xffff) << 16, u64::from(start >> 16) << 16);
+        // The copy is made in the memory, and what the graphics processor drew of the picture
+        // copied from is brought there first. A program asks for such a copy to read with its
+        // own processor what the chip drew, and nothing tells the chip when it does: so the
+        // bytes are to be in the memory now. A copy between two of the graphics processor's
+        // pictures moves the same bytes, and leaves the program reading the ones from before.
         self.draw_settle(from, in_pitch.saturating_mul(in_height));
         self.draw_by_hand(to, out_pitch.saturating_mul((out_at >> 16) + (out_size >> 16)));
         let mut pixel = [0u8; 4];

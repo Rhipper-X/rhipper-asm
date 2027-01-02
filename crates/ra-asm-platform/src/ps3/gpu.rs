@@ -68,6 +68,18 @@ impl Surface {
             return None;
         }
         let (each, from) = (draw::pixel_size(self.form), texture.at - self.at);
+        // A texture whose texels are not as large as the picture's pixels is of the same bytes
+        // read another way, which only the memory gives.
+        let texel = match texture.form {
+            0x84 => 2,
+            0x85 => 4,
+            0x9a => 8,
+            0x9b => 16,
+            _ => 0,
+        };
+        if texel != each {
+            return None;
+        }
         let (across, down) = (from % self.pitch, from / self.pitch);
         let fits = across % each == 0 && across / each + texture.width <= self.size[0] && down + texture.height <= self.size[1];
         (fits && (texture.height == 1 || texture.pitch == self.pitch)).then_some([across / each, down])
