@@ -149,6 +149,41 @@ RA_INLINE u64 CALLR(u64 code, u64 toc, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f,
     *(gives) = ra_f1; \
     ra_3; })
 
+/* And the same through a pointer: of the code at an address, with a table of contents. */
+#define CALLRS(code, toc, size, count, from, a, b, c, d, e, f, g, h, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, gives) ({ \
+    register u64 ra_3 __asm__("r3") = (a); \
+    register u64 ra_4 __asm__("r4") = (b); \
+    register u64 ra_5 __asm__("r5") = (c); \
+    register u64 ra_6 __asm__("r6") = (d); \
+    register u64 ra_7 __asm__("r7") = (e); \
+    register u64 ra_8 __asm__("r8") = (f); \
+    register u64 ra_9 __asm__("r9") = (g); \
+    register u64 ra_10 __asm__("r10") = (h); \
+    register double ra_f1 __asm__("f1") = (x1); \
+    register double ra_f2 __asm__("f2") = (x2); \
+    register double ra_f3 __asm__("f3") = (x3); \
+    register double ra_f4 __asm__("f4") = (x4); \
+    register double ra_f5 __asm__("f5") = (x5); \
+    register double ra_f6 __asm__("f6") = (x6); \
+    register double ra_f7 __asm__("f7") = (x7); \
+    register double ra_f8 __asm__("f8") = (x8); \
+    register double ra_f9 __asm__("f9") = (x9); \
+    register double ra_f10 __asm__("f10") = (x10); \
+    register double ra_f11 __asm__("f11") = (x11); \
+    register double ra_f12 __asm__("f12") = (x12); \
+    register double ra_f13 __asm__("f13") = (x13); \
+    u64 ra_from = (u64)(from), ra_code = (code), ra_toc = (toc); \
+    __asm__ volatile("stdu 1,-" #size "(1)\n\tstd 2,40(1)\n\tli 0," #count "\n\tmtctr 0\n\taddi 12,%[ra_source],-8\n\taddi 11,1,104\n" \
+                     "1:\tldu 0,8(12)\n\tstdu 0,8(11)\n\tbdnz 1b\n\tmtctr %[ra_to]\n\tmr 11,%[ra_to]\n\tmr 2,%[ra_contents]\n\tbctrl\n" \
+                     "\tld 2,40(1)\n\taddi 1,1," #size \
+                     : "+r"(ra_3), "+r"(ra_4), "+r"(ra_5), "+r"(ra_6), "+r"(ra_7), "+r"(ra_8), "+r"(ra_9), "+r"(ra_10), "+f"(ra_f1), "+f"(ra_f2), \
+                       "+f"(ra_f3), "+f"(ra_f4), "+f"(ra_f5), "+f"(ra_f6), "+f"(ra_f7), "+f"(ra_f8), "+f"(ra_f9), "+f"(ra_f10), "+f"(ra_f11), \
+                       "+f"(ra_f12), "+f"(ra_f13) \
+                     : [ra_source] "b"(ra_from), [ra_to] "b"(ra_code), [ra_contents] "b"(ra_toc) \
+                     : "r0", "r11", "r12", "lr", "ctr", "xer", "cr0", "cr1", "cr5", "cr6", "cr7", "f0", "memory"); \
+    *(gives) = ra_f1; \
+    ra_3; })
+
 /* The same with numbers in the registers of fractions, and the one it gives there. */
 RA_INLINE u64 CALLRF(u64 code, u64 toc, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h, double x1, double x2, double x3, double x4,
                      double x5, double x6, double x7, double x8, double x9, double x10, double x11, double x12, double x13, double *gives) {

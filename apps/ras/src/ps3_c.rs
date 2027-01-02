@@ -315,7 +315,9 @@ impl Ctx {
     fn stored(&mut self, known: Option<i32>) {
         if let (Some(o), Some(k)) = (known, self.state.sp[1]) {
             let from = o - k;
-            if (112..112 + 8 * 16).contains(&from) {
+            // Past the function's own frame are its caller's words, which are no arguments of
+            // what it calls: only what it goes on as, with the stack put back, finds its own there.
+            if (112..112 + 8 * 16).contains(&from) && (o < 0 || k >= 0) {
                 self.state.slots |= 1 << ((from - 112) / 8);
             }
         }
@@ -1369,15 +1371,18 @@ fn given(callee: &Callee, env: &Env<'_>, state: &State) -> (Set, u8, u8, u8, boo
         Callee::At(at) => env.takes.get(at).copied(),
         Callee::Through(_) => None,
     };
+    // The words for arguments in memory up to the last that was written since the last call. One
+    // before it that was not is no end: a number with a fraction has a word there too, and is
+    // passed in its register alone. What is no argument but the function's own is given on for
+    // nothing, which does no harm.
+    let written = (u32::BITS - state.slots.leading_zeros()) as u8;
     let (whole, fractions, stack) = match match known {
-        Some(takes) if takes.open => (takes.whole, takes.fractions, takes.stack.max(state.slots.trailing_ones() as u8)),
+        Some(takes) if takes.open => (takes.whole, takes.fractions, takes.stack.max(written)),
         Some(takes) => (takes.whole, takes.fractions, takes.stack),
         None => {
-            // What is passed is what was written since the last call, from the first on with
-            // none left out: above the arguments in memory are the function's own variables.
+            // What is passed is what was written since the last call.
             let fractions = (state.fractions >> 1).trailing_ones() as u8;
-            let stack = state.slots.trailing_ones() as u8;
-            (8, fractions, stack)
+            (8, fractions, written)
         }
     } {
         // What is passed in memory is after what all eight registers pass.
@@ -1797,7 +1802,7 @@ fn call(callee: &Callee, env: &Env<'_>, state: &State, fraction: bool) -> Result
         Callee::At(at) if known && stack == 0 && !fraction => function_name(*at),
         // With arguments in memory the call is made by its instructions, in a frame that has
         // them where what is called reads them.
-        Callee::At(at) if stack > 0 => {
+        _ if stack > 0 => {
             let Some(k) = state.sp[1] else { return Err("a stack pointer that is not followed".to_owned()) };
             let o = k + 112;
             let from = if o < 0 { format!("sp - {}", -o) } else { format!("above + {o}") };
@@ -1805,7 +1810,11 @@ fn call(callee: &Callee, env: &Env<'_>, state: &State, fraction: bool) -> Result
             let mut all: Vec<String> = (0..8).map(|n| passed(3 + n)).collect();
             all.extend((0..13).map(|n| if n < u32::from(fractions) { passed(F + 1 + n) } else { "FUNSET()".to_owned() }));
             let gives = if fraction { "&f1" } else { "&(double){0}" };
-            return Ok(format!("CALLS({}, {size}, {stack}, {from}, {}, {gives})", function_name(*at), all.join(", ")));
+            let made = match callee {
+                Callee::At(at) => format!("CALLS({}", function_name(*at)),
+                Callee::Through(_) => "CALLRS(ctr, r2".to_owned(),
+            };
+            return Ok(format!("{made}, {size}, {stack}, {from}, {}, {gives})", all.join(", ")));
         }
         // What gives a number with a fraction may give a whole one beside it: the call is made
         // so that both are had.
@@ -1815,7 +1824,7 @@ fn call(callee: &Callee, env: &Env<'_>, state: &State, fraction: bool) -> Result
             return Ok(format!("CALLF({}, {}, &f1)", function_name(*at), all.join(", ")));
         }
         Callee::At(at) => format!("(({}){})", type_of(gives, whole, stack, fractions), function_name(*at)),
-        Callee::Through(_) if stack > 0 => return Err("a call through a pointer with arguments in memory".to_owned()),
+
         Callee::Through(_) if fractions == 0 && !fraction => return Ok(format!("CALLR(ctr, r2, {})", arguments.join(", "))),
         Callee::Through(_) => {
             arguments.extend((u32::from(fractions)..13).map(|_| "FUNSET()".to_owned()));
@@ -1935,7 +1944,7 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
                 let text = call(callee, env, state, fraction)?;
                 all |= bit(3) | if fraction { bit(F + 1) } else { 0 };
                 // A call through a pointer that has to do with fractions sets `f1` itself.
-                let both = text.starts_with("CALLRF(") || text.starts_with("CALLF(") || text.starts_with("CALLS(");
+                let both = ["CALLRF(", "CALLF(", "CALLS(", "CALLRS("].iter().any(|made| text.starts_with(made));
                 let _ = writeln!(body, "    {} = {text};", if fraction && !both { "f1" } else { "r3" });
                 carried = fraction;
                 // What it gave in the first register of fractions is given on at a return
@@ -2501,6 +2510,44 @@ mod tests {
         assert!(text.contains("U64(sp - 32) = r3;"), "{text}");
         assert!(text.contains("r3 = CALLS(F_00002000, 128, 1, sp - 32, r3, r4, r5, r6, r7, r8, r9, r10, f1, "), "{text}");
         assert!(text.contains("U64(link + 16) = r0;"), "{text}");
+    }
+
+    #[test]
+    fn a_word_of_a_fraction_is_no_end_of_the_arguments_in_memory() {
+        // The same, with the second word of the arguments in memory and none in the first, which
+        // is that of a number passed in f1: std r3, 120(r1).
+        let words = [0xf821_ff71, 0x7c08_02a6, 0xf801_00a0, 0xf861_0078, 0x4800_0ff1, 0xe801_00a0, 0x7c08_03a6, 0x3821_0090, 0x4e80_0020];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(text.contains("r3 = CALLS(F_00002000, 128, 2, sp - 32, r3, "), "{text}");
+        // The word its caller left for r3, std r3, 192(r1), is no argument of what it calls.
+        let words = [0xf821_ff71, 0x7c08_02a6, 0xf801_00a0, 0xf861_00c0, 0x4800_0ff1, 0xe801_00a0, 0x7c08_03a6, 0x3821_0090, 0x4e80_0020];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(!text.contains("CALLS("), "{text}");
+    }
+
+    #[test]
+    fn a_call_through_a_pointer_is_made_with_its_arguments_in_memory() {
+        // stdu r1, -144(r1); mflr r0; std r0, 160(r1); std r3, 112(r1); std r2, 40(r1);
+        // lwz r0, 0(r4); mtctr r0; lwz r2, 4(r4); bctrl; ld r2, 40(r1); ld r0, 160(r1);
+        // mtlr r0; addi r1, r1, 144; blr
+        let words = [
+            0xf821_ff71,
+            0x7c08_02a6,
+            0xf801_00a0,
+            0xf861_0070,
+            0xf841_0028,
+            0x8004_0000,
+            0x7c09_03a6,
+            0x8044_0004,
+            0x4e80_0421,
+            0xe841_0028,
+            0xe801_00a0,
+            0x7c08_03a6,
+            0x3821_0090,
+            0x4e80_0020,
+        ];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(text.contains("r3 = CALLRS(ctr, r2, 128, 1, sp - 32, r3, "), "{text}");
     }
 
     #[test]
