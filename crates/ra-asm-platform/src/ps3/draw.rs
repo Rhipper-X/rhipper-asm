@@ -966,6 +966,14 @@ fn factor(how: u32, new: Four, old: Four, constant: Four) -> Four {
     }
 }
 
+/// Where one of the pixels written from the commands goes, across and down: they are one row
+/// from the point the commands gave, as wide as they said. The commands come in pairs, so a row
+/// of an odd number of pixels is followed by a word that is no pixel: nothing is written for a
+/// word past the row's width, which would be in what lies a row further on.
+pub(super) fn written(point: u32, size: u32, nth: u32) -> Option<[u32; 2]> {
+    (nth < size & 0xffff).then_some([(point & 0xffff) + nth, point >> 16])
+}
+
 /// The forms of a picture that is drawn to: sixteen bits a pixel, eight bits a part, and a
 /// number of sixteen or thirty-two bits a part that may be past one.
 pub(super) const SMALL: u32 = 3;
@@ -1253,9 +1261,8 @@ impl Kernel {
                 let n = (command - 0xa400) >> 2;
                 let (point, size) = (self.rsx_register(0xa304), self.rsx_register(0xa308));
                 let (form, pitch) = (self.rsx_register(0x6300), self.rsx_register(0x6304) >> 16);
+                let Some([x, y]) = written(point, size, n) else { return };
                 let Some(base) = self.rsx_place(self.rsx_register(0x6188) == MAIN, self.rsx_register(0x630c)) else { return };
-                let wide = (size & 0xffff).max(1);
-                let (x, y) = ((point & 0xffff) + n % wide, (point >> 16) + n / wide);
                 match form {
                     0xa | 0xb => {
                         self.draw_by_hand(base + y * pitch + x * 4, 4);

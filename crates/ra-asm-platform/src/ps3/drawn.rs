@@ -103,6 +103,19 @@ fn a_vertexs_sum_is_of_its_first_operand_and_its_third() {
 }
 
 #[test]
+fn pixels_written_from_the_commands_are_one_row_and_no_wider() {
+    // A row of three from 4 across and 2 down: the commands come in pairs, so a fourth word
+    // follows that is no pixel.
+    let (point, size) = (2 << 16 | 4, 1 << 16 | 3);
+    assert_eq!(draw::written(point, size, 0), Some([4, 2]));
+    assert_eq!(draw::written(point, size, 2), Some([6, 2]));
+    assert_eq!(draw::written(point, size, 3), None);
+    // A row of one has one pixel, whatever is sent after it.
+    assert_eq!(draw::written(point, 1 << 16 | 1, 0), Some([4, 2]));
+    assert_eq!(draw::written(point, 1 << 16 | 1, 1), None);
+}
+
+#[test]
 fn a_vertexs_program_that_jumps_calls_and_returns_makes_a_shader_in_pieces() {
     // A jump over an instruction, a call of the last two, and the return from them.
     let words = program(&[
