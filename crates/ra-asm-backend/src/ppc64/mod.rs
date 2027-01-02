@@ -70,12 +70,14 @@ enum StackOp {
     Access(&'static str, bool),
 }
 
-/// The bit of the condition register's first field a branch tests.
+/// The bit of the condition register's first field a branch tests. The last is the one a
+/// comparison of floating-point registers sets where either is a NaN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
     Lt,
     Gt,
     Eq,
+    Un,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
