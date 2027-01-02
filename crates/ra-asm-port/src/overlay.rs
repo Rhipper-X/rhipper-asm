@@ -301,21 +301,37 @@ impl Painter {
     }
 }
 
-/// Shows what `news` brings over the run's window, in the words of `says`, on a thread of its own
-/// until the run ends.
-pub fn start(news: Receiver<News>, says: Says) -> std::io::Result<()> {
+/// Shows what each of `news` brings over the run's window, in the words beside it, on a thread of
+/// its own until the run ends: a port has its compiler's, a console that also makes shaders has
+/// those with their own words.
+pub fn start(news: Vec<(Receiver<News>, Says)>) -> std::io::Result<()> {
     meter::watch();
-    std::thread::Builder::new().name("overlay".into()).spawn(move || run(&news, says)).map(|_| ())
+    // One channel brings all of it, so the thread waits on one: each piece of news comes with
+    // the number of who sent it.
+    let (to, all) = std::sync::mpsc::channel();
+    let mut says = Vec::new();
+    for (number, (news, words)) in news.into_iter().enumerate() {
+        says.push(words);
+        let to = to.clone();
+        std::thread::Builder::new().name("overlay news".into()).spawn(move || {
+            for news in news {
+                if to.send((number, news)).is_err() {
+                    break;
+                }
+            }
+        })?;
+    }
+    std::thread::Builder::new().name("overlay".into()).spawn(move || run(&all, &says)).map(|_| ())
 }
 
-fn run(news: &Receiver<News>, says: Says) {
+fn run(news: &Receiver<(usize, News)>, says: &[Says]) {
     let (mut bar, mut graphs) = (Bar::new(says), Graphs::new());
     let mut compiles = true;
     loop {
         // A run that compiles nothing has only the graphs.
         if compiles {
             match news.recv_timeout(FRAME) {
-                Ok(first) => std::iter::once(first).chain(news.try_iter()).for_each(|news| bar.hear(news)),
+                Ok(first) => std::iter::once(first).chain(news.try_iter()).for_each(|(from, news)| bar.hear(from, news)),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => compiles = false,
             }
@@ -329,29 +345,37 @@ fn run(news: &Receiver<News>, says: Says) {
 
 /// The bar while it is there: from the first find to a moment after the last is done with.
 struct Bar {
-    says: Says,
+    /// What it says of each who sends news, and which of them it says now: the one heard last
+    /// that still has something with its compiler.
+    cards: Vec<Card>,
+    says: usize,
     painter: Painter,
     began: Instant,
     stepped: Instant,
     /// When there was last something to compile, and how much the bar is there.
     idle: Instant,
     shown: f32,
-    on: Option<(Card, system::Layer)>,
+    on: Option<system::Layer>,
 }
 
 impl Bar {
-    fn new(says: Says) -> Self {
+    fn new(says: &[Says]) -> Self {
         let now = Instant::now();
-        Self { says, painter: Painter::new(), began: now, stepped: now, idle: now, shown: 0.0, on: None }
+        let cards = says.iter().map(|&says| Card { says, ..Card::default() }).collect();
+        Self { cards, says: 0, painter: Painter::new(), began: now, stepped: now, idle: now, shown: 0.0, on: None }
     }
 
-    fn hear(&mut self, news: News) {
+    fn hear(&mut self, from: usize, news: News) {
         if self.on.is_none() {
             self.shown = 0.0;
-            self.on = system::Layer::open().map(|layer| (Card { says: self.says, ..Card::default() }, layer));
+            self.on = system::Layer::open();
+            for card in &mut self.cards {
+                *card = Card { says: card.says, ..Card::default() };
+            }
         }
-        if let Some((card, _)) = &mut self.on {
-            card.hear(news);
+        if self.on.is_some() {
+            self.cards[from].hear(news);
+            self.says = from;
             self.idle = Instant::now();
         }
     }
@@ -363,7 +387,12 @@ impl Bar {
         }
         let step = self.stepped.elapsed().min(FRAME * 2).as_secs_f32() / FADES;
         self.stepped = Instant::now();
-        let Some((card, layer)) = &mut self.on else { return };
+        let Some(layer) = &mut self.on else { return };
+        // One that is done gives the bar to another that is not.
+        if self.cards[self.says].waiting == 0 {
+            self.says = self.cards.iter().position(|card| card.waiting > 0).unwrap_or(self.says);
+        }
+        let card = &mut self.cards[self.says];
         // It stays as long as there is anything to compile.
         if card.waiting > 0 {
             self.idle = Instant::now();

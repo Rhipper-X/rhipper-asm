@@ -42,6 +42,9 @@ fn watched() -> u32 {
     })
 }
 
+/// Its fields are in the order written, at places [`LAYOUT`] says: code compiled for the host
+/// reads and writes them where they are.
+#[repr(C)]
 pub struct Ppu {
     pub r: [u64; 32],
     pub f: [f64; 32],
@@ -60,10 +63,70 @@ pub struct Ppu {
     pub vrsave: u32,
     /// The time base, which whoever runs the processor moves.
     pub time: u64,
-    /// The address and the value of the last `lwarx` or `ldarx`, until a store ends it.
-    reserved: Option<(u32, u64)>,
+    /// Whether an `lwarx` or an `ldarx` holds, and the address and the value of the last, until a
+    /// store ends it.
+    pub reserved: bool,
+    pub reserved_at: u32,
+    pub reserved_value: u64,
     pub steps: u64,
+    /// What compiled code is handed with the processor: the count of `steps` it may run to, and
+    /// where the table of the memory's pages is ([`super::memory::Memory::tops`]).
+    pub limit: u64,
+    pub pages: usize,
+    /// Its last run ended, its instructions spent, at a place it had not branched to.
+    pub(super) cut: bool,
 }
+
+/// Where each part of a [`Ppu`] is from its start, in bytes, for whoever compiles code that works
+/// on one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub r: usize,
+    pub f: usize,
+    pub v: usize,
+    pub pc: usize,
+    pub lr: usize,
+    pub ctr: usize,
+    pub cr: usize,
+    pub so: usize,
+    pub ov: usize,
+    pub ca: usize,
+    pub count: usize,
+    pub fpscr: usize,
+    pub vscr: usize,
+    pub vrsave: usize,
+    pub time: usize,
+    pub reserved: usize,
+    pub reserved_at: usize,
+    pub reserved_value: usize,
+    pub steps: usize,
+    pub limit: usize,
+    pub pages: usize,
+}
+
+pub const LAYOUT: Layout = Layout {
+    r: std::mem::offset_of!(Ppu, r),
+    f: std::mem::offset_of!(Ppu, f),
+    v: std::mem::offset_of!(Ppu, v),
+    pc: std::mem::offset_of!(Ppu, pc),
+    lr: std::mem::offset_of!(Ppu, lr),
+    ctr: std::mem::offset_of!(Ppu, ctr),
+    cr: std::mem::offset_of!(Ppu, cr),
+    so: std::mem::offset_of!(Ppu, so),
+    ov: std::mem::offset_of!(Ppu, ov),
+    ca: std::mem::offset_of!(Ppu, ca),
+    count: std::mem::offset_of!(Ppu, count),
+    fpscr: std::mem::offset_of!(Ppu, fpscr),
+    vscr: std::mem::offset_of!(Ppu, vscr),
+    vrsave: std::mem::offset_of!(Ppu, vrsave),
+    time: std::mem::offset_of!(Ppu, time),
+    reserved: std::mem::offset_of!(Ppu, reserved),
+    reserved_at: std::mem::offset_of!(Ppu, reserved_at),
+    reserved_value: std::mem::offset_of!(Ppu, reserved_value),
+    steps: std::mem::offset_of!(Ppu, steps),
+    limit: std::mem::offset_of!(Ppu, limit),
+    pages: std::mem::offset_of!(Ppu, pages),
+};
 
 impl Default for Ppu {
     fn default() -> Self {
@@ -197,8 +260,13 @@ impl Ppu {
             vscr: 0,
             vrsave: 0,
             time: 0,
-            reserved: None,
+            reserved: false,
+            reserved_at: 0,
+            reserved_value: 0,
             steps: 0,
+            limit: 0,
+            pages: 0,
+            cut: false,
         }
     }
 
@@ -214,7 +282,7 @@ impl Ppu {
 
     /// Forgets the reservation, as a switch to another thread does.
     pub fn forget(&mut self) {
-        self.reserved = None;
+        self.reserved = false;
     }
 
     fn field(&mut self, n: u32, value: u32) {
@@ -776,19 +844,20 @@ impl Ppu {
             983 => store!(at, self.f[d].to_bits() as u32),
             20 => {
                 let value = load!(at, u32);
-                self.reserved = Some((at as u32, u64::from(value)));
+                (self.reserved, self.reserved_at, self.reserved_value) = (true, at as u32, u64::from(value));
                 self.r[d] = u64::from(value);
             }
             84 => {
                 let value = load!(at, u64);
-                self.reserved = Some((at as u32, value));
+                (self.reserved, self.reserved_at, self.reserved_value) = (true, at as u32, value);
                 self.r[d] = value;
             }
             150 | 214 => {
                 // The store happens if nothing was stored there since the reservation: here, if
                 // what is there is still what was read.
                 let now = if code == 150 { u64::from(load!(at, u32)) } else { load!(at, u64) };
-                let held = self.reserved.take() == Some((at as u32, now));
+                let held = self.reserved && (self.reserved_at, self.reserved_value) == (at as u32, now);
+                self.reserved = false;
                 if held && code == 150 {
                     store!(at, s as u32);
                 } else if held {

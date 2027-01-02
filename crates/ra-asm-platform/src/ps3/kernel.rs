@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use ra_asm_format::ps3::module::{LOAD, Module};
 
+use super::compiled::{Compiler, Ran};
 use super::memory::{Memory, PAGE};
 use super::objects::Object;
 use super::ppu::{Ppu, Stop};
@@ -380,6 +381,15 @@ pub struct Kernel {
     /// Each kind of call made, and how many times.
     pub counts: BTreeMap<u64, u64>,
     pub(super) exit: Option<u64>,
+    /// Who compiles the processes' code for the host. Without one the interpreter runs it all.
+    pub compiler: Option<Box<dyn Compiler>>,
+    /// What became of the instructions the threads ran.
+    pub ran: Ran,
+    /// The places in code that something was written to after it was loaded: an import bound
+    /// late. What was compiled of code there is of other bytes.
+    touched: Vec<u32>,
+    /// Whether the run says each turn.
+    says_turns: bool,
 }
 
 impl Kernel {
@@ -440,6 +450,10 @@ impl Kernel {
             trace: false,
             counts: BTreeMap::new(),
             exit: None,
+            compiler: None,
+            ran: Ran::default(),
+            touched: Vec::new(),
+            says_turns: std::env::var_os("RAS_PS3_TURNS").is_some(),
         }
     }
 
@@ -615,8 +629,52 @@ impl Kernel {
                 }
             }
         }
+        // Its code is the compiler's to know of, and so, again, is code loaded before it that
+        // one of its exports was written into.
+        let code: Vec<(u32, u32)> = module
+            .segments
+            .iter()
+            .zip(&to)
+            .filter(|(segment, _)| segment.kind == LOAD && segment.flags & 1 != 0)
+            .map(|(segment, at)| (*at as u32, segment.file_size as u32))
+            .collect();
+        let mut again: Vec<(u32, u32)> = Vec::new();
+        for place in std::mem::take(&mut self.touched) {
+            if let Some(region) = self.memory.region(place).filter(|region| !again.contains(&(region.start, region.size))) {
+                again.push((region.start, region.size));
+            }
+        }
+        for (start, size) in again.into_iter().chain(code) {
+            self.code_found(start, size);
+        }
         self.modules.push(entry);
         Ok(self.modules.len() - 1)
+    }
+
+    /// Tells the compiler of code loaded in the process at hand, and takes what it has of it.
+    fn code_found(&mut self, start: u32, size: u32) {
+        let Some(compiler) = &mut self.compiler else { return };
+        let mut bytes = vec![0; size as usize];
+        if !self.memory.read(start, &mut bytes) {
+            return;
+        }
+        let (key, functions) = compiler.found(start, &bytes);
+        self.memory.found(start, size, key);
+        for function in &functions {
+            self.memory.take_function(function);
+        }
+    }
+
+    /// Takes the functions the compiler has made since it was last asked, wherever the code
+    /// they are of is loaded.
+    fn compiled(&mut self) {
+        let Some(compiler) = &mut self.compiler else { return };
+        for (key, function) in compiler.made() {
+            let memories = std::iter::once(&mut self.memory).chain(self.parked.iter_mut().map(|process| &mut process.memory));
+            for memory in memories.filter(|memory| memory.regions.iter().any(|region| region.key == key)) {
+                memory.take_function(&function);
+            }
+        }
     }
 
     /// Writes an export's address where an import wants it.
@@ -624,6 +682,7 @@ impl Kernel {
         match import {
             Import::Function(place) => {
                 self.memory.set_u32(place, address);
+                self.touched.push(place);
             }
             Import::Variable(mut list) => {
                 // Each reference is a kind, a place and a number to add; a kind of zero ends them.
@@ -631,6 +690,7 @@ impl Kernel {
                     (self.memory.u32(list), self.memory.u32(list + 4), self.memory.u32(list + 8))
                 {
                     let value = address.wrapping_add(added);
+                    self.touched.push(place);
                     match kind {
                         1 => self.memory.set_u32(place, value),
                         4 => self.memory.store(place, (value as u16).to_be_bytes()),
@@ -894,6 +954,7 @@ impl Kernel {
             self.expire();
             self.rsx_turn();
             self.sound_turn();
+            self.compiled();
             if self.time >= until {
                 return Outcome::Time;
             }
@@ -939,9 +1000,31 @@ impl Kernel {
             running.ppu.time = (u128::from(self.time) * u128::from(TIME_BASE) / 1_000_000_000) as u64;
             let before = running.ppu.steps;
             let followed = self.follow.is_some_and(|(id, from, to)| (id == 0 || id == running.id) && (from..to).contains(&self.time));
-            let stop = if followed { self.run_followed(thread, budget) } else { running.ppu.run(&mut self.memory, budget) };
+            // Compiled functions run it where there are any; following a thread reads each of
+            // its instructions, which only the interpreter shows.
+            let began = std::time::Instant::now();
+            let stop = if followed {
+                self.run_followed(thread, budget)
+            } else if self.compiler.is_some() {
+                self.memory.run(&mut running.ppu, budget, &mut self.ran)
+            } else {
+                running.ppu.run(&mut self.memory, budget)
+            };
+            self.ran.spent += began.elapsed();
+            self.ran.turns += 1;
+            if !self.ran.places.is_empty() {
+                self.code_met();
+            }
             let steps = self.threads[thread].ppu.steps - before;
+            // `RAS_PS3_TURNS` has a run say every turn a thread is given: the thread, the
+            // instructions it ran, where it is after them and why it stopped. Two runs that
+            // part do so at the first line that differs.
+            if self.says_turns {
+                let running = &self.threads[thread];
+                eprintln!("turn: {:x} {steps} of {budget} at {:x} {stop:?}", running.id, running.ppu.pc);
+            }
             self.time += steps * EACH;
+            self.ran.all += steps;
             self.left = self.left.saturating_sub(steps);
             let problem = match stop {
                 Stop::Budget => None,
@@ -972,6 +1055,25 @@ impl Kernel {
                 return Outcome::Stopped(problem);
             }
         }
+    }
+
+    /// Tells the compiler of the places the thread that ran came to with no function to enter.
+    fn code_met(&mut self) {
+        let mut places = std::mem::take(&mut self.ran.places);
+        if let Some(compiler) = &mut self.compiler {
+            while let Some(&place) = places.first() {
+                let Some(region) = self.memory.region(place) else {
+                    places.remove(0);
+                    continue;
+                };
+                let within = |at: &u32| *at >= region.start && *at - region.start < region.size;
+                let of: Vec<u32> = places.iter().copied().filter(within).collect();
+                compiler.met(region.key, &of);
+                places.retain(|at| !within(at));
+            }
+        }
+        places.clear();
+        self.ran.places = places;
     }
 
     /// Runs a thread as `Ppu::run` does, and says each call its code makes and each return, on

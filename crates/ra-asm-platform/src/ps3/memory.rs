@@ -5,8 +5,35 @@
 pub const PAGE: usize = 0x1_0000;
 const BITS: u32 = 16;
 
+/// The instructions a page holds.
+const WORDS: usize = PAGE / 4;
+
+/// Code for the host that no function was compiled of is marked in a page's table by one of
+/// these in place of the function's address: nothing is known of it, it was met and said to the
+/// compiler, or it is inside a compiled function where a run cannot enter it.
+pub const UNKNOWN: usize = 0;
+pub const MET: usize = 1;
+pub const WITHIN: usize = 2;
+
+/// A stretch of code the kernel loaded: where it is, and the name its bytes have with whoever
+/// compiles them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub start: u32,
+    pub size: u32,
+    pub key: u64,
+}
+
 pub struct Memory {
     pages: Vec<Option<Box<[u8]>>>,
+    /// Where each page's bytes are on the host, zero for a page that is not mapped: what code
+    /// compiled for the host reads memory through.
+    tops: Vec<usize>,
+    /// For each page that has compiled code, the function of the host to call for each
+    /// instruction of it, or one of the marks.
+    code: Vec<Option<Box<[usize]>>>,
+    /// The code the kernel loaded here.
+    pub regions: Vec<Region>,
 }
 
 impl Default for Memory {
@@ -17,7 +44,13 @@ impl Default for Memory {
 
 impl Memory {
     pub fn new() -> Self {
-        Self { pages: (0..1usize << (32 - BITS)).map(|_| None).collect() }
+        let count = 1usize << (32 - BITS);
+        Self {
+            pages: (0..count).map(|_| None).collect(),
+            tops: vec![0; count],
+            code: (0..count).map(|_| None).collect(),
+            regions: Vec::new(),
+        }
     }
 
     /// Maps the pages that hold `size` bytes from `at`, as zeros; a page already there stays.
@@ -27,7 +60,8 @@ impl Memory {
         }
         let last = (u64::from(at) + u64::from(size) - 1) >> BITS;
         for page in (at >> BITS) as usize..=(last as usize).min(self.pages.len() - 1) {
-            self.pages[page].get_or_insert_with(|| vec![0; PAGE].into_boxed_slice());
+            let bytes = self.pages[page].get_or_insert_with(|| vec![0; PAGE].into_boxed_slice());
+            self.tops[page] = bytes.as_mut_ptr() as usize;
         }
     }
 
@@ -38,19 +72,69 @@ impl Memory {
         }
         let last = (u64::from(at) + u64::from(size) - 1) >> BITS;
         for page in (at >> BITS) as usize..=(last as usize).min(self.pages.len() - 1) {
-            self.pages[page] = None;
+            self.gone(page);
         }
+    }
+
+    /// A page's bytes are no longer there, and neither is what was compiled of them.
+    fn gone(&mut self, page: usize) -> Option<Box<[u8]>> {
+        self.tops[page] = 0;
+        if self.code[page].take().is_some() {
+            let (from, to) = ((page << BITS) as u64, ((page + 1) << BITS) as u64);
+            self.regions.retain(|region| u64::from(region.start) >= to || u64::from(region.start) + u64::from(region.size) <= from);
+        }
+        self.pages[page].take()
     }
 
     /// Takes the page that holds an address out, with its bytes.
     pub fn take(&mut self, at: u32) -> Option<Box<[u8]>> {
-        self.pages[(at >> BITS) as usize].take()
+        self.gone((at >> BITS) as usize)
     }
 
     /// Puts a page of bytes where an address is.
-    pub fn put(&mut self, at: u32, page: Box<[u8]>) {
+    pub fn put(&mut self, at: u32, mut page: Box<[u8]>) {
         debug_assert_eq!(page.len(), PAGE);
+        self.gone((at >> BITS) as usize);
+        self.tops[(at >> BITS) as usize] = page.as_mut_ptr() as usize;
         self.pages[(at >> BITS) as usize] = Some(page);
+    }
+
+    /// The table of where each page's bytes are, for code compiled for the host.
+    pub fn tops(&self) -> *const usize {
+        self.tops.as_ptr()
+    }
+
+    /// What is known of the code at an address: the function of the host to call for it, or a mark.
+    #[inline]
+    pub fn code(&self, at: u32) -> usize {
+        match &self.code[(at >> BITS) as usize] {
+            Some(page) => page[(at as usize & (PAGE - 1)) / 4],
+            None => UNKNOWN,
+        }
+    }
+
+    /// Sets what is known of the code at an address, in a page that is mapped.
+    pub fn set_code(&mut self, at: u32, code: usize) {
+        let page = (at >> BITS) as usize;
+        if self.pages[page].is_some() {
+            self.code[page].get_or_insert_with(|| vec![UNKNOWN; WORDS].into_boxed_slice())[(at as usize & (PAGE - 1)) / 4] = code;
+        }
+    }
+
+    /// The code loaded at an address.
+    pub fn region(&self, at: u32) -> Option<Region> {
+        self.regions.iter().find(|region| at >= region.start && at - region.start < region.size).copied()
+    }
+
+    /// Takes code loaded at `start` as what `key` names: whatever was known of code there goes.
+    pub fn found(&mut self, start: u32, size: u32, key: u64) {
+        self.regions.retain(|region| region.start != start);
+        self.regions.push(Region { start, size, key });
+        for at in (start..start.saturating_add(size)).step_by(4) {
+            if self.code(at) != UNKNOWN {
+                self.set_code(at, UNKNOWN);
+            }
+        }
     }
 
     pub fn mapped(&self, at: u32) -> bool {

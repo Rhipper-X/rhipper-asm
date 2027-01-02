@@ -34,6 +34,8 @@ mod ps3;
 mod ps3_back;
 mod ps3_c;
 mod ps3_check;
+#[cfg(windows)]
+mod ps3_host;
 mod psp;
 mod psp_c;
 mod real_c;
@@ -323,10 +325,12 @@ enum Command {
     /// programs it keeps for RAM), compiled, and linked with its console's machine. Writes
     /// `program.ll`, `port.c`, `image.bin` and `tables.bin` into `--out`, puts the run's library beside them
     /// and builds the executable with clang; it runs as `ras run` does, its functions compiled.
+    /// Of a `PlayStation 3`'s unpacked firmware it compiles, with no `--out`, every function of the
+    /// code its runs have loaded into the folder beside it that `ras run` takes them from.
     Port {
         pe: PathBuf,
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
         /// The executable's name, without its extension: the directory's name without one.
         #[arg(long)]
         name: Option<String>,
@@ -1115,11 +1119,15 @@ fn command() -> anyhow::Result<()> {
         Command::Riscv { program, ll, port, no_build, run, limit } => {
             machines::machine(&program, &machines::Options { ll, port, no_build, run, limit })
         }
+        #[cfg(windows)]
+        Command::Port { pe, .. } if pe.is_dir() && ps3::is_firmware(&pe) => ps3_host::ahead(&pe),
         Command::Port { pe, out, name, with, frames, pad, .. } if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) => {
+            let out = out.context("--out names the folder the port is written to")?;
             anyhow::ensure!(with.len() <= 1, "a PlayStation 2 has one disc in its tray: --with names {}", with.len());
             ps2::port(&pe, with.into_iter().next(), &out, name.as_deref(), frames, &pad)
         }
         Command::Port { pe, out, name, no_build, quiet, with, entries, loaded, kernel_c, frames: _, pad: _ } => {
+            let out = out.context("--out names the folder the port is written to")?;
             port::port(&load(&pe, sigs)?, &out, &port::Options { name, no_build, quiet, with, entries, loaded, kernel_c })
         }
         Command::Decompile { pe, out, .. } if ps2::rom(&pe).is_some() || ps2::is_disc(&pe) => {

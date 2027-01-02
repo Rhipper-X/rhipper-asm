@@ -320,7 +320,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     let (sender, news) = std::sync::mpsc::channel();
     #[cfg(windows)]
     if !headless {
-        overlay::start(news, overlay::CODE)?;
+        overlay::start(vec![(news, overlay::CODE)])?;
     }
     shared::add_imports(imports);
     if !headless && std::env::var_os(ra_asm_platform::psx::RENDERER).is_none() {

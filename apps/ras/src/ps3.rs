@@ -323,13 +323,31 @@ pub(crate) fn run(folder: &Path, options: &Run) -> Result<()> {
             kernel.rsx.listed = Some((from, to));
         }
     }
+    // The firmware's code runs compiled for the host: what earlier runs and `ras port` compiled
+    // is loaded, and what this run meets besides is compiled behind it. The interpreter runs all
+    // of it only to debug: under the switches that follow or watch a thread an instruction at a
+    // time, and under `RAS_PS3_INTERPRETED`, to hold a compiled run against.
+    #[cfg(windows)]
+    let (code_told, code_news) = std::sync::mpsc::channel();
+    #[cfg(windows)]
+    let mut count = None;
+    #[cfg(windows)]
+    if kernel.follow.is_none() && ["RAS_PS3_INTERPRETED", "RAS_PS3_WATCH"].iter().all(|switch| std::env::var_os(switch).is_none()) {
+        let (host, counts) = crate::ps3_host::start(folder, move |news| {
+            let _ = code_told.send(news);
+        })?;
+        kernel.compiler = Some(Box::new(host));
+        count = Some(counts);
+    }
     kernel.start(&format!("/{}", MENU.replace('\\', "/"))).map_err(anyhow::Error::msg)?;
     // A run in a window has the graphs of its frames and of the console's parts over it, and a
-    // bar while shaders are compiled. `RAS_PS3_OVERLAY=none` runs without, to see what they cost.
+    // bar while code or shaders are compiled. `RAS_PS3_OVERLAY=none` runs without, to see what
+    // they cost.
     #[cfg(windows)]
     if options.play.frames.is_none() && !std::env::var("RAS_PS3_OVERLAY").is_ok_and(|overlay| overlay == "none") {
+        use ra_asm_port::overlay;
         ra_asm_platform::meter::console(ra_asm_platform::ps3::meters::CONSOLE);
-        ra_asm_port::overlay::start(ra_asm_platform::notice::listen(), ra_asm_port::overlay::SHADERS)?;
+        overlay::start(vec![(code_news, overlay::CODE), (ra_asm_platform::notice::listen(), overlay::SHADERS)])?;
     }
     let mut console = Console::new(kernel);
     let played = crate::psp::play(&mut console, "PlayStation 3", &options.play);
@@ -348,6 +366,21 @@ pub(crate) fn run(folder: &Path, options: &Run) -> Result<()> {
                 kernel.threads.len(),
                 kernel.threads.iter().map(|thread| thread.process).collect::<std::collections::BTreeSet<_>>().len()
             );
+            // How much of the run was the host's own code: the interpreter's count is of the
+            // instructions no function was there for, or that a function left to it.
+            #[cfg(windows)]
+            if let Some(count) = &count {
+                let (functions, ran) = count.functions();
+                eprintln!(
+                    "code: {ran} functions ran compiled of {functions}, {} places met with none, {} instructions interpreted of {}",
+                    kernel.ran.met, kernel.ran.interpreted, kernel.ran.all
+                );
+            } else {
+                eprintln!("code: all {} instructions interpreted", kernel.ran.all);
+            }
+            #[cfg(not(windows))]
+            eprintln!("code: all {} instructions interpreted", kernel.ran.all);
+            eprintln!("the main processor: {:.1} s over its threads' {} turns", kernel.ran.spent.as_secs_f32(), kernel.ran.turns);
             if let Some([put, get, reference]) = kernel.rsx_control() {
                 let commands = kernel.rsx.commands;
                 eprintln!("the graphics chip: {commands} commands read, written to {put:#x}, read to {get:#x}, asked for {reference:#x}");

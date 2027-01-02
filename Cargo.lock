@@ -2389,6 +2389,7 @@ dependencies = [
  "ra-asm-arch",
  "ra-asm-emit",
  "ra-asm-ir",
+ "ra-asm-platform",
  "ra-asm-testing",
 ]
 
