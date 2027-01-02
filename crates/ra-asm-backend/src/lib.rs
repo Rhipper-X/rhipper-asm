@@ -38,8 +38,8 @@
 //!   are dropped.
 //! - Constants: numbers, `null`, `undef` and `poison` (made zero), `zeroinitializer`, strings,
 //!   arrays and structs, the address of a global, and `getelementptr`, `ptrtoint`, `inttoptr`
-//!   and `bitcast` of one. An `add` or `sub` of two 32-bit constants is taken as an operand of
-//!   an instruction and not in an initializer.
+//!   and `bitcast` of one. An `add` or `sub` of two constants of 32 bits (or of a pointer's) is
+//!   taken as an operand of an instruction and not in an initializer.
 //! - Globals and functions: defined or declared, `internal` and `private` ones without a
 //!   `.global`. `weak` and `linkonce` definitions are plain global ones. The calling
 //!   conventions `ccc`, `fastcc` and `coldcc` are all the C one. `signext` and `zeroext` are
@@ -157,13 +157,18 @@
 //!   64 bits.
 //! - The processor divides, reads memory at any alignment, and aligns its stack to 16: no
 //!   helper of the runtime is called, and an `alloca` may be aligned to 16.
-//! - Beside the intrinsics above: `llvm.ctlz`, `llvm.cttz` of 32 and 64 bits, `llvm.fma` (and `llvm.fmuladd` as one
-//!   instruction), `llvm.trap`, `llvm.eh.dwarf.cfa`, and `llvm.fshl` and `llvm.fshr` by a count
-//!   in a register where both values are the same one.
-//! - Inline assembly (`call ... asm`), with `extractvalue` of its results: the text is handed
-//!   to the assembler with the operands written in. The constraints are `r`, `b`, `f`, `i`, a
-//!   register by name, `=` and `=&` before one of those, a number that ties an operand to a
-//!   result, and `~{...}` for what is destroyed.
+//! - Beside the intrinsics above: `llvm.ctlz`, `llvm.ctpop`, `llvm.cttz` of 32 and 64 bits,
+//!   `llvm.fma` (and `llvm.fmuladd` as one instruction), `llvm.trap`, `llvm.eh.dwarf.cfa`,
+//!   `llvm.fshl` and `llvm.fshr` of 8 to 64 bits by any count, `llvm.ucmp` and `llvm.scmp`,
+//!   `llvm.{uadd,usub,sadd,ssub}.sat`, and `llvm.{uadd,usub,umul,sadd,ssub,smul}.with.overflow`
+//!   of integers of one register (a product: of half of one, or of a whole one).
+//! - Structs and arrays of up to 64 parts as values: `extractvalue`, `insertvalue`, `load`,
+//!   `store`, `phi`, `select`, `freeze`, and an argument, each part of which is an argument of
+//!   its own. A function's result is never one.
+//! - Inline assembly (`call ... asm`), its results a struct where there are several: the text
+//!   is handed to the assembler with the operands written in. The constraints are `r`, `b`,
+//!   `f`, `i`, a register by name, `=` and `=&` before one of those, a number that ties an
+//!   operand to a result, and `~{...}` for what is destroyed.
 //!
 //! The calling convention is the first ABI's: a function's name is its descriptor in `.opd`,
 //! `r2` is the table of contents, through which every address of a global is read, arguments

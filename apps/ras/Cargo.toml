@@ -39,6 +39,8 @@ clap.workspace = true
 mimalloc = { version = "0.1", default-features = false }
 ra-asm-analysis.workspace = true
 ra-asm-arch.workspace = true
+ra-asm-as = { path = "../../crates/ra-asm-as" }
+ra-asm-backend = { path = "../../crates/ra-asm-backend" }
 ra-asm-emit.workspace = true
 ra-asm-format.workspace = true
 ra-asm-host.workspace = true

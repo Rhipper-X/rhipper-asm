@@ -83,8 +83,6 @@ struct Names {
     labels: HashMap<String, u32>,
     /// The block each label number names, once its block is met.
     blocks: Vec<Option<u32>>,
-    /// The locals that are the result of an `asm`.
-    assembled: std::collections::HashSet<u32>,
 }
 
 impl Names {
@@ -415,8 +413,10 @@ impl Parser {
                     self.expect(',')?;
                     let (right, b) = self.typed_const()?;
                     self.expect(')')?;
-                    if left != Type::Int(32) || right != Type::Int(32) || *ty != Type::Int(32) {
-                        return Err(Error::at(line, format!("a constant `{word}` that is not of 32 bits")));
+                    // Of 32 bits, or of a pointer's, which are the same unless the layout says 64.
+                    let bits = 8 * self.module.layout.ptr_bytes as u32;
+                    if left != *ty || right != *ty || !(*ty == Type::Int(32) || *ty == Type::Int(bits)) {
+                        return Err(Error::at(line, format!("a constant `{word}` that is not of 32 bits or of a pointer's")));
                     }
                     Const::Arith { sub: word == "sub", a: Box::new(a), b: Box::new(b) }
                 }
@@ -462,12 +462,6 @@ impl Parser {
             self.next();
             return Ok(Value::Local(id));
         }
-        if matches!(self.peek(), Tok::Punct('[' | '{' | '<')) || matches!(self.peek(), Tok::CStr(_)) {
-            return self.err("an aggregate as an instruction's operand");
-        }
-        if self.is_word("zeroinitializer") && !matches!(ty, Type::Int(_) | Type::Ptr | Type::Float | Type::Double) {
-            return self.err("an aggregate as an instruction's operand");
-        }
         Ok(Value::Const(self.constant(ty)?))
     }
 
@@ -485,6 +479,16 @@ impl Parser {
             self.at -= 1;
             self.unexpected("a block's name")
         }
+    }
+
+    /// The indices of an `extractvalue` or an `insertvalue`, each after a comma.
+    fn path(&mut self) -> Res<Vec<u32>> {
+        let mut path = Vec::new();
+        while self.is_punct(',') && matches!(self.toks[self.at + 1].0, Tok::Int(_)) {
+            self.next();
+            path.push(self.int()? as u32);
+        }
+        if path.is_empty() { self.unexpected("an index") } else { Ok(path) }
     }
 
     /// `, align N`, when it is next.
@@ -793,9 +797,6 @@ impl Parser {
                         Tok::Local(name) => Value::Local(self.names.local(&name)),
                         Tok::Ident(word) if word == "asm" => {
                             let kind = self.assembly(line, ret)?;
-                            if let Some(dst) = dst {
-                                self.names.assembled.insert(dst);
-                            }
                             self.trailer(self.last_line())?;
                             return Ok(Inst { dst, kind, line });
                         }
@@ -831,15 +832,14 @@ impl Parser {
                     InstKind::Call { ret, ret_attrs, callee, args, variadic }
                 }
                 "extractvalue" => {
-                    // Of what an `asm` wrote, and of nothing else: no other instruction here
-                    // makes a struct.
-                    let (_, agg) = self.typed_value()?;
-                    if !matches!(agg, Value::Local(id) if self.names.assembled.contains(&id)) {
-                        return Err(Error::at(line, "the instruction `extractvalue` of what is no result of an `asm`"));
-                    }
+                    let (ty, agg) = self.typed_value()?;
+                    InstKind::Extract { ty, agg, path: self.path()? }
+                }
+                "insertvalue" => {
+                    let (ty, agg) = self.typed_value()?;
                     self.expect(',')?;
-                    let index = self.int()? as u32;
-                    InstKind::Extract { agg, index }
+                    let (part, value) = self.typed_value()?;
+                    InstKind::Insert { ty, agg, part, value, path: self.path()? }
                 }
                 _ => return Err(Error::at(line, format!("the instruction `{op}`"))),
             }

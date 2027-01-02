@@ -373,9 +373,26 @@ are this project's own.
 
 #### This project's own back end for the 64-bit PowerPC
 
-`ra-asm-backend` has a target for this processor (`PowerPc64`), which `ras rebuild` does not
-use yet. It takes the IR that `clang -emit-llvm -S` writes for `powerpc64-unknown-linux-gnu`
-and writes assembly that `ra-asm-as` makes an object of (`Object::to_elf64`): 64 bits,
+`ra-asm-backend` has a target for this processor (`PowerPc64`). `ras rebuild` uses it when the
+environment variable `RAS_PS3_COMPILER` is `own`; otherwise (not set, or `clang`) the stock
+compiler does everything, as above. With `own`:
+
+- `clang` only reads the C and optimizes it: the same flags, with `-emit-llvm -S` and without the
+  two passes that make vectors, write `module.ll` beside `module.c`. One module at a time. IR
+  newer than its C is not made again.
+- This project's back end and assembler make `module.o` of it, in the same process, every time.
+  The functions are then put back as from any object.
+- There is no second try: a module with one construct the back end refuses has no object, all its
+  functions stay machine code, and `module.log` says the line of the IR and the construct. One line
+  at the end counts the modules compiled, refused, and not read by `clang`.
+- Going back to `clang` removes what the other way made, so the two are never mixed.
+
+So `clang` still parses the C and does every optimization of the IR, and its back end still makes
+all the code unless `own` is asked for. `cargo run -p ra-asm-backend --example survey -- file.ll`
+compiles each function of a file by itself and counts what is refused, by construct.
+
+The target takes the IR that `clang -emit-llvm -S` writes for `powerpc64-unknown-linux-gnu` and
+writes assembly that `ra-asm-as` makes an object of (`Object::to_elf64`): 64 bits,
 big-endian, relocatable, each function's code in a section `.text.` and its name, its
 descriptor in `.opd`, and the addresses it reads in `.toc`. `cargo run -p ra-asm-backend
 --example compile -- ppc64 file.ll file.o` does both steps.
@@ -396,9 +413,15 @@ What it covers:
 - Singles and doubles: the four operations, `fneg`, `llvm.fabs`, `llvm.fma` and
   `llvm.fmuladd` as one instruction, every `fcmp`, and the conversions to and from integers of
   up to 64 bits, signed and not.
-- `llvm.ctlz`, `llvm.cttz`, `llvm.bswap` of 16, 32 and 64 bits, `llvm.fshl` and `llvm.fshr` by a constant or
-  as a turn of one value, `llvm.trap`, and `llvm.eh.dwarf.cfa` (the stack pointer the function
-  was entered with, which the firmware's C reads).
+- Structs and arrays as values, of up to 64 numbers and pointers, each in a register of its own:
+  `load`, `store`, `phi`, `select`, `freeze`, `extractvalue`, `insertvalue`, and as an argument,
+  where each part is an argument after the one before it.
+- `llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap` of 16, 32 and 64 bits, `llvm.fshl` and
+  `llvm.fshr` by any count, `llvm.ucmp` and `llvm.scmp`, the sums, differences and products
+  that say they are out of range (`llvm.uadd.with.overflow` and its kin), the sums and
+  differences that stop at the type's end (`llvm.usub.sat` and its kin), `llvm.trap`, and
+  `llvm.eh.dwarf.cfa` (the stack pointer the function was entered with, which the firmware's C
+  reads).
 - Inline assembly: the constraints `r`, `b`, `f`, `i`, a register by name (`{r3}`, `{f1}`), a
   result (`=`), one written early (`=&`), an operand tied to a result (`0`), several results,
   and the registers it destroys. The text goes to this project's assembler with the operands
@@ -407,10 +430,10 @@ What it covers:
 What it refuses, each by name: vectors; division of a 128-bit integer, a shift of one by a
 register, one as an argument or a result, and its conversions to and from floating point; a
 function defined with a variable argument list, and `va_arg`; an `alloca` of a size that is no
-constant; a struct or an array as a value, but for the results of an inline assembly; atomic
-operations; an inline assembly that names a memory operand (`m`), an operand with a modifier
-(`${0:L}`), or that destroys `cr2` to `cr4`, `r1`, `r2` or `r13`; module-level assembly; and the
-rest of what the crate's documentation lists for every processor.
+constant; a struct or an array as a function's result, or passed `byval`; atomic operations; an
+inline assembly that names a memory operand (`m`), an operand with a modifier (`${0:L}`), or
+that destroys `cr2` to `cr4`, `r1`, `r2` or `r13`; module-level assembly; and the rest of what
+the crate's documentation lists for every processor.
 
 What it does not do: it keeps no value in the fields of the condition register a callee must
 keep, writes no jump table and no unwinding information, and leaves the link between objects

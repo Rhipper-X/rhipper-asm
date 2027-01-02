@@ -77,11 +77,252 @@ struct Lower<'a> {
     /// number of bits with their sign carried up.
     narrow: HashMap<V, u32>,
     signed: HashMap<V, u32>,
-    /// The values an inline assembly wrote, for the local that is all of them.
+    /// The parts of each local that is a struct or an array, in the order of its fields.
     aggs: HashMap<u32, Vec<Val>>,
 }
 
 type Res<T> = Result<T, Error>;
+
+/// The most parts a struct or an array may have as a value: each is a register of its own.
+const MOST_PARTS: usize = 64;
+
+/// Structs and arrays as values: each is its parts, the numbers and the pointers in it, in
+/// order, a register or two to each.
+impl Lower<'_> {
+    /// Whether a value of the type is kept as its parts.
+    fn in_parts(&self, ty: &Type) -> Res<bool> {
+        Ok(self.caps.extras && matches!(self.sized(self.module.resolve(ty))?, Type::Struct(..) | Type::Array(..)))
+    }
+
+    /// The types of the parts of a value.
+    fn parts(&self, ty: &Type) -> Res<Vec<Type>> {
+        let mut out = Vec::new();
+        self.add_parts(ty, &mut out)?;
+        Ok(out)
+    }
+
+    fn add_parts(&self, ty: &Type, out: &mut Vec<Type>) -> Res<()> {
+        match self.sized(self.module.resolve(ty))? {
+            Type::Struct(fields, _) => {
+                for field in fields {
+                    self.add_parts(field, out)?;
+                }
+            }
+            Type::Array(count, element) => {
+                for _ in 0..*count {
+                    self.add_parts(element, out)?;
+                }
+            }
+            one => out.push(one.clone()),
+        }
+        if out.len() > MOST_PARTS {
+            return self.err(format!("a struct or an array of more than {MOST_PARTS} parts as a value"));
+        }
+        Ok(())
+    }
+
+    /// Where each part of a value is in memory, from the value's start.
+    fn part_offsets(&self, ty: &Type, from: i64, out: &mut Vec<i64>) -> Res<()> {
+        let count = match self.sized(self.module.resolve(ty))? {
+            Type::Struct(fields, _) => fields.len() as i64,
+            Type::Array(count, _) => *count as i64,
+            _ => {
+                out.push(from);
+                return Ok(());
+            }
+        };
+        for index in 0..count {
+            let (inner, step) = self.sized(self.module.step(ty, index))?;
+            self.part_offsets(&inner, from + step, out)?;
+        }
+        Ok(())
+    }
+
+    /// The type indices lead to, and which of the value's parts it is.
+    fn part_at(&self, ty: &Type, path: &[u32]) -> Res<(Type, std::ops::Range<usize>)> {
+        let (mut ty, mut from) = (ty.clone(), 0);
+        for &index in path {
+            let index = index as usize;
+            let inner = match self.sized(self.module.resolve(&ty))? {
+                Type::Struct(fields, _) if index < fields.len() => {
+                    for field in &fields[..index] {
+                        from += self.parts(field)?.len();
+                    }
+                    fields[index].clone()
+                }
+                Type::Array(count, element) if (index as u64) < *count => {
+                    from += index * self.parts(element)?.len();
+                    (**element).clone()
+                }
+                _ => return self.err(format!("an index {index} into a value that has no such part")),
+            };
+            ty = inner;
+        }
+        let count = self.parts(&ty)?.len();
+        Ok((ty, from..from + count))
+    }
+
+    /// Registers for each part of a value.
+    fn new_parts(&mut self, ty: &Type) -> Res<Vec<Val>> {
+        let mut values = Vec::new();
+        for part in self.parts(ty)? {
+            let shape = self.shape(&part)?;
+            values.push(self.new_val(shape));
+        }
+        Ok(values)
+    }
+
+    /// An operand as its parts; one that is no struct and no array is its own only part.
+    fn parts_of(&mut self, ty: &Type, value: &Value) -> Res<Vec<Val>> {
+        if !self.in_parts(ty)? {
+            return Ok(vec![self.val(ty, value)?]);
+        }
+        match value {
+            Value::Local(id) => match self.aggs.get(id) {
+                Some(values) => Ok(values.clone()),
+                None => self.err(format!("the local %{}, which no instruction defines", self.function.locals[*id as usize])),
+            },
+            Value::Const(value) => {
+                let (types, mut numbers) = (self.parts(ty)?, Vec::new());
+                self.const_parts(ty, value, &mut numbers)?;
+                types.iter().zip(numbers).map(|(ty, number)| self.val(ty, &Value::Const(number))).collect()
+            }
+        }
+    }
+
+    fn const_parts(&self, ty: &Type, value: &Const, out: &mut Vec<Const>) -> Res<()> {
+        let inner: Vec<&Type> = match self.sized(self.module.resolve(ty))? {
+            Type::Struct(fields, _) => fields.iter().collect(),
+            Type::Array(count, element) => vec![&**element; *count as usize],
+            _ => {
+                out.push(value.clone());
+                return Ok(());
+            }
+        };
+        for (n, ty) in inner.iter().enumerate() {
+            match value {
+                Const::Zero | Const::Undef => self.const_parts(ty, value, out)?,
+                Const::Agg(values) if values.len() == inner.len() => self.const_parts(ty, &values[n].1, out)?,
+                Const::Bytes(bytes) if bytes.len() == inner.len() => out.push(Const::Int(u64::from(bytes[n]))),
+                _ => return self.err("a constant that does not fit its type"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The instructions that make a struct or an array, or take a part of one: whether this was
+    /// one of them, and so is done.
+    fn aggregate(&mut self, dst: Option<u32>, kind: &InstKind) -> Res<bool> {
+        let made = match kind {
+            InstKind::Extract { ty, agg, path } => {
+                let (part, range) = self.part_at(ty, path)?;
+                let values = self.parts_of(ty, agg)?[range].to_vec();
+                if !self.in_parts(&part)? {
+                    if let Some(target) = dst.and_then(|dst| self.vals[dst as usize]) {
+                        self.copy(target, values[0]);
+                    }
+                    return Ok(true);
+                }
+                values
+            }
+            InstKind::Insert { ty, agg, part, value, path } => {
+                let (_, range) = self.part_at(ty, path)?;
+                let mut values = self.parts_of(ty, agg)?;
+                let new = self.parts_of(part, value)?;
+                if new.len() != range.len() {
+                    return self.err("an insertvalue of a part of another type");
+                }
+                values[range].copy_from_slice(&new);
+                values
+            }
+            InstKind::Select { cond, ty, a, b } if self.in_parts(ty)? => {
+                let cond = self.cond(cond)?;
+                let (a, b) = (self.parts_of(ty, a)?, self.parts_of(ty, b)?);
+                a.into_iter().zip(b).map(|(a, b)| self.select(cond, a, b)).collect()
+            }
+            InstKind::Cast { op: CastOp::Freeze, from, value, .. } if self.in_parts(from)? => self.parts_of(from, value)?,
+            InstKind::Load { ty, ptr, align } if self.in_parts(ty)? => {
+                let (types, mut offsets) = (self.parts(ty)?, Vec::new());
+                self.part_offsets(ty, 0, &mut offsets)?;
+                let (addr, off) = self.address(ptr)?;
+                let mut values = Vec::new();
+                for (ty, at) in types.iter().zip(offsets) {
+                    values.push(self.load_at(ty, addr, off + at as i32, *align)?);
+                }
+                values
+            }
+            InstKind::Store { ty, value, ptr, align } if self.in_parts(ty)? => {
+                let (types, mut offsets) = (self.parts(ty)?, Vec::new());
+                self.part_offsets(ty, 0, &mut offsets)?;
+                let values = self.parts_of(ty, value)?;
+                let (addr, off) = self.address(ptr)?;
+                for ((ty, at), val) in types.iter().zip(offsets).zip(values) {
+                    self.store_at(ty, val, addr, off + at as i32, *align)?;
+                }
+                return Ok(true);
+            }
+            InstKind::Call { callee: Value::Const(Const::Global(name)), args, .. }
+                if self.caps.extras && name.starts_with("llvm.") && name.contains(".with.overflow.") =>
+            {
+                let [(ty, a, _), (_, b, _)] = &args[..] else { return self.err(format!("the intrinsic @{name}")) };
+                let (result, over) = self.overflow(&name[5..9], name, ty, a, b)?;
+                vec![Val::I(result), Val::I(over)]
+            }
+            _ => return Ok(false),
+        };
+        if let Some(target) = dst.and_then(|dst| self.aggs.get(&dst)).cloned() {
+            for (to, from) in target.into_iter().zip(made) {
+                self.copy(to, from);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A sum, a difference or a product that says whether it is out of the type's range: `op`
+    /// is the intrinsic's `sadd`, `uadd` and so on. The result's bits above the type's are
+    /// whatever the operation left there.
+    fn overflow(&mut self, op: &str, name: &str, ty: &Type, a: &Value, b: &Value) -> Res<(V, V)> {
+        let (word, bits) = (self.caps.word, self.width(ty));
+        let product = op.ends_with("mul");
+        if self.shape(ty)? != Shape::I || (product && bits != word && 2 * bits > word) {
+            return self.err(format!("the intrinsic @{name}"));
+        }
+        let signed = op.starts_with('s');
+        let ext = if signed { Ext::Sign } else { Ext::Zero };
+        let (a, b) = (self.int(ty, a, ext)?, self.int(ty, b, ext)?);
+        if product && bits == word {
+            let (lo, hi) = (self.fresh(), self.fresh());
+            self.push(Inst::MulWide { signed, lo, hi, a, b });
+            let fill = if signed { Rhs::V(self.bin(Op::Ashr, lo, Rhs::Imm(word - 1))) } else { Rhs::Imm(0) };
+            return Ok((lo, self.cmp(Cond::Ne, hi, fill)));
+        }
+        let machine = match &op[1..] {
+            "add" => Op::Add,
+            "sub" => Op::Sub,
+            "mul" => Op::Mul,
+            _ => return self.err(format!("the intrinsic @{name}")),
+        };
+        let result = self.bin(machine, a, Rhs::V(b));
+        let over = match (machine, signed) {
+            (Op::Sub, false) => self.cmp(Cond::Ult, a, Rhs::V(b)),
+            // Narrower than a register, the whole result is there to compare with.
+            _ if bits < word => {
+                let kept = self.extend(result, bits, ext);
+                self.cmp(Cond::Ne, kept, Rhs::V(result))
+            }
+            (_, false) => self.cmp(Cond::Ult, result, Rhs::V(a)),
+            _ => {
+                // A sum has the sign of neither operand, or a difference of two signs has not
+                // the first one's.
+                let other = if machine == Op::Add { result } else { a };
+                let (x, y) = (self.bin(Op::Xor, result, Rhs::V(a)), self.bin(Op::Xor, other, Rhs::V(b)));
+                let both = self.bin(Op::And, x, Rhs::V(y));
+                self.cmp(Cond::Slt, both, Rhs::Imm(0))
+            }
+        };
+        Ok((result, over))
+    }
+}
 
 impl Lower<'_> {
     /// The bits of an integer type; a pointer's are the word's.
@@ -258,8 +499,8 @@ impl Lower<'_> {
             Const::Float(value) => value.to_bits(),
             Const::Null | Const::Zero | Const::Undef => 0,
             Const::Arith { sub, a, b } if shape == Shape::I => {
-                let a = self.int(&Type::Int(32), &Value::Const((**a).clone()), Ext::Any)?;
-                let b = self.int(&Type::Int(32), &Value::Const((**b).clone()), Ext::Any)?;
+                let a = self.int(ty, &Value::Const((**a).clone()), Ext::Any)?;
+                let b = self.int(ty, &Value::Const((**b).clone()), Ext::Any)?;
                 let d = self.fresh();
                 self.push(Inst::Bin(if *sub { Op::Sub } else { Op::Add }, d, a, Rhs::V(b)));
                 return Ok(Val::I(d));
@@ -504,8 +745,13 @@ impl Lower<'_> {
     }
 
     fn load(&mut self, ty: &Type, ptr: &Value, align: Option<u64>) -> Res<Val> {
-        let (shape, size) = self.mem_of(ty)?;
+        self.mem_of(ty)?;
         let (addr, off) = self.address(ptr)?;
+        self.load_at(ty, addr, off, align)
+    }
+
+    fn load_at(&mut self, ty: &Type, addr: V, off: i32, align: Option<u64>) -> Res<Val> {
+        let (shape, size) = self.mem_of(ty)?;
         let (lo_at, hi_at, word_mem) = self.halves();
         if self.unaligned(ty, size, align)? {
             return Ok(match (shape, size) {
@@ -555,14 +801,19 @@ impl Lower<'_> {
     }
 
     fn store(&mut self, ty: &Type, value: &Value, ptr: &Value, align: Option<u64>) -> Res<()> {
+        self.mem_of(ty)?;
+        let val = self.val(ty, value)?;
+        let (addr, off) = self.address(ptr)?;
+        self.store_at(ty, val, addr, off, align)
+    }
+
+    fn store_at(&mut self, ty: &Type, mut val: Val, addr: V, off: i32, align: Option<u64>) -> Res<()> {
         let (_, size) = self.mem_of(ty)?;
-        let mut val = self.val(ty, value)?;
         if *ty == Type::Int(1)
             && let Val::I(v) = val
         {
             val = Val::I(self.zext(v, 1));
         }
-        let (addr, off) = self.address(ptr)?;
         let (lo_at, hi_at, word_mem) = self.halves();
         if self.unaligned(ty, size, align)? {
             match val {
@@ -1191,6 +1442,93 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// The intrinsics on integers that only a target with the extras has: `Ok(None)` for
+    /// another one.
+    fn integer_extra(&mut self, name: &str, ret: &Type, args: &[(Type, Value, Attrs)]) -> Res<Option<Val>> {
+        let word = self.caps.word;
+        let Some((kind, _)) = name.strip_prefix("llvm.").and_then(|rest| rest.split_once('.')) else { return Ok(None) };
+        let Some((ty, a, _)) = args.first() else { return Ok(None) };
+        let second = args.get(1).map(|(_, value, _)| value);
+        Ok(Some(match (kind, second) {
+            // Three results: above, the same, below.
+            ("ucmp" | "scmp", Some(b)) if self.shape(ret)? == Shape::I => {
+                let (above, below) = if kind == "ucmp" { (IPred::Ugt, IPred::Ult) } else { (IPred::Sgt, IPred::Slt) };
+                let (above, below) = (self.icmp(above, ty, a, b)?, self.icmp(below, ty, a, b)?);
+                Val::I(self.bin(Op::Sub, above, Rhs::V(below)))
+            }
+            // What is out of the type's range becomes the nearest the type holds.
+            ("uadd" | "usub" | "sadd" | "ssub", Some(b)) if name[5..].starts_with(&format!("{kind}.sat.")) => {
+                let (result, over) = self.overflow(kind, name, ty, a, b)?;
+                let limit = match kind {
+                    "uadd" => self.constant(u64::MAX >> (64 - self.width(ty))),
+                    "usub" => self.constant(0),
+                    _ => {
+                        // Past the type's end on the side of the first operand's sign.
+                        let first = self.int(ty, a, Ext::Sign)?;
+                        let sign = self.bin(Op::Ashr, first, Rhs::Imm(word - 1));
+                        let most = self.constant(u64::MAX >> (65 - self.width(ty)));
+                        self.bin(Op::Xor, sign, Rhs::V(most))
+                    }
+                };
+                self.select(over, Val::I(limit), Val::I(result))
+            }
+            // The ones counted in pairs of bits, in fours, in bytes, and the bytes summed in the
+            // highest one.
+            ("ctpop", _) if self.shape(ty)? == Shape::I => {
+                let all = u64::MAX >> (64 - word);
+                let every = |byte: u64| (byte * 0x0101_0101_0101_0101) & all;
+                let x = self.int(ty, a, Ext::Zero)?;
+                let (fives, threes, fs, ones) =
+                    (self.constant(every(0x55)), self.constant(every(0x33)), self.constant(every(0x0f)), self.constant(every(1)));
+                let half = self.bin(Op::Lshr, x, Rhs::Imm(1));
+                let odd = self.bin(Op::And, half, Rhs::V(fives));
+                let twos = self.bin(Op::Sub, x, Rhs::V(odd));
+                let (low, high) = (self.bin(Op::And, twos, Rhs::V(threes)), self.bin(Op::Lshr, twos, Rhs::Imm(2)));
+                let high = self.bin(Op::And, high, Rhs::V(threes));
+                let fours = self.bin(Op::Add, low, Rhs::V(high));
+                let high = self.bin(Op::Lshr, fours, Rhs::Imm(4));
+                let eights = self.bin(Op::Add, fours, Rhs::V(high));
+                let eights = self.bin(Op::And, eights, Rhs::V(fs));
+                let sum = self.bin(Op::Mul, eights, Rhs::V(ones));
+                let dst = self.bin(Op::Lshr, sum, Rhs::Imm(word - 8));
+                self.narrow.insert(dst, 7);
+                Val::I(dst)
+            }
+            // Two different values, one after the other: of 32 bits or fewer they are one
+            // register together, and of 64 the one shifted out of is shifted by one first, so
+            // that a count of none is no shift by the whole width.
+            ("fshl" | "fshr", Some(low)) if word == 64 && matches!(self.width(ty), 8 | 16 | 32 | 64) => {
+                let (left, bits, count) = (kind == "fshl", self.width(ty), &args[2].1);
+                if bits >= 32 && (matches!(count, Value::Const(Const::Int(_))) || a == low) {
+                    return Ok(None);
+                }
+                let count = self.int(ty, count, Ext::Any)?;
+                let count = self.bin(Op::And, count, Rhs::Imm(bits - 1));
+                let (high, low) = (self.int(ty, a, Ext::Any)?, self.int(ty, low, Ext::Zero)?);
+                if bits < 64 {
+                    let high = self.bin(Op::Shl, high, Rhs::Imm(bits));
+                    let both = self.bin(Op::Or, high, Rhs::V(low));
+                    return Ok(Some(Val::I(if left {
+                        let both = self.bin(Op::Shl, both, Rhs::V(count));
+                        self.bin(Op::Lshr, both, Rhs::Imm(bits))
+                    } else {
+                        self.bin(Op::Lshr, both, Rhs::V(count))
+                    })));
+                }
+                let back = self.bin(Op::Xor, count, Rhs::Imm(63));
+                let (high, low) = if left {
+                    let low = self.bin(Op::Lshr, low, Rhs::Imm(1));
+                    (self.bin(Op::Shl, high, Rhs::V(count)), self.bin(Op::Lshr, low, Rhs::V(back)))
+                } else {
+                    let high = self.bin(Op::Shl, high, Rhs::Imm(1));
+                    (self.bin(Op::Shl, high, Rhs::V(back)), self.bin(Op::Lshr, low, Rhs::V(count)))
+                };
+                Val::I(self.bin(Op::Or, high, Rhs::V(low)))
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     /// The intrinsics the back end has: `Ok(None)` for one that leaves no code.
     fn intrinsic(&mut self, name: &str, ret: &Type, args: &[(Type, Value, Attrs)]) -> Res<Option<Val>> {
         let starts = |prefix: &str| name.starts_with(prefix);
@@ -1211,6 +1549,9 @@ impl Lower<'_> {
                 let v = self.fresh();
                 self.push(Inst::EntrySp(v));
                 return Ok(Some(Val::I(v)));
+            }
+            if let Some(val) = self.integer_extra(name, ret, args)? {
+                return Ok(Some(val));
             }
             if starts("llvm.fma.") || starts("llvm.fmuladd.") {
                 let ty = &arg(0)?.0;
@@ -1494,6 +1835,9 @@ impl Lower<'_> {
         self.cur = at;
         for inst in &function.blocks[at].insts {
             self.line = inst.line;
+            if self.aggregate(inst.dst, &inst.kind)? {
+                continue;
+            }
             let result: Option<Val> = match &inst.kind {
                 InstKind::Bin { op, ty, a, b } => Some(self.binary(*op, ty, a, b)?),
                 InstKind::FNeg { ty, a } => Some(match self.val(ty, a)? {
@@ -1540,8 +1884,7 @@ impl Lower<'_> {
                     self.assembly(inst.dst, text, constraints, args)?;
                     continue;
                 }
-                // The local is the register the `asm` wrote.
-                InstKind::Extract { .. } => continue,
+                InstKind::Extract { .. } | InstKind::Insert { .. } => unreachable!("done with its parts"),
                 InstKind::Call { ret, ret_attrs: _, callee, args, variadic } => {
                     if let Value::Const(Const::Global(name)) = callee
                         && name.starts_with("llvm.")
@@ -1554,7 +1897,12 @@ impl Lower<'_> {
                         };
                         let mut passed = Vec::new();
                         for (ty, value, attrs) in args {
-                            passed.push(self.passed(ty, value, *attrs)?);
+                            if self.in_parts(ty)? {
+                                // Each part is an argument of its own, after the one before it.
+                                passed.extend(self.parts_of(ty, value)?.into_iter().map(Self::abi));
+                            } else {
+                                passed.push(self.passed(ty, value, *attrs)?);
+                            }
                         }
                         let result = if *ret == Type::Void { None } else { Some(self.new_val(self.shape(ret)?)) };
                         self.push(Inst::Call { callee: target, args: passed, ret: result.map(Self::abi), variadic: *variadic });
@@ -1682,14 +2030,20 @@ impl Lower<'_> {
                         let Some((value, _)) = incoming.iter().find(|(_, block)| *block == from) else {
                             return self.err("a phi with no value for one of the blocks before it");
                         };
-                        let Some(dst) = inst.dst.and_then(|dst| self.vals[dst as usize]) else { continue };
-                        match (dst, self.val(ty, value)?) {
-                            (Val::I(d), Val::I(s)) | (Val::F(d), Val::F(s)) | (Val::D(d), Val::D(s)) => moves.push((d, s)),
-                            (Val::Pair(dl, dh), Val::Pair(sl, sh)) => {
-                                moves.push((dl, sl));
-                                moves.push((dh, sh));
+                        let Some(dst) = inst.dst else { continue };
+                        let targets = match self.aggs.get(&dst) {
+                            Some(parts) => parts.clone(),
+                            None => self.vals[dst as usize].into_iter().collect(),
+                        };
+                        for pair in targets.into_iter().zip(self.parts_of(ty, value)?) {
+                            match pair {
+                                (Val::I(d), Val::I(s)) | (Val::F(d), Val::F(s)) | (Val::D(d), Val::D(s)) => moves.push((d, s)),
+                                (Val::Pair(dl, dh), Val::Pair(sl, sh)) => {
+                                    moves.push((dl, sl));
+                                    moves.push((dh, sh));
+                                }
+                                _ => unreachable!("a phi between values of two shapes"),
                             }
-                            _ => unreachable!("a phi between values of two shapes"),
                         }
                     }
                     let insts = sequence(&mut self.func, moves);
@@ -1737,6 +2091,7 @@ fn result_type(kind: &InstKind) -> Option<&Type> {
         InstKind::Call { ret, .. } | InstKind::Asm { ret, .. } => Some(ret),
         InstKind::Alloca { .. } | InstKind::Gep { .. } => Some(&Type::Ptr),
         InstKind::Cast { to, .. } => Some(to),
+        InstKind::Insert { ty, .. } => Some(ty),
         _ => None,
     }
 }
@@ -1779,6 +2134,10 @@ fn each_operand(kind: &InstKind, f: &mut impl FnMut(&Value)) {
             if let Some((_, value)) = count {
                 f(value);
             }
+        }
+        InstKind::Insert { agg, value, .. } => {
+            f(agg);
+            f(value);
         }
         InstKind::Gep { ptr, indices, .. } => {
             f(ptr);
@@ -1825,7 +2184,23 @@ pub fn lower(module: &Module, function: &Function, caps: Caps) -> Result<Func, E
     if function.varargs {
         return lower.err(format!("@{}: a function that takes a variable number of arguments", function.name));
     }
+    if !caps.extras {
+        for inst in function.blocks.iter().flat_map(|block| &block.insts) {
+            let name = match &inst.kind {
+                InstKind::Extract { .. } => "extractvalue",
+                InstKind::Insert { .. } => "insertvalue",
+                _ => continue,
+            };
+            return Err(Error::at(inst.line, format!("the instruction `{name}`")));
+        }
+    }
     for param in &function.params {
+        if lower.in_parts(&param.ty)? {
+            let values = lower.new_parts(&param.ty)?;
+            lower.func.params.extend(values.iter().map(|&val| Lower::abi(val)));
+            lower.aggs.insert(param.local, values);
+            continue;
+        }
         let shape = lower.shape(&param.ty)?;
         let val = lower.new_val(shape);
         lower.vals[param.local as usize] = Some(val);
@@ -1840,33 +2215,20 @@ pub fn lower(module: &Module, function: &Function, caps: Caps) -> Result<Func, E
                 }
             });
             let Some(dst) = inst.dst else { continue };
-            if lower.defs[dst as usize].is_some() || lower.vals[dst as usize].is_some() {
+            if lower.defs[dst as usize].is_some() || lower.vals[dst as usize].is_some() || lower.aggs.contains_key(&dst) {
                 return lower.err("a local that is defined twice");
             }
             lower.defs[dst as usize] = Some((b, n));
-            match &inst.kind {
-                // The values an `asm` writes are a register each, and the local that takes one
-                // of them out is that register.
-                InstKind::Asm { ret: Type::Struct(fields, _), .. } => {
-                    let mut values = Vec::new();
-                    for field in fields {
-                        let shape = lower.shape(field)?;
-                        values.push(lower.new_val(shape));
-                    }
-                    lower.aggs.insert(dst, values);
-                    continue;
-                }
-                InstKind::Extract { agg: Value::Local(id), index } => {
-                    let Some(&value) = lower.aggs.get(id).and_then(|values| values.get(*index as usize)) else {
-                        return lower.err("an extractvalue of a value the `asm` does not write");
-                    };
-                    lower.vals[dst as usize] = Some(value);
-                    continue;
-                }
-                _ => {}
-            }
-            match result_type(&inst.kind) {
+            let extracted = match &inst.kind {
+                InstKind::Extract { ty, path, .. } => Some(lower.part_at(ty, path)?.0),
+                _ => None,
+            };
+            match extracted.as_ref().or_else(|| result_type(&inst.kind)) {
                 Some(Type::Void) | None => {}
+                Some(ty) if lower.in_parts(ty)? => {
+                    let values = lower.new_parts(ty)?;
+                    lower.aggs.insert(dst, values);
+                }
                 Some(ty) => {
                     let shape = lower.shape(ty)?;
                     lower.vals[dst as usize] = Some(lower.new_val(shape));

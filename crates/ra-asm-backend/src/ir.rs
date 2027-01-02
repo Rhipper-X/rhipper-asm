@@ -53,8 +53,8 @@ pub enum Const {
     },
     /// `ptrtoint`, `inttoptr` and `bitcast` of a constant.
     Cast(Box<Const>),
-    /// `add` or `sub` of two constants of 32 bits, one of them an address: a number the
-    /// code works out where it runs, and that no initializer of a global can hold.
+    /// `add` or `sub` of two constants of 32 bits or of a pointer's, one of them an address: a
+    /// number the code works out where it runs, and that no initializer of a global can hold.
     Arith {
         sub: bool,
         a: Box<Const>,
@@ -216,10 +216,19 @@ pub enum InstKind {
         constraints: String,
         args: Vec<(Type, Value)>,
     },
-    /// `extractvalue` of one value of those an `asm` wrote.
+    /// `extractvalue`: the part of a struct or an array the indices lead to.
     Extract {
+        ty: Type,
         agg: Value,
-        index: u32,
+        path: Vec<u32>,
+    },
+    /// `insertvalue`: a struct or an array with the part the indices lead to replaced.
+    Insert {
+        ty: Type,
+        agg: Value,
+        part: Type,
+        value: Value,
+        path: Vec<u32>,
     },
     Load {
         ty: Type,
@@ -399,6 +408,12 @@ impl Module {
             Const::Int(value) => Ok((None, *value as i64)),
             Const::Global(name) => Ok((Some(name.clone()), 0)),
             Const::Cast(inner) => self.address(inner),
+            // An address and a number, or two numbers.
+            Const::Arith { sub, a, b } => match (self.address(a)?, self.address(b)?, sub) {
+                ((symbol, x), (None, y), true) => Ok((symbol, x.wrapping_sub(y))),
+                ((symbol, x), (None, y), false) | ((None, x), (symbol, y), false) => Ok((symbol, x.wrapping_add(y))),
+                _ => Err("a sum or a difference of two addresses as an address".to_owned()),
+            },
             Const::Gep { base_ty, base, indices } => {
                 let (symbol, mut offset) = self.address(base)?;
                 let mut ty = base_ty.clone();

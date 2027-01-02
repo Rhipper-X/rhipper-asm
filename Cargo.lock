@@ -2565,6 +2565,8 @@ dependencies = [
  "mimalloc",
  "ra-asm-analysis",
  "ra-asm-arch",
+ "ra-asm-as",
+ "ra-asm-backend",
  "ra-asm-emit",
  "ra-asm-format",
  "ra-asm-host",

@@ -674,10 +674,8 @@ fn what_is_not_taken_is_refused_by_name() {
         ("define i64 @f(i64 %a) {\n  %t = call i64 asm \"mr $0,$1\", \"=r,m\"(i64 %a)\n  ret i64 %t\n}\n", "`m`"),
         ("define i64 @f(i64 %a) {\n  %t = call i64 asm \"mr $0,${1:L}\", \"=r,r\"(i64 %a)\n  ret i64 %t\n}\n", "modifier"),
         ("define i64 @f(i64 %a, ...) {\n  ret i64 %a\n}\n", "variable"),
-        (
-            "define i64 @f(ptr %p) {\n  %v = load { i64, i64 }, ptr %p\n  %x = extractvalue { i64, i64 } %v, 0\n  ret i64 %x\n}\n",
-            "extractvalue",
-        ),
+        ("define { i64, i64 } @f(ptr %p) {\n  %v = load { i64, i64 }, ptr %p\n  ret { i64, i64 } %v\n}\n", "aggregate"),
+        ("define void @f(ptr %p) {\n  %v = load [65 x i64], ptr %p\n  store [65 x i64] %v, ptr %p\n  ret void\n}\n", "more than 64 parts"),
     ];
     for (body, part) in refused {
         let message = refusal(&module(body));
@@ -833,8 +831,270 @@ done:
 }
 
 #[test]
+fn a_sum_of_an_address_in_a_constant() {
+    let m = module(
+        "@table = global [3 x i64] [i64 11, i64 22, i64 33], align 8
+define i64 @read(i64 %a) {
+  %v = load i64, ptr inttoptr (i64 add (i64 ptrtoint (ptr @table to i64), i64 8) to ptr), align 8
+  %w = sub i64 add (i64 ptrtoint (ptr @table to i64), i64 16), %a
+  %x = add i64 %v, %w
+  %y = sub i64 %x, ptrtoint (ptr @table to i64)
+  ret i64 %y
+}
+",
+    );
+    check(&m, "read", &[(&[5], 22 + 16 - 5)]);
+}
+
+#[test]
 fn modules_together() {
     let a = module("declare i64 @g(i64)\ndefine i64 @f(i64 %a) {\n  %r = call i64 @g(i64 %a)\n  %s = add i64 %r, 1\n  ret i64 %s\n}\n");
     let b = module("define i64 @g(i64 %a) {\n  %r = mul i64 %a, %a\n  ret i64 %r\n}\n");
     check_in(&[&a, &b], "f", &[(&[12], 145)]);
+}
+
+#[test]
+fn structs_and_arrays_as_values() {
+    let m = module(
+        "%pair = type { i32, i64 }
+%nest = type { i16, [2 x %pair], double }
+
+define i64 @joined(i64 %a, i64 %b) {
+entry:
+  %c = icmp ult i64 %a, %b
+  br i1 %c, label %one, label %two
+one:
+  %x = call { i64, double } asm sideeffect \"addi 3,3,1\", \"={r3},={f1},{r3},{f1},~{memory}\"(i64 %a, double 2.0)
+  br label %join
+two:
+  %y = call { i64, double } asm sideeffect \"addi 3,3,2\", \"={r3},={f1},{r3},{f1},~{memory}\"(i64 %b, double 3.0)
+  br label %join
+join:
+  %p = phi { i64, double } [ %x, %one ], [ %y, %two ]
+  %i = extractvalue { i64, double } %p, 0
+  %f = extractvalue { i64, double } %p, 1
+  %g = fptosi double %f to i64
+  %s = shl i64 %i, 8
+  %r = or i64 %s, %g
+  ret i64 %r
+}
+define i64 @turned(i64 %n) {
+entry:
+  %p0 = insertvalue { i64, i64 } { i64 undef, i64 1 }, i64 0, 0
+  br label %loop
+loop:
+  %p = phi { i64, i64 } [ %p0, %entry ], [ %q, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %a = extractvalue { i64, i64 } %p, 0
+  %b = extractvalue { i64, i64 } %p, 1
+  %c = add i64 %a, %b
+  %q0 = insertvalue { i64, i64 } poison, i64 %b, 0
+  %q = insertvalue { i64, i64 } %q0, i64 %c, 1
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %a
+}
+define i64 @nested(i64 %a, i64 %b) {
+  %slot = alloca %nest, align 8
+  %copy = alloca %nest, align 8
+  %t = trunc i64 %a to i32
+  %x0 = insertvalue %nest zeroinitializer, i32 %t, 1, 1, 0
+  %x1 = insertvalue %nest %x0, i64 %b, 1, 1, 1
+  %x2 = insertvalue %nest %x1, i16 -3, 0
+  %x3 = insertvalue %nest %x2, %pair { i32 7, i64 9 }, 1, 0
+  store %nest %x3, ptr %slot, align 8
+  %v = load %nest, ptr %slot, align 8
+  store %nest %v, ptr %copy, align 8
+  %at = getelementptr inbounds %nest, ptr %copy, i64 0, i32 1, i64 1, i32 1
+  %m = load i64, ptr %at, align 8
+  %first = load i16, ptr %copy, align 8
+  %fe = sext i16 %first to i64
+  %inner = extractvalue %nest %v, 1
+  %one = extractvalue [2 x %pair] %inner, 0, 1
+  %two = extractvalue [2 x %pair] %inner, 1, 0
+  %te = zext i32 %two to i64
+  %c = icmp eq i64 %a, %b
+  %s = select i1 %c, [2 x %pair] %inner, [2 x %pair] zeroinitializer
+  %fz = freeze [2 x %pair] %s
+  %se = extractvalue [2 x %pair] %fz, 0, 1
+  %r0 = add i64 %m, %fe
+  %r1 = mul i64 %r0, %one
+  %r2 = xor i64 %r1, %te
+  %r3 = add i64 %r2, %se
+  ret i64 %r3
+}
+define i64 @taken(i64 %z, [2 x i64] %p, i64 %w) {
+  %a = extractvalue [2 x i64] %p, 0
+  %b = extractvalue [2 x i64] %p, 1
+  %s = shl i64 %a, 8
+  %t = add i64 %s, %b
+  %u = mul i64 %t, %w
+  %v = add i64 %u, %z
+  ret i64 %v
+}
+define i64 @given(i64 %a) {
+  %slot = alloca [2 x i64], align 8
+  store i64 %a, ptr %slot, align 8
+  %q = getelementptr inbounds i64, ptr %slot, i64 1
+  store i64 5, ptr %q, align 8
+  %p = load [2 x i64], ptr %slot, align 8
+  %r = call i64 @taken(i64 1, [2 x i64] %p, i64 3)
+  ret i64 %r
+}
+",
+    );
+    check(&m, "joined", &[(&[5, 9], 6 << 8 | 2), (&[9, 5], 7 << 8 | 3)]);
+    check(&m, "turned", &[(&[1], 0), (&[10], 34)]);
+    let nested = |a: u64, b: u64| {
+        let same = if a == b { 9 } else { 0 };
+        (b.wrapping_sub(3).wrapping_mul(9) ^ u64::from(a as u32)).wrapping_add(same)
+    };
+    check(&m, "nested", &[(&[0x5_8000_0001, 77], nested(0x5_8000_0001, 77)), (&[6, 6], nested(6, 6))]);
+    check(&m, "taken", &[(&[1, 2, 3, 4], (2 * 256 + 3) * 4 + 1)]);
+    check(&m, "given", &[(&[2], (2 * 256 + 5) * 3 + 1)]);
+}
+
+#[test]
+fn sums_and_products_that_say_they_are_out_of_range() {
+    let mut body = String::new();
+    for bits in [8, 16, 32, 64] {
+        for op in ["uadd", "usub", "umul", "sadd", "ssub", "smul"] {
+            let sat = !op.ends_with("mul");
+            body += &format!(
+                "declare {{ i{bits}, i1 }} @llvm.{op}.with.overflow.i{bits}(i{bits}, i{bits})
+define i64 @{op}{bits}(i64 %a, i64 %b) {{
+  %x = trunc i64 %a to i{bits}
+  %y = trunc i64 %b to i{bits}
+  %p = call {{ i{bits}, i1 }} @llvm.{op}.with.overflow.i{bits}(i{bits} %x, i{bits} %y)
+  %v = extractvalue {{ i{bits}, i1 }} %p, 0
+  %o = extractvalue {{ i{bits}, i1 }} %p, 1
+  %r = select i1 %o, i{bits} 77, i{bits} %v
+  %z = zext i{bits} %r to i64
+  ret i64 %z
+}}
+"
+            )
+            .replace(&format!("trunc i64 %a to i{bits}\n"), &narrowed("a", bits))
+            .replace(&format!("trunc i64 %b to i{bits}\n"), &narrowed("b", bits))
+            .replace(&format!("zext i{bits} %r to i64\n"), &widened(bits));
+            if sat {
+                body += &format!(
+                    "declare i{bits} @llvm.{op}.sat.i{bits}(i{bits}, i{bits})
+define i64 @{op}sat{bits}(i64 %a, i64 %b) {{
+  %x = {}  %y = {}  %r = call i{bits} @llvm.{op}.sat.i{bits}(i{bits} %x, i{bits} %y)
+  %z = {}  ret i64 %z
+}}
+",
+                    narrowed("a", bits),
+                    narrowed("b", bits),
+                    widened(bits)
+                );
+            }
+        }
+    }
+    let m = module(&body);
+    let edges =
+        [0u64, 1, 5, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1 << 62, i64::MAX as u64, 1 << 63, u64::MAX];
+    for bits in [8u32, 16, 32, 64] {
+        let mask = u64::MAX >> (64 - bits);
+        let signed = |v: u64| i128::from(((v << (64 - bits)) as i64) >> (64 - bits));
+        let (least, most) = (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1);
+        for op in ["uadd", "usub", "umul", "sadd", "ssub", "smul"] {
+            let result = |a: u64, b: u64| -> (u64, u64) {
+                let (x, y) = if op.starts_with('s') { (signed(a), signed(b)) } else { (i128::from(a & mask), i128::from(b & mask)) };
+                let (low, high) = if op.starts_with('s') { (least, most) } else { (0, i128::from(mask)) };
+                // The product of two unsigned numbers of 64 bits is the one that 127 bits do
+                // not hold; it is out of range all the same.
+                let whole = match &op[1..] {
+                    "add" => x + y,
+                    "sub" => x - y,
+                    _ => x.checked_mul(y).unwrap_or(i128::MAX),
+                };
+                let out = whole < low || whole > high;
+                (if out { 77 } else { whole as u64 & mask }, whole.clamp(low, high) as u64 & mask)
+            };
+            let pairs: Vec<[u64; 2]> = edges.iter().flat_map(|&a| edges.iter().map(move |&b| [a, b])).collect();
+            let cases: Vec<(&[u64], u64)> = pairs.iter().map(|pair| (&pair[..], result(pair[0], pair[1]).0)).collect();
+            check(&m, &format!("{op}{bits}"), &cases);
+            if !op.ends_with("mul") {
+                let cases: Vec<(&[u64], u64)> = pairs.iter().map(|pair| (&pair[..], result(pair[0], pair[1]).1)).collect();
+                check(&m, &format!("{op}sat{bits}"), &cases);
+            }
+        }
+    }
+}
+
+/// An instruction's text that makes an argument of 64 bits one of fewer, and the one that makes
+/// a result of 64 bits of it.
+fn narrowed(name: &str, bits: u32) -> String {
+    if bits == 64 { format!("add i64 %{name}, 0\n") } else { format!("trunc i64 %{name} to i{bits}\n") }
+}
+
+fn widened(bits: u32) -> String {
+    if bits == 64 { "add i64 %r, 0\n".to_owned() } else { format!("zext i{bits} %r to i64\n") }
+}
+
+#[test]
+fn bits_counted_values_ordered_and_two_shifted_as_one() {
+    let mut body = String::from(
+        "declare i64 @llvm.ucmp.i64.i32(i32, i32)
+declare i32 @llvm.scmp.i32.i64(i64, i64)
+define i64 @order(i64 %a, i64 %b) {
+  %x = trunc i64 %a to i32
+  %y = trunc i64 %b to i32
+  %u = call i64 @llvm.ucmp.i64.i32(i32 %x, i32 %y)
+  %s = call i32 @llvm.scmp.i32.i64(i64 %a, i64 %b)
+  %se = sext i32 %s to i64
+  %h = mul i64 %u, 10
+  %r = add i64 %h, %se
+  ret i64 %r
+}
+",
+    );
+    for bits in [8, 16, 32, 64] {
+        let (a, b, r) = (narrowed("a", bits), narrowed("b", bits), widened(bits));
+        body += &format!(
+            "declare i{bits} @llvm.ctpop.i{bits}(i{bits})
+define i64 @count{bits}(i64 %a) {{
+  %x = {a}  %r = call i{bits} @llvm.ctpop.i{bits}(i{bits} %x)
+  %z = {r}  ret i64 %z
+}}
+"
+        );
+        for way in ["fshl", "fshr"] {
+            body += &format!(
+                "declare i{bits} @llvm.{way}.i{bits}(i{bits}, i{bits}, i{bits})
+define i64 @{way}{bits}(i64 %a, i64 %b, i64 %c) {{
+  %x = {a}  %y = {b}  %n = {}  %r = call i{bits} @llvm.{way}.i{bits}(i{bits} %x, i{bits} %y, i{bits} %n)
+  %z = {r}  ret i64 %z
+}}
+define i64 @{way}by{bits}(i64 %a, i64 %b) {{
+  %x = {a}  %y = {b}  %r = call i{bits} @llvm.{way}.i{bits}(i{bits} %x, i{bits} %y, i{bits} 5)
+  %z = {r}  ret i64 %z
+}}
+",
+                narrowed("c", bits)
+            );
+        }
+    }
+    let m = module(&body);
+    let order = |a: u64, b: u64| (10 * (a as u32).cmp(&(b as u32)) as i64 + (a as i64).cmp(&(b as i64)) as i64) as u64;
+    let (x, y) = (0x8123_4567_89ab_cdefu64, 0x7edc_ba98_f654_3210u64);
+    check(&m, "order", &[(&[x, y], order(x, y)), (&[y, x], order(y, x)), (&[x, x], 0), (&[1 << 32, 0], 1)]);
+    for bits in [8u32, 16, 32, 64] {
+        let mask = u64::MAX >> (64 - bits);
+        let ones = |a: u64| u64::from((a & mask).count_ones());
+        check(&m, &format!("count{bits}"), &[(&[x], ones(x)), (&[u64::MAX], ones(u64::MAX)), (&[0], 0)]);
+        let both = |a: u64, b: u64| u128::from(a & mask) << bits | u128::from(b & mask);
+        let left = |a: u64, b: u64, n: u32| ((both(a, b) << (n % bits)) >> bits) as u64 & mask;
+        let right = |a: u64, b: u64, n: u32| (both(a, b) >> (n % bits)) as u64 & mask;
+        for n in [0u32, 1, 7, 8, 31, 63, 64, 100] {
+            check(&m, &format!("fshl{bits}"), &[(&[x, y, u64::from(n)], left(x, y, n))]);
+            check(&m, &format!("fshr{bits}"), &[(&[x, y, u64::from(n)], right(x, y, n))]);
+        }
+        check(&m, &format!("fshlby{bits}"), &[(&[x, y], left(x, y, 5))]);
+        check(&m, &format!("fshrby{bits}"), &[(&[x, y], right(x, y, 5))]);
+    }
 }
