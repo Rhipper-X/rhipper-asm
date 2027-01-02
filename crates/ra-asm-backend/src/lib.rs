@@ -13,8 +13,9 @@
 //! The reader ([`parse`]) makes a [`ir::Module`] of the source. Legalization ([`lower`]) makes
 //! of each function a [`lir::Func`]: 64-bit integers as two registers, narrow integers widened
 //! where their upper bits are read, addresses as arithmetic, a switch as compares, the phis as
-//! moves on the edges, and what the processor lacks as calls of the helpers below. Those two
-//! know a processor only as its [`Caps`]. A [`Target`] does the rest for one processor:
+//! moves on the edges, and what the processor lacks as calls of the helpers below; its blocks
+//! are left in the order in which the fewest jumps are taken, a loop ending in its test. Those
+//! two know a processor only as its [`Caps`]. A [`Target`] does the rest for one processor:
 //! instruction selection over virtual registers, the linear-scan allocator of [`regalloc`], the
 //! frame, and the text. A further processor is one more module with a `Target`.
 //!
@@ -190,6 +191,7 @@
 
 mod data;
 pub mod ir;
+mod layout;
 mod legalize;
 mod lex;
 mod lifetimes;
