@@ -668,6 +668,35 @@ one says so through `ra_asm_platform::notice`, a channel that nothing is sent on
 listens, and the bar is drawn on the overlay's own thread. A run without a window has neither, and
 `RAS_PS3_OVERLAY=none` runs in a window without them.
 
+The firmware's code runs compiled for the host. `lift64::counted` lifts one function of it at a
+time over the record the interpreter works on (`ps3/ppu.rs`, whose `LAYOUT` says where each
+register is) and the table of the pages of memory, and what an instruction does is what the
+interpreter does to the bit, which the crate's tests hold one against the other. A function is
+given the processor and returns when the thread leaves it: at a call, a return, a call of the
+kernel. So the run (`ps3/compiled.rs`) is a loop that asks memory for the function at the counter
+and calls it, with no stack of the host's under a thread: the kernel switches threads, starts and
+ends them and calls them back as it does under the interpreter. The scheduler is kept whole. Each
+block of a function adds its count of instructions to the thread's before it runs and returns
+where that would pass the limit of the thread's turn, and the interpreter runs what is left of the
+turn; it also runs, one at a time, an instruction the lift has not, one whose address is not
+mapped or lies over two pages, and a trap that is taken. A thread therefore runs the same
+instructions and is cut off at the same one as under the interpreter, the console's time is the
+same, and a run is the same whichever ran it and whenever a function arrives.
+
+What is compiled is named by the code itself: a stretch of code as the kernel loaded it, with its
+address, has a name made of its bytes, and a function made of it is good wherever code of that name
+is loaded again; the kernel's choice of addresses is the same from run to run. The functions are
+kept as DLLs in `FOLDER.compiled` beside the firmware, with the bytes of each stretch. A run loads
+what is there, and compiles behind itself what its threads meet besides, a batch of functions at a
+time with clang below the run's priority: the bar says so in a port's words (`Compiling new code`),
+and the shaders' in their own. `ras port FOLDER` compiles ahead every function of the code earlier
+runs loaded. A run without a window says at its end how many functions ran compiled, how many
+places were met with none, and how many instructions the interpreter ran. The interpreter runs
+everything only to debug: under `RAS_PS3_FOLLOW` and `RAS_PS3_WATCH`, which look at a thread an
+instruction at a time, and under `RAS_PS3_INTERPRETED`, to hold a compiled run against.
+`RAS_PS3_COMPILES` says each batch compiled and how long it took, and `RAS_PS3_KEEP_LIFT` keeps
+what was written for clang.
+
 The run looks at its machine every 256 instructions the compiled code counts, at once after a
 store to a device's register (so the write is the device's before the next read of it), and an
 interrupt is taken at the next block's start, not between two instructions of one.

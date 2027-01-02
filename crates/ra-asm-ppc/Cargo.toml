@@ -16,4 +16,6 @@ ra-asm-ir.workspace = true
 
 [dev-dependencies]
 ra-asm-emit.workspace = true
+# The console's interpreter, which the counted lift is held against.
+ra-asm-platform.workspace = true
 ra-asm-testing.workspace = true

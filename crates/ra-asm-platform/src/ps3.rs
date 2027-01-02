@@ -8,6 +8,7 @@
 pub mod ahead;
 mod av;
 mod calls;
+pub mod compiled;
 pub mod console;
 pub mod draw;
 #[cfg(test)]

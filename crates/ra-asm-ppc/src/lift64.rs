@@ -13,6 +13,11 @@
 //! it, with a double moved as one doubleword and the conversions to and from a doubleword's whole
 //! number (`fcfid`, `fctidz`). The vector instructions, the status register's rounding modes and
 //! the overflow bit are not.
+//!
+//! A console's run lifts its code another way, a function at a time over the processor its
+//! interpreter has, with the vector unit: [`counted`].
+
+pub mod counted;
 
 use std::collections::BTreeMap;
 
