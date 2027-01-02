@@ -881,7 +881,8 @@ pub fn allocate<I: MachInst + Clone, M: Machine<I>>(code: &mut Code<I>, machine:
                 let mut replaced: Vec<(Reg, Reg, u32, u8, bool, bool)> = Vec::new();
                 for &(reg, role) in inst.regs() {
                     let Some((slot, class)) = slot(reg) else { continue };
-                    let (reads, writes) = (matches!(role, Role::Use | Role::UseDef), matches!(role, Role::Def | Role::UseDef));
+                    // What is written early is written all the same: its value goes to the slot too.
+                    let (reads, writes) = (matches!(role, Role::Use | Role::UseDef), role != Role::Use);
                     if let Some(entry) = replaced.iter_mut().find(|entry| entry.0 == reg) {
                         entry.4 |= reads;
                         entry.5 |= writes;
