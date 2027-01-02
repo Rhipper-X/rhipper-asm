@@ -426,3 +426,59 @@ out:
     );
     support::check(&m, "after", &[(&[1, 3], after(1, 3) as u32), (&[10, 4], after(10, 4) as u32)]);
 }
+
+/// A function that makes a value by `made`, keeps twenty sums across a call that are each read
+/// twice after it, and ends by `last`, which makes `%r` of the last of them, `%u19`, and of what
+/// `made` made: that value is read least for how long it lives, so it is the one in the frame.
+fn crowded_ir(name: &str, made: &str, last: &str) -> String {
+    let mut s = format!("define i64 @{name}(i64 %x, i64 %y) {{\n{made}");
+    for n in 0..20 {
+        let _ = writeln!(s, "  %v{n} = add i64 %x, {}", n + 1);
+    }
+    s += "  %k = call i64 @mix(i64 %y)\n  %t0 = add i64 %k, %v0\n";
+    for n in 1..20 {
+        let _ = writeln!(s, "  %t{n} = add i64 %t{}, %v{n}", n - 1);
+    }
+    s += "  %u0 = xor i64 %t19, %v0\n";
+    for n in 1..20 {
+        let _ = writeln!(s, "  %u{n} = xor i64 %u{}, %v{n}", n - 1);
+    }
+    s + last + "  ret i64 %r\n}\n"
+}
+
+/// What `%u19` of [`crowded_ir`] is.
+fn crowded(x: u64, y: u64) -> u64 {
+    let sum = (1..=20u64).fold(mix(y), |sum, n| sum.wrapping_add(x.wrapping_add(n)));
+    (1..=20u64).fold(sum, |all, n| all ^ x.wrapping_add(n))
+}
+
+#[test]
+fn a_value_written_before_its_instruction_has_read_is_kept_in_the_frame_too() {
+    let wide = "  %a = zext i64 %x to i128\n  %b = zext i64 %y to i128\n";
+    let m = format!(
+        "{HEAD}{}{}{}{}",
+        mix_ir("i64"),
+        crowded_ir(
+            "flag",
+            "  %a = sitofp i64 %x to double\n  %b = sitofp i64 %y to double\n  %c = fcmp ogt double %a, %b\n  %w = zext i1 %c to i64\n",
+            "  %h = shl i64 %w, 40\n  %r = add i64 %u19, %h\n"
+        ),
+        crowded_ir(
+            "high",
+            &format!("{wide}  %p = mul i128 %a, %b\n  %h = lshr i128 %p, 64\n  %w = trunc i128 %h to i64\n"),
+            "  %r = add i64 %u19, %w\n"
+        ),
+        crowded_ir(
+            "low",
+            &format!("{wide}  %s = add i128 %a, %b\n  %w = trunc i128 %s to i64\n  %h = lshr i128 %s, 64\n  %c = trunc i128 %h to i64\n"),
+            "  %q = add i64 %u19, %w\n  %r = xor i64 %q, %c\n"
+        ),
+    );
+    let flag = |x: u64, y: u64| crowded(x, y).wrapping_add(u64::from(x as i64 > y as i64) << 40);
+    let high = |x: u64, y: u64| crowded(x, y).wrapping_add(((u128::from(x) * u128::from(y)) >> 64) as u64);
+    let low = |x: u64, y: u64| crowded(x, y).wrapping_add(x.wrapping_add(y)) ^ u64::from(x.checked_add(y).is_none());
+    let (big, other) = (0xfedc_ba98_7654_3210, 0x8000_0000_0000_0003);
+    wide::check(&m, "flag", &[(&[9, 2], flag(9, 2)), (&[2, 9], flag(2, 9)), (&[5, 5], flag(5, 5))]);
+    wide::check(&m, "high", &[(&[big, other], high(big, other)), (&[3, 4], high(3, 4))]);
+    wide::check(&m, "low", &[(&[big, other], low(big, other)), (&[3, 4], low(3, 4))]);
+}
