@@ -28,6 +28,11 @@ const LR: u32 = 72;
 const CTR: u32 = 73;
 const CA: u32 = 74;
 const VRSAVE: u32 = 75;
+/// The registers of the vector unit.
+const V: u32 = 76;
+/// No register: what a callee gave in the first register of numbers with fractions, as what a
+/// return may give on. It is only in the sets of what is read after an instruction.
+const PASSED: u32 = 108;
 
 type Set = u128;
 
@@ -43,6 +48,7 @@ fn name(register: u32) -> String {
         LR => "lr".to_owned(),
         CTR => "ctr".to_owned(),
         CA => "ca".to_owned(),
+        76..108 => format!("v{}", register - V),
         _ => "vrsave".to_owned(),
     }
 }
@@ -110,6 +116,12 @@ struct State {
     /// those of them (and the link register) that were put in the function's frame.
     unset: Set,
     saved: Set,
+    /// The vector unit's registers of arguments that the function wrote since it was entered or
+    /// since its last call, by the register's number: its locals have what the unit's own do not.
+    vectors: u16,
+    /// The first register of numbers with fractions is as a call left it: what the callee gave
+    /// there, if it gave anything.
+    given: bool,
 }
 
 /// The registers a function keeps for its caller.
@@ -117,10 +129,21 @@ fn kept_for_caller() -> Set {
     (14..32).fold(0, |all, n| all | bit(n) | bit(F + n))
 }
 
+/// The registers of the vector unit a function keeps for its caller.
+fn kept_vectors() -> Set {
+    (20..32).fold(0, |all, n| all | bit(V + n))
+}
+
+/// Those that have nothing a function may read as it is entered: all but the twelve of the
+/// arguments.
+fn unset_vectors() -> Set {
+    (14..20).fold(kept_vectors() | bit(V) | bit(V + 1), |all, n| all | bit(V + n))
+}
+
 /// The registers that have nothing a function may read as it is entered: those it keeps for
 /// its caller, but to put them away, and those that are nobody's.
 fn unset() -> Set {
-    kept_for_caller() | bit(0) | bit(11) | bit(12) | bit(CTR) | bit(CA) | bit(F)
+    kept_for_caller() | unset_vectors() | bit(0) | bit(11) | bit(12) | bit(CTR) | bit(CA) | bit(F)
 }
 
 /// The registers that have nothing of use after a call.
@@ -131,6 +154,10 @@ fn stale() -> Set {
     }
     for n in 2..14 {
         all |= bit(F + n);
+    }
+    // Of the vector unit's, all that a function need not keep but the one of its result.
+    for n in (0..20).filter(|&n| n != 2) {
+        all |= bit(V + n);
     }
     all
 }
@@ -150,6 +177,8 @@ impl State {
         self.stale |= other.stale;
         self.unset &= other.unset;
         self.saved &= other.saved;
+        self.vectors |= other.vectors;
+        self.given |= other.given;
         *self != before
     }
 }
@@ -213,6 +242,12 @@ impl Ctx {
         }
         if (3..11).contains(&n) {
             self.state.ints |= 1 << (n - 3);
+        }
+        if (V + 2..V + 14).contains(&n) {
+            self.state.vectors |= 1 << (n - V);
+        }
+        if n == F + 1 {
+            self.state.given = false;
         }
         name(n)
     }
@@ -472,6 +507,7 @@ fn step(w: u32, pc: u32, c: &mut Ctx) -> Result<Flow, Kept> {
             }
             return Ok(Flow::Call(Callee::At(target)));
         }
+        4 => return vectors(w, c),
         19 => match xo {
             16 | 528 => {
                 let through = if xo == 16 { "lr" } else { "ctr" };
@@ -883,6 +919,11 @@ fn extended(w: u32, c: &mut Ctx) -> Result<Flow, Kept> {
         }
         // What only tells the cache.
         278 | 246 | 86 | 54 | 982 => {}
+        // The same of the vector unit, and its loads and stores.
+        342 | 374 | 822 => {}
+        6 | 38 | 7 | 39 | 71 | 103 | 359 | 231 | 487 | 135 | 167 | 199 | 519 | 775 | 551 | 807 | 647 | 903 | 679 | 935 => {
+            vector_memory(w, c)
+        }
         598 => c.say("SYNC();".to_owned()),
         854 => c.say("EIEIO();".to_owned()),
         339 | 371 => {
@@ -1017,6 +1058,283 @@ fn fractions(w: u32, c: &mut Ctx) -> Result<Flow, Kept> {
     Ok(Flow::Next)
 }
 
+/// The word of the header for an instruction of the vector unit that is of two registers, by
+/// its eleven bits.
+fn vector_of_two(code: u32) -> Option<&'static str> {
+    const WORDS: &[(u32, &str)] = &[
+        (0, "VADDUBM"),
+        (64, "VADDUHM"),
+        (128, "VADDUWM"),
+        (384, "VADDCUW"),
+        (512, "VADDUBS"),
+        (576, "VADDUHS"),
+        (640, "VADDUWS"),
+        (768, "VADDSBS"),
+        (832, "VADDSHS"),
+        (896, "VADDSWS"),
+        (1024, "VSUBUBM"),
+        (1088, "VSUBUHM"),
+        (1152, "VSUBUWM"),
+        (1408, "VSUBCUW"),
+        (1536, "VSUBUBS"),
+        (1600, "VSUBUHS"),
+        (1664, "VSUBUWS"),
+        (1792, "VSUBSBS"),
+        (1856, "VSUBSHS"),
+        (1920, "VSUBSWS"),
+        (2, "VMAXUB"),
+        (66, "VMAXUH"),
+        (130, "VMAXUW"),
+        (258, "VMAXSB"),
+        (322, "VMAXSH"),
+        (386, "VMAXSW"),
+        (514, "VMINUB"),
+        (578, "VMINUH"),
+        (642, "VMINUW"),
+        (770, "VMINSB"),
+        (834, "VMINSH"),
+        (898, "VMINSW"),
+        (1026, "VAVGUB"),
+        (1090, "VAVGUH"),
+        (1154, "VAVGUW"),
+        (1282, "VAVGSB"),
+        (1346, "VAVGSH"),
+        (1410, "VAVGSW"),
+        (4, "VRLB"),
+        (68, "VRLH"),
+        (132, "VRLW"),
+        (260, "VSLB"),
+        (324, "VSLH"),
+        (388, "VSLW"),
+        (516, "VSRB"),
+        (580, "VSRH"),
+        (644, "VSRW"),
+        (772, "VSRAB"),
+        (836, "VSRAH"),
+        (900, "VSRAW"),
+        (452, "VSL"),
+        (708, "VSR"),
+        (1036, "VSLO"),
+        (1100, "VSRO"),
+        (1028, "VAND"),
+        (1092, "VANDC"),
+        (1156, "VOR"),
+        (1220, "VXOR"),
+        (1284, "VNOR"),
+        (8, "VMULOUB"),
+        (520, "VMULEUB"),
+        (264, "VMULOSB"),
+        (776, "VMULESB"),
+        (72, "VMULOUH"),
+        (584, "VMULEUH"),
+        (328, "VMULOSH"),
+        (840, "VMULESH"),
+        (1544, "VSUM4UBS"),
+        (1800, "VSUM4SBS"),
+        (1608, "VSUM4SHS"),
+        (1672, "VSUM2SWS"),
+        (1928, "VSUMSWS"),
+        (10, "VADDFP"),
+        (74, "VSUBFP"),
+        (1034, "VMAXFP"),
+        (1098, "VMINFP"),
+        (12, "VMRGHB"),
+        (268, "VMRGLB"),
+        (76, "VMRGHH"),
+        (332, "VMRGLH"),
+        (140, "VMRGHW"),
+        (396, "VMRGLW"),
+        (14, "VPKUHUM"),
+        (78, "VPKUWUM"),
+        (142, "VPKUHUS"),
+        (206, "VPKUWUS"),
+        (270, "VPKSHUS"),
+        (334, "VPKSWUS"),
+        (398, "VPKSHSS"),
+        (462, "VPKSWSS"),
+        (782, "VPKPX"),
+        // The comparisons, which may record: their tenth bit says so.
+        (6, "VCMPEQUB"),
+        (70, "VCMPEQUH"),
+        (134, "VCMPEQUW"),
+        (198, "VCMPEQFP"),
+        (454, "VCMPGEFP"),
+        (518, "VCMPGTUB"),
+        (582, "VCMPGTUH"),
+        (646, "VCMPGTUW"),
+        (710, "VCMPGTFP"),
+        (774, "VCMPGTSB"),
+        (838, "VCMPGTSH"),
+        (902, "VCMPGTSW"),
+        (966, "VCMPBFP"),
+    ];
+    WORDS.iter().find(|(number, _)| *number == code).map(|(_, word)| *word)
+}
+
+/// The instructions of the vector unit. A register of it is a local of sixteen bytes, and an
+/// instruction a word of the header that does to those what the unit does to its own.
+fn vectors(w: u32, c: &mut Ctx) -> Result<Flow, Kept> {
+    let (vd, va, vb, vc) = (V + ((w >> 21) & 31), V + ((w >> 16) & 31), V + ((w >> 11) & 31), V + ((w >> 6) & 31));
+    let immediate = (w >> 16) & 31;
+    let unknown = || Err(format!("an instruction this has no words for, {w:#010x}"));
+    // Those of three registers and a fourth, by their six bits.
+    let four = match w & 0x3f {
+        32 => Some("VMHADDSHS"),
+        33 => Some("VMHRADDSHS"),
+        34 => Some("VMLADDUHM"),
+        36 => Some("VMSUMUBM"),
+        37 => Some("VMSUMMBM"),
+        38 => Some("VMSUMUHM"),
+        39 => Some("VMSUMUHS"),
+        40 => Some("VMSUMSHM"),
+        41 => Some("VMSUMSHS"),
+        42 => Some("VSEL"),
+        43 => Some("VPERM"),
+        46 => Some("VMADDFP"),
+        47 => Some("VNMSUBFP"),
+        _ => None,
+    };
+    if let Some(word) = four {
+        let (a, b, third) = (c.g(va), c.g(vb), c.g(vc));
+        let d = c.gw(vd);
+        c.say(format!("{d} = {word}({a}, {b}, {third});"));
+        return Ok(Flow::Next);
+    }
+    if w & 0x3f == 44 {
+        let (a, b) = (c.g(va), c.g(vb));
+        let d = c.gw(vd);
+        c.say(format!("{d} = VSLDOI({a}, {b}, {});", (w >> 6) & 15));
+        return Ok(Flow::Next);
+    }
+    if (32..48).contains(&(w & 0x3f)) {
+        return unknown();
+    }
+    let code = w & 0x7ff;
+    // A register with itself is nought or all ones whatever it had, and is not read for it.
+    if va == vb && matches!(code, 1220 | 1092 | 1024 | 1088 | 1152 | 6 | 70 | 134) {
+        let d = c.gw(vd);
+        c.say(format!("{d} = {};", if code < 1024 { "VONES()" } else { "VZERO()" }));
+        return Ok(Flow::Next);
+    }
+    if va == vb && code == 1156 {
+        let a = c.g(va);
+        let d = c.gw(vd);
+        c.say(format!("{d} = {a};"));
+        return Ok(Flow::Next);
+    }
+    // Those of one register, of one and a number, and of a number alone.
+    let one = match code {
+        266 => Some("VREFP"),
+        330 => Some("VRSQRTEFP"),
+        394 => Some("VEXPTEFP"),
+        458 => Some("VLOGEFP"),
+        522 => Some("VRFIN"),
+        586 => Some("VRFIZ"),
+        650 => Some("VRFIP"),
+        714 => Some("VRFIM"),
+        526 => Some("VUPKHSB"),
+        654 => Some("VUPKLSB"),
+        590 => Some("VUPKHSH"),
+        718 => Some("VUPKLSH"),
+        846 => Some("VUPKHPX"),
+        974 => Some("VUPKLPX"),
+        _ => None,
+    };
+    let numbered = match code {
+        778 => Some("VCFUX"),
+        842 => Some("VCFSX"),
+        906 => Some("VCTUXS"),
+        970 => Some("VCTSXS"),
+        524 => Some("VSPLTB"),
+        588 => Some("VSPLTH"),
+        652 => Some("VSPLTW"),
+        _ => None,
+    };
+    let number = match code {
+        780 => Some("VSPLTISB"),
+        844 => Some("VSPLTISH"),
+        908 => Some("VSPLTISW"),
+        _ => None,
+    };
+    if let Some(word) = one {
+        let b = c.g(vb);
+        let d = c.gw(vd);
+        c.say(format!("{d} = {word}({b});"));
+    } else if let Some(word) = numbered {
+        let b = c.g(vb);
+        let d = c.gw(vd);
+        c.say(format!("{d} = {word}({b}, {immediate});"));
+    } else if let Some(word) = number {
+        let d = c.gw(vd);
+        c.say(format!("{d} = {word}({});", (immediate as i32) << 27 >> 27));
+    } else if code == 1540 {
+        let d = c.gw(vd);
+        c.say(format!("{d} = MFVSCR();"));
+    } else if code == 1604 {
+        let b = c.g(vb);
+        c.say(format!("MTVSCR({b});"));
+    } else if let Some(word) = vector_of_two(code) {
+        let (a, b) = (c.g(va), c.g(vb));
+        let d = c.gw(vd);
+        c.say(format!("{d} = {word}({a}, {b});"));
+    } else if let Some(word) = vector_of_two(code & 0x3ff).filter(|word| word.starts_with("VCMP")) {
+        // A comparison that records says in the sixth field whether it held for all or none.
+        let (a, b) = (c.g(va), c.g(vb));
+        let d = c.gw(vd);
+        c.say(format!("{d} = {word}({a}, {b});"));
+        let field = c.gw(CR + 6);
+        c.say(format!("{field} = {}({d});", if word == "VCMPBFP" { "VCR6B" } else { "VCR6" }));
+    } else {
+        return unknown();
+    }
+    Ok(Flow::Next)
+}
+
+/// The vector unit's loads and stores, which are all by two registers.
+fn vector_memory(w: u32, c: &mut Ctx) {
+    let (v, ra, rb) = (V + ((w >> 21) & 31), (w >> 16) & 31, (w >> 11) & 31);
+    let xo = (w >> 1) & 0x3ff;
+    // A register kept for the caller is put in the frame and taken back from it as the others
+    // are; the frame is where the stack pointer and a number in a register say. Without a frame
+    // made, that is in the room below the stack pointer a function may use as it is.
+    let framed = (ra != 0 && c.state.sp[ra as usize].is_some()) || c.state.sp[rb as usize].is_some();
+    if framed {
+        c.low = c.low.min(-288);
+    }
+    let kept = framed && kept_vectors() & bit(v) != 0;
+    if matches!(xo, 231 | 487 | 135 | 167 | 199 | 647 | 903 | 679 | 935) {
+        if kept && matches!(xo, 231 | 487) {
+            c.saves |= bit(v);
+            c.state.saved |= bit(v);
+        }
+        let value = c.g(v);
+        let at = c.eax(ra, rb);
+        let word = match xo {
+            231 | 487 => "STVX",
+            135 => "STVEBX",
+            167 => "STVEHX",
+            199 => "STVEWX",
+            647 | 903 => "STVLX",
+            _ => "STVRX",
+        };
+        c.say(format!("{word}({value}, {at});"));
+    } else {
+        if kept && !matches!(xo, 6 | 38) && c.state.saved & bit(v) == 0 {
+            c.piece = Some(format!("it takes {} back from a frame it did not put it in", name(v)));
+        }
+        let at = c.eax(ra, rb);
+        let word = match xo {
+            6 => "LVSL",
+            38 => "LVSR",
+            519 | 775 => "LVLX",
+            551 | 807 => "LVRX",
+            _ => "LVX",
+        };
+        let d = c.gw(v);
+        c.say(format!("{d} = {word}({at});"));
+    }
+}
+
 /// What a module's functions are read against.
 struct Env<'a> {
     /// The word at an address of the code.
@@ -1040,6 +1358,8 @@ struct Read {
     /// What is read after each instruction.
     live: Vec<Set>,
     takes: Takes,
+    /// The registers of the vector unit it takes what its caller passed in.
+    vectors: Set,
 }
 
 /// The registers a call reads: those of the arguments its callee takes, or all of them if that
@@ -1124,16 +1444,97 @@ fn table(i: usize, start: u32, size: u32, env: &Env<'_>) -> Option<(u32, Vec<u32
     let table = start + 4 * (i as u32 + 1);
     let end = start + size;
     let (mut places, mut first, mut place) = (Vec::new(), end, table);
-    while place < first {
+    // The table also ends where a branch of the function goes: the code for a number that is
+    // none of the table's is often right after it. A place may be before the jump.
+    let branched = branch_targets(start, size, env);
+    // The compare that keeps the index within the table, where the code runs straight from it
+    // to the jump, says how many places there are: no fewer may be found, and no more are
+    // read, whatever comes after them.
+    let bound = table_bound(i, start, index, &branched, env);
+    while place < first && !branched.contains(&place) && bound.is_none_or(|most| places.len() <= most as usize) {
         let target = table.wrapping_add_signed((env.word)(place)? as i32);
-        if target % 4 != 0 || target < table + 4 || target >= end {
+        if target % 4 != 0 || target < start || target >= end || (table..=place).contains(&target) {
             return None;
         }
-        first = first.min(target);
+        if target > place {
+            first = first.min(target);
+        }
         places.push(target);
         place += 4;
     }
+    if places.iter().any(|at| (table..place).contains(at)) {
+        return None;
+    }
+    if bound.is_some_and(|most| places.len() <= most as usize) {
+        return None;
+    }
     (!places.is_empty()).then_some((index, places))
+}
+
+/// Where the branches of a function go that name their place.
+fn branch_targets(start: u32, size: u32, env: &Env<'_>) -> BTreeSet<u32> {
+    let mut all = BTreeSet::new();
+    for at in (start..start + size).step_by(4) {
+        let Some(w) = (env.word)(at) else { continue };
+        let target = match w >> 26 {
+            18 if w & 2 == 0 => at.wrapping_add_signed(((w & 0x03ff_fffc) as i32) << 6 >> 6),
+            16 if w & 2 == 0 => at.wrapping_add_signed(i32::from((w & 0xfffc) as u16 as i16)),
+            _ => continue,
+        };
+        all.insert(target);
+    }
+    all
+}
+
+/// The most the number of a table's place may be, by the code before the jump through it at
+/// instruction `i`: the register that counts in fours is the number shifted, and the number was
+/// compared, without its sign, with a constant, right before a branch away if it is more. None
+/// if the code between does not run straight, or another branch comes into it.
+fn table_bound(i: usize, start: u32, index: u32, branched: &BTreeSet<u32>, env: &Env<'_>) -> Option<u32> {
+    let at = |n: usize| (env.word)(start + 4 * n as u32);
+    // The number's register, and the field the branch away reads once that is found.
+    let (mut number, mut field) = (None, None);
+    for n in (i.saturating_sub(24)..i).rev() {
+        let w = at(n)?;
+        let (op, rt, ra) = (w >> 26, w >> 21 & 31, w >> 16 & 31);
+        let compares = matches!(op, 10 | 11) || (op == 31 && matches!((w >> 1) & 0x3ff, 0 | 32));
+        match (number, field) {
+            // The shift by two of a number of 32 bits or of 64 into the register of the index.
+            (None, _) if op == 30 && ra == index && (w >> 11 & 31) == 2 && w & 2 == 0 && matches!(w >> 2 & 7, 1 | 2) => number = Some(rt),
+            (None, _) if op == 21 && ra == index && (w >> 11 & 31) == 2 && (w >> 1 & 31) == 29 => number = Some(rt),
+            (None, _) => {}
+            // The branch away if the number is more; the fields an instruction that records
+            // writes are not followed.
+            (Some(_), None) if op == 16 && w & 3 == 0 && rt == 12 && ra & 3 == 1 && ra >> 2 >= 2 => field = Some(ra >> 2),
+            (Some(number), Some(field)) if compares && w >> 23 & 7 == field => {
+                return (op == 10 && ra == number).then_some(w & 0xffff);
+            }
+            (Some(number), _) => {
+                // What may write the number, or leaves, and the compare is not found.
+                let written = match op {
+                    16..=19 => true,
+                    _ if compares => false,
+                    // What may write the field: a compare of fractions, a move to the fields.
+                    63 if matches!((w >> 1) & 0x3ff, 0 | 32) => true,
+                    31 if (w >> 1) & 0x3ff == 144 => true,
+                    36 | 38 | 44 | 47 | 52 | 54 => false,
+                    37 | 39 | 45 | 53 | 55 => ra == number,
+                    62 => w & 3 == 1 && ra == number,
+                    58 => rt == number || (w & 3 == 1 && ra == number),
+                    46 => rt <= number,
+                    20..=31 | 33 | 35 | 41 | 43 | 49 | 51 => rt == number || ra == number,
+                    _ => rt == number,
+                };
+                if written {
+                    return None;
+                }
+            }
+        }
+        if branched.contains(&(start + 4 * n as u32)) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Reads a function: what is known at each instruction, then what is read after each.
@@ -1144,7 +1545,8 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
     }
     let mut sp = [None; 32];
     sp[1] = Some(0);
-    let entry = State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: unset(), saved: 0 };
+    let entry =
+        State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: unset(), saved: 0, vectors: 0, given: false };
     let mut before: Vec<Option<State>> = vec![None; count];
     before[0] = Some(entry);
     let mut steps: Vec<Option<(Ctx, Flow, State)>> = vec![None; count];
@@ -1234,6 +1636,8 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
                     after.stale = stale();
                     // Of the registers of arguments only those of the results have anything.
                     (after.fractions, after.ints, after.fresh) = (2, 1, false);
+                    after.vectors = 0;
+                    after.given = true;
                 }
                 after.slots = 0;
                 // What a call may change is not the stack pointer's any more.
@@ -1282,7 +1686,7 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
     for (i, step) in steps.iter().enumerate() {
         let Some((c, flow, _)) = step else { continue };
         uses[i] = c.reads;
-        writes[i] = c.writes;
+        writes[i] = c.writes | if c.writes & bit(F + 1) != 0 { bit(PASSED) } else { 0 };
         stack = stack.max(c.stack);
         open |= c.open;
         let falls =
@@ -1297,7 +1701,9 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
             }
             Flow::Leave(callee) => made.push((callee.clone(), true)),
             Flow::Jump(at) | Flow::Branch(at, _) if !inside(*at) => made.push((Callee::At(*at), true)),
-            Flow::Return(_) => uses[i] |= bit(3),
+            // What a callee gave in the first register of fractions and nothing wrote since is
+            // given on to the caller, which may be what reads it.
+            Flow::Return(_) => uses[i] |= bit(3) | if c.state.given { bit(PASSED) } else { 0 },
             _ => {}
         }
         if falls {
@@ -1324,6 +1730,10 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
                 for n in 0..14 {
                     writes[i] |= bit(F + n);
                 }
+                for n in 0..20 {
+                    writes[i] |= bit(V + n);
+                }
+                writes[i] |= bit(PASSED);
             }
         }
     }
@@ -1346,9 +1756,12 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
         }
     }
     let first = into[0];
+    // The vectors it takes are in the unit's own registers, which are not the compiler's to
+    // pass: the function takes them from there.
+    let vectors = (2..14).fold(0, |all, n| all | (first & bit(V + n)));
     let highest = |from: u32, count: u32| (0..count).rev().find(|n| first & bit(from + n) != 0).map_or(0, |n| n + 1) as u8;
     let takes = Takes { whole: highest(3, 8), fractions: highest(F + 1, 13), stack, open };
-    Ok(Read { start, steps, live, takes })
+    Ok(Read { start, steps, live, takes, vectors })
 }
 
 fn function_name(at: u32) -> String {
@@ -1445,6 +1858,9 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
         link |= c.link;
         above |= c.above;
     }
+    // The function has instructions of numbers with fractions: what the compiler makes of them
+    // may use the register a callee gave its result in.
+    let fractional = read.steps.iter().flatten().any(|(c, ..)| (c.reads | c.writes) >> F & 0xffff_ffff != 0);
     let mut body = String::new();
     // Whether `f1` holds what the function gives: written since the entry or the last call.
     let mut set = vec![false; read.steps.len()];
@@ -1460,7 +1876,11 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
         // What `f1` has is given back beside `r3` if the function wrote it, or took it and
         // made no call since.
         let fraction_set = set[i] || c.writes & bit(F + 1) != 0 || (read.takes.fractions > 0 && c.state.fresh);
-        let gives = if fraction_set { "WITH_F1(r3, f1)".to_owned() } else { "r3".to_owned() };
+        let passed_on = fractional && c.state.given && matches!(flow, Flow::Return(_));
+        if passed_on {
+            all |= bit(F + 1);
+        }
+        let gives = if fraction_set || passed_on { "WITH_F1(r3, f1)".to_owned() } else { "r3".to_owned() };
         let leave = |callee: &Callee, state: &State| -> Result<String, Kept> {
             // What is jumped to is given the registers of a call's arguments and no more. Code
             // that stays as it is and that nothing calls may be of this function's middle,
@@ -1473,6 +1893,22 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
             Ok(format!("return {};", call(callee, env, state, false)?))
         };
         let mut carried = fraction_set;
+        // What the function wrote to the vector unit's registers of arguments is in its locals:
+        // it is put in the unit's own before anything else reads it there, which is at a call,
+        // where the function is left for another, and, for the one of the result, at a return.
+        let read_there = match flow {
+            Flow::Call(_) | Flow::CallIf(..) | Flow::Leave(_) => 0x3ffc,
+            Flow::Jump(at) | Flow::Branch(at, _) if !inside(*at) => 0x3ffc,
+            Flow::Return(_) => 4,
+            Flow::Next | Flow::Branch(..) if i + 1 == read.steps.len() => 0x3ffc,
+            _ => 0,
+        };
+        for n in (2..14).filter(|n| (c.state.vectors & read_there) >> n & 1 != 0) {
+            let _ = writeln!(body, "    VPUT({n}, v{n});");
+        }
+        if matches!(flow, Flow::CallIf(..)) && read.live[i] & bit(V + 2) != 0 {
+            return Err("a vector read after a call made under a condition".to_owned());
+        }
         match flow {
             Flow::Next | Flow::Stop => {}
             Flow::Jump(at) if inside(*at) => {
@@ -1502,6 +1938,18 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
                 let both = text.starts_with("CALLRF(") || text.starts_with("CALLF(") || text.starts_with("CALLS(");
                 let _ = writeln!(body, "    {} = {text};", if fraction && !both { "f1" } else { "r3" });
                 carried = fraction;
+                // What it gave in the first register of fractions is given on at a return
+                // that nothing writes that register before: it is taken here, so that what the
+                // function does with fractions in between does not go over it.
+                if fractional && !fraction && read.live[i] & bit(PASSED) != 0 {
+                    all |= bit(F + 1);
+                    let _ = writeln!(body, "    f1 = F1();");
+                }
+                // The vector it gives, if that is read after it, is taken from the unit's own.
+                if read.live[i] & bit(V + 2) != 0 {
+                    all |= bit(V + 2);
+                    let _ = writeln!(body, "    v2 = VGET(2);");
+                }
             }
             Flow::Switch(index, places) => {
                 let _ = writeln!(body, "    switch ({}) {{", name(*index));
@@ -1578,6 +2026,13 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
     }
     if !fraction.is_empty() {
         let _ = writeln!(text, "    double {};", fraction.join(", "));
+    }
+    let vector: Vec<String> = (V..V + 32)
+        .filter(|&n| all & bit(n) != 0)
+        .map(|n| if read.vectors & bit(n) != 0 { format!("{} = VGET({})", name(n), n - V) } else { format!("{} = VUNSET()", name(n)) })
+        .collect();
+    if !vector.is_empty() {
+        let _ = writeln!(text, "    ra_v {};", vector.join(", "));
     }
     text.push_str(&body);
     text.push_str("}\n");
@@ -1902,7 +2357,18 @@ mod tests {
     fn said(word: u32) -> Vec<String> {
         let mut sp = [None; 32];
         sp[1] = Some(0);
-        let mut c = Ctx::new(State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: 0, saved: 0 });
+        let mut c = Ctx::new(State {
+            sp,
+            slots: 0,
+            fractions: 0x3ffe,
+            ints: 0xff,
+            fresh: true,
+            stale: 0,
+            unset: 0,
+            saved: 0,
+            vectors: 0,
+            given: false,
+        });
         step(word, 0x1000, &mut c).expect("an instruction the writer has words for");
         c.out
     }
@@ -1933,7 +2399,7 @@ mod tests {
     fn what_a_function_keeps_below_its_stack_pointer_is_in_its_own_buffer() {
         // stdu r1, -112(r1); std r31, 104(r1); addi r1, r1, 112; blr
         let (read, text) = function(&[0xf821_ff91, 0xfbe1_0068, 0x3821_0070, 0x4e80_0020]).expect("a function of C");
-        assert_eq!(read.takes, Takes::default());
+        assert_eq!(read.takes, Takes { whole: 1, ..Takes::default() }, "what it gives back in r3 is what it took there");
         assert!(text.contains("FRAME(144);"), "{text}");
         assert!(text.contains("U64(sp - 8) = r31;"), "{text}");
         assert!(text.contains("r1 = sp;"), "{text}");
@@ -1941,14 +2407,60 @@ mod tests {
 
     #[test]
     fn a_jump_through_the_table_after_it_is_a_switch() {
-        // lwzx r0, r9, r11; extsw r0, r0; add r0, r0, r11; mtctr r0; bctr; the table of two
+        // lwzx r0, r9, r10; extsw r0, r0; add r0, r0, r10; mtctr r0; bctr; the table of two
         // places; li r3, 1; blr.
-        let words = [0x7c09_582e, 0x7c00_07b4, 0x7c00_5a14, 0x7c09_03a6, 0x4e80_0420, 8, 12, 0x3860_0001, 0x4e80_0020];
+        let words = [0x7c09_502e, 0x7c00_07b4, 0x7c00_5214, 0x7c09_03a6, 0x4e80_0420, 8, 12, 0x3860_0001, 0x4e80_0020];
         let (read, text) = function(&words).expect("a function of C");
         assert!(matches!(&read.steps[4], Some((_, Flow::Switch(9, places), _)) if places == &[0x101c, 0x1020]));
         assert!(text.contains("switch (r9) {"), "{text}");
         assert!(text.contains("case 0: goto L_0000101c;") && text.contains("case 4: goto L_00001020;"), "{text}");
-        assert_eq!(read.takes.whole, 7, "the index and the table are read before they are written");
+        assert_eq!(read.takes.whole, 8, "the index and the table are read before they are written");
+    }
+
+    /// The jump of a `switch` as compilers make it: the table's address from the table of
+    /// contents, the number in `number` shifted into r9, and the jump; seven instructions.
+    fn jump_by_table(number: u32) -> [u32; 7] {
+        // lwz r11, -32764(r2); rldic r9, number, 2, 30; lwzx r0, r9, r11; extsw r0, r0;
+        // add r0, r0, r11; mtctr r0; bctr
+        [0x8162_8004, 0x7809_1788 | number << 21, 0x7c09_582e, 0x7c00_07b4, 0x7c00_5a14, 0x7c09_03a6, 0x4e80_0420]
+    }
+
+    #[test]
+    fn a_table_ends_where_the_code_for_another_number_starts() {
+        // cmplwi cr7, r3, 1; bgt cr7, 0x102c; the jump; the table of two places; li r3, 0; blr;
+        // li r3, 1; blr.
+        let mut words = vec![0x2b83_0001, 0x419d_0028];
+        words.extend(jump_by_table(3));
+        words.extend([0x10, 0x14, 0x3860_0000, 0x4e80_0020, 0x3860_0001, 0x4e80_0020]);
+        let (read, text) = function(&words).expect("a function of C");
+        assert!(matches!(&read.steps[8], Some((_, Flow::Switch(9, places), _)) if places == &[0x1034, 0x1038]));
+        assert!(text.contains("case 0: goto L_00001034;") && text.contains("case 4: goto L_00001038;"), "{text}");
+        assert!(text.contains("if ((cr7 & 4)) goto L_0000102c;") && text.contains("default: TRAP();"), "{text}");
+        // A compare that lets more numbers through than the table has places keeps the function:
+        // cmplwi cr7, r3, 5.
+        words[0] = 0x2b83_0005;
+        let why = function(&words).err().expect("a function that stays");
+        assert_eq!(why, "a jump through a table");
+        // One that lets fewer through leaves the rest of the table out: cmplwi cr7, r3, 0.
+        words[0] = 0x2b83_0000;
+        let (read, _) = function(&words).expect("a function of C");
+        assert!(matches!(&read.steps[8], Some((_, Flow::Switch(9, places), _)) if places == &[0x1034]));
+    }
+
+    #[test]
+    fn a_place_of_a_table_may_be_before_the_jump() {
+        // b 0x100c; li r3, 7; blr; the jump; the table of two places, the first of them back at
+        // 0x1004; li r3, 1; blr.
+        let mut words = vec![0x4800_000c, 0x3860_0007, 0x4e80_0020];
+        words.extend(jump_by_table(4));
+        words.extend([0xffff_ffdc, 8, 0x3860_0001, 0x4e80_0020]);
+        let (read, text) = function(&words).expect("a function of C");
+        assert!(matches!(&read.steps[9], Some((_, Flow::Switch(9, places), _)) if places == &[0x1004, 0x1030]));
+        assert!(text.contains("case 0: goto L_00001004;") && text.contains("case 4: goto L_00001030;"), "{text}");
+        // A place that is in the table itself is none.
+        words[10] = 0;
+        let why = function(&words).err().expect("a function that stays");
+        assert_eq!(why, "a jump through a table");
     }
 
     #[test]
@@ -1959,5 +2471,116 @@ mod tests {
         // A call of what is no function is not written either: b 0x3000.
         let why = function(&[0x4800_2000]).err().expect("a function that stays");
         assert!(why.starts_with("a call of what is no function"), "{why}");
+    }
+
+    #[test]
+    fn code_that_takes_back_what_it_did_not_put_away_is_a_piece_of_a_function() {
+        // ld r31, -8(r1); blr
+        let why = function(&[0xebe1_fff8, 0x4e80_0020]).err().expect("a piece");
+        assert_eq!(why, "a piece of a function: it takes r31 back from a frame it did not put it in");
+        // mr r3, r30; blr
+        let why = function(&[0x7fc3_f378, 0x4e80_0020]).err().expect("a piece");
+        assert_eq!(why, "a piece of a function: it reads r30, which it did not set");
+        // The same after it put them away is a function: std r31, -8(r1); ld r31, -8(r1); blr.
+        function(&[0xfbe1_fff8, 0xebe1_fff8, 0x4e80_0020]).expect("a function of C");
+    }
+
+    #[test]
+    fn a_jump_through_a_table_of_no_known_shape_is_kept() {
+        // mtctr r9; bctr: no table after it, and no descriptor's table of contents before it.
+        let why = function(&[0x7d29_03a6, 0x4e80_0420]).err().expect("a function that stays");
+        assert_eq!(why, "a jump through a table");
+    }
+
+    #[test]
+    fn a_call_with_arguments_in_memory_is_made_in_a_frame_with_them() {
+        // stdu r1, -144(r1); mflr r0; std r0, 160(r1); std r3, 112(r1); bl 0x2000; ld r0, 160(r1);
+        // mtlr r0; addi r1, r1, 144; blr
+        let words = [0xf821_ff71, 0x7c08_02a6, 0xf801_00a0, 0xf861_0070, 0x4800_0ff1, 0xe801_00a0, 0x7c08_03a6, 0x3821_0090, 0x4e80_0020];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(text.contains("U64(sp - 32) = r3;"), "{text}");
+        assert!(text.contains("r3 = CALLS(F_00002000, 128, 1, sp - 32, r3, r4, r5, r6, r7, r8, r9, r10, f1, "), "{text}");
+        assert!(text.contains("U64(link + 16) = r0;"), "{text}");
+    }
+
+    #[test]
+    fn a_fraction_a_callee_gave_is_given_on_at_a_return() {
+        // bl 0x2000; lfs f0, 0(r3); stfs f0, 4(r3); blr: what the compiler makes of the load
+        // and the store may use f1, so what the callee left there is taken right after the call.
+        let (_, text) = function(&[0x4800_1001, 0xc003_0000, 0xd003_0004, 0x4e80_0020]).expect("a function of C");
+        assert!(text.contains(");\n    f1 = F1();\n    f0 = F32(r3);"), "{text}");
+        assert!(text.contains("    return WITH_F1(r3, f1);"), "{text}");
+        // A function that writes that register itself gives its own: bl 0x2000; lfs f1, 0(r3); blr.
+        let (_, text) = function(&[0x4800_1001, 0xc023_0000, 0x4e80_0020]).expect("a function of C");
+        assert!(!text.contains("F1()") && text.contains("    return WITH_F1(r3, f1);"), "{text}");
+        // One with no instruction of fractions leaves the register as it is: bl 0x2000; blr.
+        let (_, text) = function(&[0x4800_1001, 0x4e80_0020]).expect("a function of C");
+        assert!(!text.contains("F1()") && text.contains("    return r3;"), "{text}");
+        // What is between two calls is not given on: bl 0x2000; lfs f0, 0(r3); bl 0x2000; blr.
+        let (_, text) = function(&[0x4800_1001, 0xc003_0000, 0x4800_0ff9, 0x4e80_0020]).expect("a function of C");
+        assert_eq!(text.matches("F1()").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn an_instruction_of_the_vector_unit_is_a_word_of_the_header() {
+        assert_eq!(said(0x1064_2800), ["v3 = VADDUBM(v4, v5);"], "vaddubm v3, v4, v5");
+        assert_eq!(said(0x1064_2a00), ["v3 = VADDUBS(v4, v5);"], "vaddubs v3, v4, v5");
+        assert_eq!(said(0x1064_29ab), ["v3 = VPERM(v4, v5, v6);"], "vperm v3, v4, v5, v6");
+        assert_eq!(said(0x1064_2a2c), ["v3 = VSLDOI(v4, v5, 8);"], "vsldoi v3, v4, v5, 8");
+        assert_eq!(said(0x103f_038c), ["v1 = VSPLTISW(-1);"], "vspltisw v1, -1");
+        assert_eq!(said(0x1064_2b4a), ["v3 = VCFSX(v5, 4);"], "vcfsx v3, v5, 4");
+        assert_eq!(said(0x1064_2c86), ["v3 = VCMPEQUW(v4, v5);", "cr6 = VCR6(v3);"], "vcmpequw. v3, v4, v5");
+        assert_eq!(said(0x1064_2fc6), ["v3 = VCMPBFP(v4, v5);", "cr6 = VCR6B(v3);"], "vcmpbfp. v3, v4, v5");
+        assert_eq!(said(0x1060_0604), ["v3 = MFVSCR();"], "mfvscr v3");
+        assert_eq!(said(0x1000_2e44), ["MTVSCR(v5);"], "mtvscr v5");
+        assert_eq!(said(0x7c64_28ce), ["v3 = LVX(r4 + r5);"], "lvx v3, r4, r5");
+        assert_eq!(said(0x7c64_29ce), ["STVX(v3, r4 + r5);"], "stvx v3, r4, r5");
+        assert_eq!(said(0x7c60_280c), ["v3 = LVSL(r5);"], "lvsl v3, 0, r5");
+        assert_eq!(said(0x7c64_2c0e), ["v3 = LVLX(r4 + r5);"], "lvlx v3, r4, r5");
+    }
+
+    #[test]
+    fn a_vector_register_with_itself_is_not_read() {
+        // vxor v0, v0, v0; vcmpequw v1, v1, v1; vor v3, v0, v0; stvx v3, 0, r3; stvx v1, 0, r4; blr
+        let words = [0x1000_04c4, 0x1021_0886, 0x1060_0484, 0x7c60_19ce, 0x7c20_21ce, 0x4e80_0020];
+        let (read, text) = function(&words).expect("a function of C");
+        assert!(text.contains("ra_v v0 = VUNSET(), v1 = VUNSET(), v3 = VUNSET();"), "{text}");
+        assert!(text.contains("v0 = VZERO();") && text.contains("v1 = VONES();") && text.contains("v3 = v0;"), "{text}");
+        assert_eq!(read.takes.whole, 2);
+    }
+
+    #[test]
+    fn a_vector_across_a_call_is_in_the_units_own_register() {
+        // What it takes, it takes from there: stvx v2, 0, r3; blr.
+        let (_, text) = function(&[0x7c40_19ce, 0x4e80_0020]).expect("a function of C");
+        assert!(text.contains("ra_v v2 = VGET(2);"), "{text}");
+        // What it gives, it puts there: vspltisw v2, 1; vspltisw v13, 1; blr.
+        let (_, text) = function(&[0x1041_038c, 0x11a1_038c, 0x4e80_0020]).expect("a function of C");
+        assert!(text.contains("ra_v v2 = VUNSET(), v13 = VUNSET();"), "{text}");
+        assert!(text.contains("    VPUT(2, v2);\n    return r3;") && !text.contains("VPUT(13"), "{text}");
+        // What it passes, all of it: vspltisw v2, 1; vspltisw v13, 1; bl 0x2000; blr, which has
+        // nothing of its own to give after the call.
+        let (_, text) = function(&[0x1041_038c, 0x11a1_038c, 0x4800_0ff9, 0x4e80_0020]).expect("a function of C");
+        assert!(text.contains("    VPUT(2, v2);\n    VPUT(13, v13);\n    r3 = "), "{text}");
+        assert!(text.ends_with("f13);\n    return r3;\n}\n"), "{text}");
+        // What a call gives is taken from there if it is read: bl 0x2000; stvx v2, 0, r3; blr.
+        let (_, text) = function(&[0x4800_1001, 0x7c40_19ce, 0x4e80_0020]).expect("a function of C");
+        assert!(text.contains(");\n    v2 = VGET(2);\n    STVX(v2, r3);"), "{text}");
+        // Another register has nothing after a call: bl 0x2000; stvx v3, 0, r3; blr.
+        let why = function(&[0x4800_1001, 0x7c60_19ce, 0x4e80_0020]).err().expect("a function that stays");
+        assert_eq!(why, "a register read as a call left it: v3");
+    }
+
+    #[test]
+    fn a_vector_register_kept_for_the_caller_is_put_in_the_frame() {
+        // stdu r1, -160(r1); li r0, 112; stvx v20, r1, r0; vspltisw v20, 1; lvx v20, r1, r0;
+        // addi r1, r1, 160; blr
+        let words = [0xf821_ff61, 0x3800_0070, 0x7e81_01ce, 0x1281_038c, 0x7e81_00ce, 0x3821_00a0, 0x4e80_0020];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(text.contains("STVX(v20, r1 + r0);") && text.contains("v20 = LVX(r1 + r0);"), "{text}");
+        assert!(text.contains("FRAME(320);"), "{text}");
+        // Taken back and never put there, it is the end of a function that starts elsewhere.
+        let why = function(&words[4..]).err().expect("a piece");
+        assert_eq!(why, "a piece of a function: it takes v20 back from a frame it did not put it in");
     }
 }

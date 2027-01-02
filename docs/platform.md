@@ -337,6 +337,11 @@ other either way.
   reads where it is (`ENTRY_SP`).
 - A `switch` is found by its shape: the entry of the table right after the jump, loaded by an
   index, made an address and moved to the count register. It becomes a `switch` of the index.
+  The table is as long as the compare before it says, where the code runs straight from that
+  compare to the jump; else it ends where code starts again, which is at the first of its own
+  places after it or where a branch of the function goes. A place may be before the jump. A
+  number that is none of the table's traps. A table whose end is not found, or with an entry
+  that is no instruction of the function, keeps the function as machine code.
 - A module is moved by its loader, which writes halves of addresses into its code. The C has no
   such halves: it finds each segment from the table of contents in `r2` (`SEG0`, `SEG1` in the
   module's header) and adds what the loader would have written. The relocations of code that was
@@ -357,11 +362,34 @@ other either way.
   one back from a frame it did not put it in, is no function but a piece of the one before it:
   compilers share the ends of functions. It is written as part of that one, which then never
   goes over its original (`apart` in `functions.txt`), so that the other's jump still finds it.
+- The vector unit's registers are locals of sixteen bytes (`ra_v`), and each of its instructions
+  is a word of the header written in C over the bytes, halfwords and words, doing what the
+  machine's own (`ps3/ppu.rs`) does: what is kept within its limits sets the unit's status
+  (`RA_SAT`, by an instruction of the unit that does), the numbers with fractions round to the
+  nearest whatever the mode of the others says, and what the unit only estimates (`vrefp`,
+  `vrsqrtefp`, `vexptefp`, `vlogefp`) and its status register are the unit's own instructions.
+  The compiler is told not to use the unit, so the unit's own registers are left as they are
+  between the functions: a vector that a caller passes is taken from there as the function
+  starts, and one that a call gives after the call (`VGET`), what the function wrote to the registers of the arguments is put
+  there before a call, a jump out and, for the one of the result, a return (`VPUT`), and what
+  goes through a function untouched goes through. The registers the function keeps for its
+  caller it never writes. The unit's mode that takes the smallest numbers for nought is not
+  followed: the C does what the unit does with that mode off, as the machine's own does.
+- A function that returns with what a callee left in `f1`, having written nothing there since,
+  gives that on. If it has instructions of numbers with fractions of its own, the compiler may
+  put what they compute in that register: the number is taken right after the call (`F1`) and
+  given back at the return. A function with no such instruction has nothing the compiler would
+  put there, and is written as it was. A function that gives on, untouched, the `f1` it was
+  entered with and never reads is not told from one that gives nothing: its C leaves the
+  register alone only because the compiler has no use for it.
 - A function stays machine code, and `functions.txt` says why, when it has an instruction the
-  writer has no words for (the vector unit, the kernel's own registers), moves its stack pointer
-  by what a register holds, is entered in its middle from another function, reads a register as
-  a call left it, or calls through a pointer with arguments in memory. Stubs of other modules'
-  functions and numbers taken for code are counted apart.
+  writer has no words for (the kernel's own registers), is entered in its middle from another
+  function, reads a register as a call left it (of the vector unit's, any but the result's), or
+  calls through a pointer with arguments in memory. So does one that moves its stack pointer by
+  what a register holds: its frame in C is a buffer of a size known when it is compiled, and
+  memory taken from the compiler's stack instead would be given back only when the function
+  returns, while the code gives its own back, and takes it again, as often as it loops. Stubs
+  of other modules' functions and numbers taken for code are counted apart.
 - A compiled function goes over its original if it is no longer. If it is longer it goes after
   the code, with a jump where the original starts: a module's code segment grows, and the
   segments linked after it are linked that much further on; a program gets a segment more. The
