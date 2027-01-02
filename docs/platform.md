@@ -678,6 +678,11 @@ their texels, and that program's steps. With a folder after a comma
 `RAS_PS3_LEAVE=6,35-42` draws every picture without those of its shapes, which shows what a
 shape adds.
 
+The console's clock starts at the host's in a window, so that a program which colours what it
+shows by the month and the hour has the day's, and at the first of 2007, midnight, in a run of
+a counted number of frames, which is the same run every time. `RAS_PS3_CLOCK` (seconds from
+1970) starts it anywhere in either.
+
 The firmware's code runs compiled for the host. `lift64::counted` lifts one function of it at a
 time over the record the interpreter works on (`ps3/ppu.rs`, whose `LAYOUT` says where each
 register is) and the table of the pages of memory, and what an instruction does is what the

@@ -323,6 +323,15 @@ pub(crate) fn run(folder: &Path, options: &Run) -> Result<()> {
             kernel.rsx.listed = Some((from, to));
         }
     }
+    // The console's clock starts at the host's in a window, so that the menu has the day's and
+    // the hour's colours, and at the first of 2007 in a run without one, which is then the same
+    // run every time. `RAS_PS3_CLOCK=seconds` starts it that many seconds from 1970 in either.
+    if let Some(seconds) = std::env::var("RAS_PS3_CLOCK").ok().and_then(|seconds| seconds.trim().parse().ok()) {
+        kernel.clock = seconds;
+    } else if options.play.frames.is_none() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        kernel.clock = now.map_or(kernel.clock, |now| now.as_secs());
+    }
     // `RAS_PS3_SHAPES=picture` says each shape of one picture as it is drawn: where to, how it is
     // mixed and tested, its first vertices placed, its textures and its pixels' program. With a
     // folder after a comma, the picture each shape is drawn to is written there after it.
