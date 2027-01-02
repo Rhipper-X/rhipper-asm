@@ -13,6 +13,10 @@
 //! virtual register whose ranges meet such a place gets its unit. That is what keeps values
 //! across calls in the registers a callee saves, or in the frame.
 //!
+//! Before the scan, two registers a copy joins are made one where they hold values at the same
+//! places and those values are the same: from a copy between them until either is next
+//! written, on every way there. What the scan and the check after it see is then one register.
+//!
 //! The scan takes the virtual registers in the order their values begin, and gives each a unit
 //! free in all its ranges. Registers that copies join and that never hold values at the same
 //! place are a family: the first of one the scan comes to takes a unit for all of them if one
@@ -609,6 +613,114 @@ fn scan<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M, short: &HashSet
     Ok((units, spilled))
 }
 
+fn holds_at(ranges: &[(u32, u32)], place: u32) -> bool {
+    let after = ranges.partition_point(|&(from, _)| from <= place);
+    after > 0 && ranges[after - 1].1 >= place
+}
+
+/// Whether two registers a copy joins may be one: at no place do both hold a value unless the
+/// two values are the same, which they are from a copy between them until either is next
+/// written, on every way to the place.
+fn same_where_both<I: MachInst>(code: &Code<I>, preds: &[Vec<usize>], lives: &Lives, a: u32, b: u32) -> bool {
+    // What an instruction does to the two being the same: makes them so, ends it, or neither.
+    let effect = |inst: &I| {
+        let writes = |v: u32| inst.regs().iter().any(|&(reg, role)| reg == Reg::V(v) && role != Role::Use);
+        let joins = |from: u32, to: u32| inst.regs()[0].0 == Reg::V(from) && inst.regs()[1].0 == Reg::V(to);
+        if inst.is_copy() && (joins(a, b) || joins(b, a)) {
+            Some(true)
+        } else if writes(a) || writes(b) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let last: Vec<Option<bool>> = code.blocks.iter().map(|block| block.iter().rev().find_map(effect)).collect();
+    // Whether they are the same where each block begins: so on every way into it, and never
+    // where the function begins or where nothing comes.
+    let mut same_in: Vec<bool> = preds.iter().enumerate().map(|(n, preds)| n != 0 && !preds.is_empty()).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for n in 0..code.blocks.len() {
+            if same_in[n] && !preds[n].iter().all(|&pred| last[pred].unwrap_or(same_in[pred])) {
+                same_in[n] = false;
+                changed = true;
+            }
+        }
+    }
+    let (of_a, of_b) = (&lives.ranges[a as usize], &lives.ranges[b as usize]);
+    let both = |place: u32| holds_at(of_a, place) && holds_at(of_b, place);
+    let mut at = 0u32;
+    for (block, &same) in code.blocks.iter().zip(&same_in) {
+        let mut same = same;
+        for inst in block {
+            let after = effect(inst).unwrap_or(same);
+            // An instruction that writes one before it has read all it reads ends it sooner.
+            let early = inst.regs().iter().any(|&(reg, role)| role == Role::Tmp && (reg == Reg::V(a) || reg == Reg::V(b)));
+            if ((!same || early) && both(at)) || (!after && both(at + 1)) {
+                return false;
+            }
+            same = after;
+            at += 2;
+        }
+    }
+    true
+}
+
+/// Makes one register of two that a copy joins and that hold values at the same places, where
+/// those values are the same: the copy is then no instruction, and a value a loop carries
+/// needs no second register for what is read of it after the loop. Two that never hold values
+/// at the same place are left to the scan, which gives them one unit where it can and is free
+/// to give them two.
+fn join_copies<I: MachInst, M: Machine<I>>(code: &mut Code<I>, machine: &M) {
+    let copy = |inst: &I| match (inst.is_copy(), inst.regs()) {
+        (true, &[(Reg::V(a), _), (Reg::V(b), _), ..]) => Some((a, b)),
+        _ => None,
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); code.blocks.len()];
+    for (b, succs) in code.succs.iter().enumerate() {
+        succs.iter().for_each(|&succ| preds[succ].push(b));
+    }
+    // Joining two changes where they hold values, so each round joins pairs that share no
+    // register, and the next looks again.
+    for _ in 0..8 {
+        if !code.blocks.iter().flatten().filter_map(copy).any(|(a, b)| a != b) {
+            return;
+        }
+        let lives = analyse(code, machine);
+        let mut renamed: HashMap<u32, u32> = HashMap::new();
+        let mut taken: HashSet<u32> = HashSet::new();
+        for (a, b) in code.blocks.iter().flatten().filter_map(copy) {
+            if a == b
+                || taken.contains(&a)
+                || taken.contains(&b)
+                || code.classes[a as usize] != code.classes[b as usize]
+                || !overlap(&lives.ranges[a as usize], &lives.ranges[b as usize])
+                || !same_where_both(code, &preds, &lives, a, b)
+            {
+                continue;
+            }
+            taken.extend([a, b]);
+            renamed.insert(b, a);
+        }
+        if renamed.is_empty() {
+            return;
+        }
+        for block in &mut code.blocks {
+            for inst in block.iter_mut() {
+                for (reg, _) in inst.regs_mut() {
+                    if let Reg::V(v) = *reg
+                        && let Some(&to) = renamed.get(&v)
+                    {
+                        *reg = Reg::V(to);
+                    }
+                }
+            }
+            block.retain(|inst| copy(inst).is_none_or(|(a, b)| a != b));
+        }
+    }
+}
+
 /// Follows every block with the units given, and stops the program if a register is read where
 /// its unit holds another's value, or does not hold at the end of a block what the blocks after
 /// it read. The scan's own ranges are not asked: only the liveness of the blocks.
@@ -667,6 +779,7 @@ fn verify<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M, units: &[Opti
 pub fn allocate<I: MachInst + Clone, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> Result<Alloc, String> {
     let mut slots: Vec<u8> = Vec::new();
     let mut short: HashSet<u32> = HashSet::new();
+    join_copies(code, machine);
     for _ in 0..64 {
         let (units, mut spilled) = scan(code, machine, &short)?;
         if spilled.is_empty() {

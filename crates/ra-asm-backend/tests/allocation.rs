@@ -358,3 +358,71 @@ fn more_doubles_at_once_than_registers_across_a_call() {
     };
     wide::check(&m, "doubles", &[(&[1], doubles(1)), (&[1000], doubles(1000)), (&[(-37i64) as u64], doubles(-37))]);
 }
+
+/// A copy whose source is read after it: the two are one register while they are the same
+/// value, and two where the source is written again while the copy is still to be read.
+#[test]
+fn a_copy_and_its_source_are_one_register_only_while_they_are_the_same() {
+    let before_ir = |ty: &str| {
+        format!(
+            "define {ty} @before({ty} %n, {ty} %x) {{
+entry:
+  br label %loop
+loop:
+  %i = phi {ty} [ 0, %entry ], [ %i1, %loop ]
+  %a = phi {ty} [ %x, %entry ], [ %a1, %loop ]
+  %was = phi {ty} [ 7, %entry ], [ %a, %loop ]
+  %t = mul {ty} %a, 5
+  %a1 = add {ty} %t, %was
+  %i1 = add {ty} %i, 1
+  %d = icmp eq {ty} %i1, %n
+  br i1 %d, label %out, label %loop
+out:
+  %p = mul {ty} %was, 1000
+  %q = add {ty} %p, %a1
+  %r = xor {ty} %q, %a
+  ret {ty} %r
+}}
+define {ty} @after({ty} %n, {ty} %x) {{
+entry:
+  br label %loop
+loop:
+  %i = phi {ty} [ 0, %entry ], [ %i1, %loop ]
+  %s = phi {ty} [ %x, %entry ], [ %s1, %loop ]
+  %v = mul {ty} %i, %i
+  %s1 = add {ty} %s, %v
+  %i1 = add {ty} %i, 1
+  %d = icmp eq {ty} %i1, %n
+  br i1 %d, label %out, label %loop
+out:
+  %r = mul {ty} %s1, 3
+  ret {ty} %r
+}}
+"
+        )
+    };
+    let before = |n: u64, x: u64| {
+        let (mut a, mut was, mut next) = (x, 7u64, 0u64);
+        for i in 0..n {
+            next = a.wrapping_mul(5).wrapping_add(was);
+            if i + 1 < n {
+                (was, a) = (a, next);
+            }
+        }
+        was.wrapping_mul(1000).wrapping_add(next) ^ a
+    };
+    let after = |n: u64, x: u64| (0..n).fold(x, |s, i| s.wrapping_add(i * i)).wrapping_mul(3);
+    let m = format!("{HEAD}{}", before_ir("i64"));
+    wide::check(&m, "before", &[(&[1, 3], before(1, 3)), (&[2, 3], before(2, 3)), (&[9, 0x1234_5678_9abc], before(9, 0x1234_5678_9abc))]);
+    wide::check(&m, "after", &[(&[1, 3], after(1, 3)), (&[10, 4], after(10, 4))]);
+    let text = wide::assembly(&[&m]);
+    let text = &text[text.find(".L.after:").expect("the function")..];
+    assert_eq!(count(text, "mr"), 0, "{text}");
+    let m = before_ir("i32");
+    support::check(
+        &m,
+        "before",
+        &[(&[1, 3], before(1, 3) as u32), (&[2, 3], before(2, 3) as u32), (&[9, 0x1234_5678], before(9, 0x1234_5678) as u32)],
+    );
+    support::check(&m, "after", &[(&[1, 3], after(1, 3) as u32), (&[10, 4], after(10, 4) as u32)]);
+}
