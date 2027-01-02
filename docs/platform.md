@@ -489,6 +489,21 @@ was made, and `RAS_PS3_LOADS` where each module is loaded; `RAS_PS3_MAP` has a r
 each function went. A compiled function may leave other values than its original in the
 registers no function has to keep, so two runs are compared by their calls of the kernel.
 
+`RAS_PS3_COMPILER=none` compiles nothing and puts back the objects a folder already has.
+`RAS_PS3_CHECK` (a folder of the same C compiled by the other compiler) puts nothing back:
+each function of both is run on this project's interpreter with the same registers and memory,
+several times over, and those that call something else, store something else or give something
+else are listed, "perhaps" where the difference may come of what neither had to set. With
+`RAS_PS3_FUNCTIONS` only those are run, much longer, and each run is said. A function is checked
+alone: what two functions do wrong only together it does not find.
+
+A place of a function's own frame that the function reads and never stores to starts as zero in
+the C (`U32(sp - 80) = 0;` before its first statement). The original leaves such a place to a
+callee, through its address, and a callee that fails may not write it: the original then reads
+what an earlier call left at that depth of the stack. A frame of C is elsewhere and of another
+size with each compiler, so without this the same C takes one branch with one and another with
+the other.
+
 A program is entered with the registers its console gives it, whatever the kernel's library left
 in them when it had set itself up: the library goes on to the kernel's own code, which enters
 the program.

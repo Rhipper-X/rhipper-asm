@@ -33,6 +33,7 @@ mod ps2_c;
 mod ps3;
 mod ps3_back;
 mod ps3_c;
+mod ps3_check;
 mod psp;
 mod psp_c;
 mod real_c;

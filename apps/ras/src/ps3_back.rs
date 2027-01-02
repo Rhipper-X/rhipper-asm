@@ -532,8 +532,10 @@ fn compile(from: &Path, folders: &[String]) -> Result<()> {
     let jobs = std::env::var("RAS_PS3_JOBS").ok().and_then(|jobs| jobs.parse::<u32>().ok()).filter(|jobs| *jobs > 0).unwrap_or(6);
     match std::env::var("RAS_PS3_COMPILER").as_deref() {
         Ok("own") => return compile_all_own(from, folders, jobs as usize),
+        // What is compiled already is put back as it is, by whichever it was.
+        Ok("none") => return Ok(()),
         Ok("clang") | Err(_) => folders.iter().try_for_each(|folder| forget_own(&from.join(folder)))?,
-        Ok(other) => bail!("RAS_PS3_COMPILER is `{other}`, and only `clang` and `own` are known"),
+        Ok(other) => bail!("RAS_PS3_COMPILER is `{other}`, and only `clang`, `own` and `none` are known"),
     }
     let mut script = format!("cd '{}' || exit 1\none() {{\n", there(from)?.replace('\'', "'\\''"));
     let _ =
@@ -581,6 +583,51 @@ fn files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// The functions of all the objects of a module's folder.
+fn objects(folder: &Path) -> Result<HashMap<String, Compiled>> {
+    let mut functions = HashMap::new();
+    for source in sources(folder)? {
+        if let Ok(compiled) = std::fs::read(folder.join(format!("{source}.o"))) {
+            functions.extend(object(&compiled).with_context(|| format!("the object {source}.o of {}", folder.display()))?);
+        }
+    }
+    Ok(functions)
+}
+
+/// Says which functions of a module's objects do other than those of another compiler's, which
+/// are in the same folder of `other`.
+fn check(original: &[u8], folder: &str, from: &Path, other: &Path, only: Option<&[String]>) -> Result<[usize; 3]> {
+    let ours = objects(&from.join(folder))?;
+    // Theirs may be objects alone, of this project's IR.
+    let mut theirs = HashMap::new();
+    for path in files(&other.join(folder))?.iter().filter(|path| path.extension().is_some_and(|kind| kind == "o")) {
+        theirs.extend(object(&std::fs::read(path)?).with_context(|| format!("the object {}", path.display()))?);
+    }
+
+    let (ours, theirs) = (codes_of(&ours), codes_of(&theirs));
+    let both = ours.keys().filter(|name| theirs.contains_key(*name)).count();
+    let found = crate::ps3_check::compare(&crate::ps3_check::Place::of(original)?, &theirs, &ours, only);
+    for (name, sure, how) in &found {
+        println!("{folder} {name}: {}{how}", if *sure { "" } else { "perhaps " });
+    }
+    let sure = found.iter().filter(|(_, sure, _)| *sure).count();
+    Ok([both, sure, found.len() - sure])
+}
+
+/// The functions that can be run by themselves: one that needs of its object what is not put
+/// back cannot.
+fn codes_of(functions: &HashMap<String, Compiled>) -> HashMap<String, crate::ps3_check::Code<'_>> {
+    let address = |name: &str| u32::from_str_radix(name.trim_start_matches("F_"), 16).ok();
+    let mut codes = HashMap::new();
+    for (name, function) in functions.iter().filter(|(_, function)| function.other.is_none()) {
+        let calls: Option<Vec<_>> = function.calls.iter().map(|(at, name)| Some((*at, address(name)?))).collect();
+        if let Some(calls) = calls {
+            codes.insert(name.clone(), crate::ps3_check::Code { code: &function.code, calls });
+        }
+    }
+    codes
+}
+
 /// `ras rebuild`: the program, the module or the unpacked firmware at `original` with the C of
 /// `from` compiled and put back, at `out`.
 pub(crate) fn rebuild(from: &Path, original: &Path, out: &Path) -> Result<()> {
@@ -605,6 +652,20 @@ pub(crate) fn rebuild(from: &Path, original: &Path, out: &Path) -> Result<()> {
         Some(path) => Some(std::fs::read_to_string(path)?.split_whitespace().map(str::to_owned).collect()),
         None => None,
     };
+    let chosen = |folder: &str| wanted.as_ref().is_none_or(|wanted| wanted.split(',').any(|part| folder.contains(part)));
+    // For finding what this project's own back end does wrong: nothing is put back, and each
+    // function is run beside the one of the stock compiler's object.
+    if let Some(other) = std::env::var_os("RAS_PS3_CHECK") {
+        let mut all = [0; 3];
+        for (file, _, folder) in &modules {
+            let Some(folder) = folder.as_ref().filter(|folder| chosen(folder)) else { continue };
+            let counts = check(&std::fs::read(file)?, folder, from, Path::new(&other), only.as_deref())
+                .with_context(|| format!("checking {folder}"))?;
+            all.iter_mut().zip(counts).for_each(|(all, one)| *all += one);
+        }
+        println!("{} functions of both: {} do other things, {} perhaps", all[0], all[1], all[2]);
+        return Ok(());
+    }
     let mut all = Counts::default();
     let mut report = String::new();
     for (file, inner, folder) in &modules {
@@ -612,9 +673,7 @@ pub(crate) fn rebuild(from: &Path, original: &Path, out: &Path) -> Result<()> {
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let folder =
-            folder.as_ref().filter(|folder| wanted.as_ref().is_none_or(|wanted| wanted.split(',').any(|part| folder.contains(part))));
-        let Some(folder) = folder else {
+        let Some(folder) = folder.as_ref().filter(|folder| chosen(folder)) else {
             let same = |a: &Path, b: &Path| {
                 let (a, b) = (std::fs::metadata(a).ok()?, std::fs::metadata(b).ok()?);
                 Some(a.len() == b.len() && a.modified().ok()? == b.modified().ok()?)
@@ -626,12 +685,7 @@ pub(crate) fn rebuild(from: &Path, original: &Path, out: &Path) -> Result<()> {
         };
         let bytes = std::fs::read(file)?;
         let list = std::fs::read_to_string(from.join(folder).join("functions.txt"))?;
-        let mut functions = HashMap::new();
-        for source in sources(&from.join(folder))? {
-            if let Ok(compiled) = std::fs::read(from.join(folder).join(format!("{source}.o"))) {
-                functions.extend(object(&compiled).with_context(|| format!("the object {source}.o of {folder}"))?);
-            }
-        }
+        let functions = objects(&from.join(folder))?;
         let (rebuilt, counts) = put_back(&bytes, &list, &functions, only.as_deref()).with_context(|| format!("putting back {folder}"))?;
         std::fs::write(&to, rebuilt).with_context(|| format!("cannot write {}", to.display()))?;
         println!(

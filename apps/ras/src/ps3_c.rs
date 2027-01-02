@@ -2092,9 +2092,55 @@ fn write(read: &Read, size: u32, env: &Env<'_>, note: &str) -> Result<String, Ke
     if !vector.is_empty() {
         let _ = writeln!(text, "    ra_v {};", vector.join(", "));
     }
+    for place in never_stored(&body) {
+        let _ = writeln!(text, "    {place} = 0;");
+    }
     text.push_str(&body);
     text.push_str("}\n");
     Ok(text)
+}
+
+/// The places of a function's own frame that its statements read and never store to: what is
+/// there is a callee's to write, through an address it was given, and where it does not, the
+/// original reads whatever an earlier call left at that depth of the stack. A frame of C is
+/// elsewhere and of another size, so what is left there is something else with each compiler:
+/// such a place starts as zero, so that what the function does is the same with all of them.
+fn never_stored(body: &str) -> Vec<String> {
+    const KINDS: [(&str, i64); 6] = [("U8", 1), ("U16", 2), ("U32", 4), ("U64", 8), ("F32", 4), ("F64", 8)];
+    let (mut stores, mut loads): (Vec<(i64, i64)>, BTreeSet<(i64, &str)>) = (Vec::new(), BTreeSet::new());
+    for line in body.lines() {
+        let statement = line.trim_start();
+        // A vector is stored whole, at the sixteen bytes its address is in.
+        if let Some(below) = statement.strip_prefix("STVX(").and_then(|stored| stored.split_once(", sp - ")) {
+            let digits = below.1.bytes().take_while(u8::is_ascii_digit).count();
+            if let Ok(below) = below.1[..digits].parse::<i64>() {
+                stores.push((-((below + 15) / 16 * 16), 16));
+            }
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("(sp - ") {
+            let (before, after) = (&rest[..at], &rest[at + 6..]);
+            rest = after;
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            let Ok(below) = after[..digits].parse::<i64>() else { continue };
+            if !after[digits..].starts_with(')') {
+                continue;
+            }
+            let named = |&&(kind, _): &&(&str, i64)| {
+                before.strip_suffix(kind).is_some_and(|head| !head.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            };
+            let Some(&(kind, size)) = KINDS.iter().find(named) else { continue };
+            let first = before.len() == line.len() - statement.len() + kind.len();
+            if first && after[digits + 1..].starts_with(" = ") {
+                stores.push((-below, size));
+            } else {
+                loads.insert((-below, kind));
+            }
+        }
+    }
+    let size = |kind: &str| KINDS.iter().find(|(name, _)| *name == kind).map_or(8, |&(_, size)| size);
+    let stored = |at: i64, kind: &str| stores.iter().any(|&(from, bytes)| from < at + size(kind) && at < from + bytes);
+    loads.into_iter().filter(|&(at, kind)| !stored(at, kind)).map(|(at, kind)| format!("{kind}(sp - {})", -at)).collect()
 }
 
 /// How the writing of a module went.
@@ -2477,6 +2523,32 @@ mod tests {
         let read = read(0x1000, size, &env)?;
         let text = write(&read, size, &env, "")?;
         Ok((read, text))
+    }
+
+    #[test]
+    fn what_only_a_callee_may_have_written_starts_as_zero() {
+        // stdu r1, -128(r1); mflr r0; std r31, 120(r1); std r0, 144(r1); addi r3, r1, 112; bl 0x2000;
+        // lwz r3, 112(r1); ld r0, 144(r1); ld r31, 120(r1); mtlr r0; addi r1, r1, 128; blr
+        let words = [
+            0xf821_ff81,
+            0x7c08_02a6,
+            0xfbe1_0078,
+            0xf801_0090,
+            0x3861_0070,
+            0x4800_0fed,
+            0x8061_0070,
+            0xe801_0090,
+            0xebe1_0078,
+            0x7c08_03a6,
+            0x3821_0080,
+            0x4e80_0020,
+        ];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(text.contains("r3 = U32(sp - 16);"), "{text}");
+        let (starts, stores) =
+            (text.find("U32(sp - 16) = 0;").expect("it starts as zero"), text.find("U64(sp - 128) = r1;").expect("the frame"));
+        assert!(starts < stores, "before anything else of the function\n{text}");
+        assert!(!text.contains("U64(sp - 8) = 0;"), "what the function stores itself is left alone\n{text}");
     }
 
     #[test]
