@@ -189,6 +189,7 @@
 #![allow(clippy::doc_markdown, reason = "SuperH is the name of the processors, not of an item")]
 
 mod data;
+mod hoist;
 pub mod ir;
 mod legalize;
 mod lex;
