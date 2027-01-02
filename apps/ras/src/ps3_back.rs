@@ -367,17 +367,66 @@ fn there(path: &Path) -> Result<String> {
 const COMPILE: &str = "clang --target=powerpc64-unknown-linux-gnu -mcpu=970 -mno-altivec -mno-red-zone -Os -ffreestanding -fno-builtin -fno-jump-tables \
                        -ffunction-sections -w -c";
 
+/// How much C is compiled at once. A compiler takes some hundred times that in memory, which
+/// for the largest modules whole is more than there is.
+const PART: usize = 2 << 20;
+
+/// A module's C cut between its functions into parts of about `most` bytes. Each part starts as
+/// the whole does, by the module's header, which declares every function.
+fn parts(source: &str, most: usize) -> Vec<String> {
+    const FUNCTION: &str = "\n/* 0x";
+    let head = source.find(FUNCTION).unwrap_or(source.len());
+    let (head, mut rest) = source.split_at(head);
+    let mut parts = Vec::new();
+    while rest.len() > most {
+        let past = rest.as_bytes()[most..].windows(FUNCTION.len()).position(|bytes| bytes == FUNCTION.as_bytes());
+        let Some(past) = past else { break };
+        let (part, after) = rest.split_at(most + past);
+        parts.push(format!("{head}{part}"));
+        rest = after;
+    }
+    parts.push(format!("{head}{rest}"));
+    parts
+}
+
+/// The names, without their ends, of what a module's C is compiled from: the whole, or its
+/// parts where it is long, which are written here if the C is newer than they are.
+fn sources(folder: &Path) -> Result<Vec<String>> {
+    let whole = folder.join("module.c");
+    let about = std::fs::metadata(&whole).with_context(|| format!("there is no {}", whole.display()))?;
+    if about.len() <= PART as u64 {
+        return Ok(vec!["module".to_owned()]);
+    }
+    let source = std::fs::read_to_string(&whole)?;
+    let mut names = Vec::new();
+    for (n, part) in parts(&source, PART).into_iter().enumerate() {
+        let name = format!("part-{n}");
+        let path = folder.join(format!("{name}.c"));
+        let old = std::fs::metadata(&path).and_then(|part| part.modified()).ok();
+        if old.is_none_or(|old| about.modified().is_ok_and(|new| new >= old)) {
+            std::fs::write(&path, part)?;
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
 /// Compiles the C of each module's folder that has no object newer than its source.
 fn compile(from: &Path, folders: &[String]) -> Result<()> {
     let mut script = format!("cd '{}' || exit 1\none() {{\n", there(from)?.replace('\'', "'\\''"));
-    let _ = writeln!(script, "  [ \"$1/module.o\" -nt \"$1/module.c\" ] && [ \"$1/module.o\" -nt ps3.h ] && return 0");
+    let _ = writeln!(script, "  [ \"$1.o\" -nt \"$1.c\" ] && [ \"$1.o\" -nt ps3.h ] && return 0");
+    // Written beside and moved: an object cut short by a stop is none.
     let _ = writeln!(
         script,
-        "  {COMPILE} \"$1/module.c\" -o \"$1/module.o\" 2> \"$1/cc.log\" || {{ rm -f \"$1/module.o\"; echo \"$1: not compiled, see cc.log\"; }}"
+        "  {COMPILE} \"$1.c\" -o \"$1.o.new\" 2> \"$1.log\" && mv \"$1.o.new\" \"$1.o\" || {{ rm -f \"$1.o\" \"$1.o.new\"; echo \"$1: not compiled, see $1.log\"; }}"
     );
-    script.push_str("}\nexport -f one\nxargs -P 3 -I{} bash -c 'one \"{}\"' <<'MODULES'\n");
+    // Six run at a time, or as many as `RAS_PS3_JOBS` says.
+    let jobs = std::env::var("RAS_PS3_JOBS").ok().and_then(|jobs| jobs.parse::<u32>().ok()).filter(|jobs| *jobs > 0).unwrap_or(6);
+    let _ = writeln!(script, "}}\nexport -f one\nxargs -P {jobs} -I{{}} bash -c 'one \"{{}}\"' <<'MODULES'");
     for folder in folders {
-        let _ = writeln!(script, "{folder}");
+        for source in sources(&from.join(folder))? {
+            let _ = writeln!(script, "{folder}/{source}");
+        }
     }
     script.push_str("MODULES\n");
     let path = from.join("compile.sh");
@@ -456,10 +505,12 @@ pub(crate) fn rebuild(from: &Path, original: &Path, out: &Path) -> Result<()> {
         };
         let bytes = std::fs::read(file)?;
         let list = std::fs::read_to_string(from.join(folder).join("functions.txt"))?;
-        let functions = match std::fs::read(from.join(folder).join("module.o")) {
-            Ok(compiled) => object(&compiled).with_context(|| format!("the object of {folder}"))?,
-            Err(_) => HashMap::new(),
-        };
+        let mut functions = HashMap::new();
+        for source in sources(&from.join(folder))? {
+            if let Ok(compiled) = std::fs::read(from.join(folder).join(format!("{source}.o"))) {
+                functions.extend(object(&compiled).with_context(|| format!("the object {source}.o of {folder}"))?);
+            }
+        }
         let (rebuilt, counts) = put_back(&bytes, &list, &functions, only.as_deref()).with_context(|| format!("putting back {folder}"))?;
         std::fs::write(&to, rebuilt).with_context(|| format!("cannot write {}", to.display()))?;
         println!(
@@ -484,4 +535,26 @@ pub(crate) fn rebuild(from: &Path, original: &Path, out: &Path) -> Result<()> {
         all.without
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parts;
+
+    #[test]
+    fn long_c_is_cut_between_its_functions() {
+        let head = "#include \"module.h\"\n";
+        let functions: Vec<String> =
+            (0..5).map(|n| format!("\n/* 0x0000000{n} */\nu64 F_0000000{n}(u64 r3) {{\n    return r3;\n}}\n")).collect();
+        let whole = format!("{head}{}", functions.concat());
+
+        let cut = parts(&whole, functions[0].len() + 1);
+        assert!(cut.len() > 1);
+        assert!(cut.iter().all(|part| part.starts_with(&format!("{head}\n/* 0x")) && part.ends_with("}\n")));
+        let again: String = cut.iter().map(|part| &part[head.len()..]).collect();
+        assert_eq!(format!("{head}{again}"), whole);
+
+        assert_eq!(parts(&whole, whole.len()), [whole.clone()]);
+        assert_eq!(parts(head, 1), [head]);
+    }
 }

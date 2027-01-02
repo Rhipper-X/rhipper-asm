@@ -371,6 +371,9 @@ The compiler that `ras rebuild` runs is the stock `clang` for the 64-bit PowerPC
 beside Windows. This project's own compiler has no PowerPC back end yet; the placing of the
 functions, the calls between them and the module's format are this project's own.
 
+A module of much C is cut between its functions and compiled in parts of two megabytes, six at a
+time or as many as `RAS_PS3_JOBS` says: whole, the largest take more memory than there is.
+
 `RAS_PS3_ONLY` (parts of paths, with commas) decompiles only some of a firmware's modules.
 `RAS_PS3_BACK` (parts of folder names) and `RAS_PS3_FUNCTIONS` (a file of function names) put
 back only some of what was compiled, which is how a function of C that does other than its
