@@ -434,7 +434,8 @@ pub(super) fn transform(program: &[u32], start: usize, constants: &[Four], branc
         results[0] = match vector {
             0x01 | 0x0d => Some(a),
             0x02 => Some(each(a, b, |a, b| a * b)),
-            0x03 => Some(each(a, b, |a, b| a + b)),
+            // A sum is of the first operand and the third: the second is only multiplied by.
+            0x03 => Some(each(a, c, |a, c| a + c)),
             0x04 => Some([a[0] * b[0] + c[0], a[1] * b[1] + c[1], a[2] * b[2] + c[2], a[3] * b[3] + c[3]]),
             0x05 => Some([dot(a, b, 3); 4]),
             0x06 => Some([dot(a, b, 3) + b[3]; 4]),
