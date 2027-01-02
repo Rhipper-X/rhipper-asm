@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use ra_asm_format::ps3::module::{LOAD, Module};
@@ -100,6 +101,9 @@ enum Flow {
 struct State {
     /// The registers that hold the stack pointer of the entry plus a constant.
     sp: [Option<i32>; 32],
+    /// The registers that hold a number the code says: with one that has the stack pointer they
+    /// are the address of what only two registers reach, as a vector is.
+    numbers: [Option<i32>; 32],
     /// The words for a callee's arguments in memory that were written since the last call.
     slots: u32,
     /// The registers of arguments that have what may be one: all as the function is entered,
@@ -170,6 +174,11 @@ impl State {
                 *mine = None;
             }
         }
+        for (mine, theirs) in self.numbers.iter_mut().zip(&other.numbers) {
+            if mine != theirs {
+                *mine = None;
+            }
+        }
         self.slots |= other.slots;
         self.fractions |= other.fractions;
         self.ints |= other.ints;
@@ -236,6 +245,7 @@ impl Ctx {
         self.writes |= bit(n);
         if n < 32 {
             self.state.sp[n as usize] = None;
+            self.state.numbers[n as usize] = None;
         }
         if (F + 1..F + 14).contains(&n) {
             self.state.fractions |= 1 << (n - F);
@@ -300,10 +310,23 @@ impl Ctx {
         (offset(&r, i64::from(d)), None)
     }
 
-    /// The address two registers make.
-    fn eax(&mut self, ra: u32, rb: u32) -> String {
+    /// What two registers come to when added, if that is the entry's stack pointer and a number.
+    fn both(&self, ra: u32, rb: u32) -> Option<i32> {
+        let (a, b) = (ra as usize, rb as usize);
+        let State { sp, numbers, .. } = &self.state;
+        if ra == 0 {
+            return sp[b];
+        }
+        sp[a].zip(numbers[b]).or(sp[b].zip(numbers[a])).and_then(|(k, n)| k.checked_add(n))
+    }
+
+    /// The address two registers make, and what is known of it.
+    fn eax(&mut self, ra: u32, rb: u32) -> (String, Option<i32>) {
+        if let Some(o) = self.both(ra, rb) {
+            return (self.place(o), Some(o));
+        }
         let b = self.g(rb);
-        if ra == 0 { b } else { format!("{} + {b}", self.g(ra)) }
+        (if ra == 0 { b } else { format!("{} + {b}", self.g(ra)) }, None)
     }
 
     fn loaded(&mut self, known: Option<i32>) {
@@ -465,6 +488,7 @@ fn step(w: u32, pc: u32, c: &mut Ctx) -> Result<Flow, Kept> {
             } else if ra == 0 {
                 let d = c.gw(rt);
                 c.say(format!("{d} = {};", constant(value)));
+                c.state.numbers[rt as usize] = i32::try_from(value).ok();
             } else {
                 let a = c.g(ra);
                 let d = c.gw(rt);
@@ -742,17 +766,20 @@ fn extended(w: u32, c: &mut Ctx) -> Result<Flow, Kept> {
             return Err("a stack that grows by what a register says".to_owned());
         }
         let value = if stores { c.g(register) } else { String::new() };
-        let at = c.eax(ra, rb);
+        let (at, known) = c.eax(ra, rb);
         if stores {
+            c.stored(known);
             let value = if kind == "F32" { format!("(float){value}") } else { value };
             c.say(format!("{kind}({at}) = {value};"));
         } else {
+            c.loaded(known);
             let into = c.gw(register);
             c.say(format!("{into} = {kind}({at});"));
         }
         if moves && ra != 0 {
             let base = c.gw(ra);
             c.say(format!("{base} = {at};"));
+            c.state.sp[ra as usize] = known;
         }
         return Ok(Flow::Next);
     }
@@ -890,33 +917,36 @@ fn extended(w: u32, c: &mut Ctx) -> Result<Flow, Kept> {
             c.record(&d, rc);
         }
         790 | 534 => {
-            let at = c.eax(ra, rb);
+            let (at, known) = c.eax(ra, rb);
+            c.loaded(known);
             let d = c.gw(rt);
             c.say(if xo == 790 { format!("{d} = SWAP16(U16({at}));") } else { format!("{d} = SWAP32(U32({at}));") });
         }
         918 | 662 => {
             let s = c.g(rs);
-            let at = c.eax(ra, rb);
+            let (at, known) = c.eax(ra, rb);
+            c.stored(known);
             c.say(if xo == 918 { format!("U16({at}) = SWAP16({s});") } else { format!("U32({at}) = SWAP32({s});") });
         }
         983 => {
             let value = c.g(F + rt);
-            let at = c.eax(ra, rb);
+            let (at, known) = c.eax(ra, rb);
+            c.stored(known);
             c.say(format!("U32({at}) = (u32)BITS({value});"));
         }
         20 | 84 => {
-            let at = c.eax(ra, rb);
+            let (at, _) = c.eax(ra, rb);
             let d = c.gw(rt);
             c.say(format!("{d} = {}({at});", if xo == 20 { "LWARX" } else { "LDARX" }));
         }
         150 | 214 => {
             let s = c.g(rs);
-            let at = c.eax(ra, rb);
+            let (at, _) = c.eax(ra, rb);
             let field = c.gw(CR);
             c.say(format!("{field} = {}({s}, {at});", if xo == 150 { "STWCX" } else { "STDCX" }));
         }
         1014 => {
-            let at = c.eax(ra, rb);
+            let (at, _) = c.eax(ra, rb);
             c.say(format!("DCBZ({at});"));
         }
         // What only tells the cache.
@@ -1310,7 +1340,11 @@ fn vector_memory(w: u32, c: &mut Ctx) {
             c.state.saved |= bit(v);
         }
         let value = c.g(v);
-        let at = c.eax(ra, rb);
+        let (at, known) = c.eax(ra, rb);
+        // Both of the doublewords it is, which may be a callee's arguments.
+        for word in [0, 8] {
+            c.stored(known.map(|o| (o & !15) + word));
+        }
         let word = match xo {
             231 | 487 => "STVX",
             135 => "STVEBX",
@@ -1324,7 +1358,10 @@ fn vector_memory(w: u32, c: &mut Ctx) {
         if kept && !matches!(xo, 6 | 38) && c.state.saved & bit(v) == 0 {
             c.piece = Some(format!("it takes {} back from a frame it did not put it in", name(v)));
         }
-        let at = c.eax(ra, rb);
+        let (at, known) = c.eax(ra, rb);
+        if !matches!(xo, 6 | 38) {
+            c.loaded(known.map(|o| (o & !15) + 8));
+        }
         let word = match xo {
             6 => "LVSL",
             38 => "LVSR",
@@ -1550,8 +1587,19 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
     }
     let mut sp = [None; 32];
     sp[1] = Some(0);
-    let entry =
-        State { sp, slots: 0, fractions: 0x3ffe, ints: 0xff, fresh: true, stale: 0, unset: unset(), saved: 0, vectors: 0, given: false };
+    let entry = State {
+        sp,
+        numbers: [None; 32],
+        slots: 0,
+        fractions: 0x3ffe,
+        ints: 0xff,
+        fresh: true,
+        stale: 0,
+        unset: unset(),
+        saved: 0,
+        vectors: 0,
+        given: false,
+    };
     let mut before: Vec<Option<State>> = vec![None; count];
     before[0] = Some(entry);
     let mut steps: Vec<Option<(Ctx, Flow, State)>> = vec![None; count];
@@ -1648,6 +1696,7 @@ fn read(start: u32, size: u32, env: &Env<'_>) -> Result<Read, Kept> {
                 // What a call may change is not the stack pointer's any more.
                 for n in (0..14).filter(|&n| n != 1) {
                     after.sp[n] = None;
+                    after.numbers[n] = None;
                 }
                 to.push(i + 1);
             }
@@ -2292,6 +2341,38 @@ pub(crate) fn is_c(from: &Path) -> bool {
     from.join("ps3.h").is_file()
 }
 
+/// Writes a file unless it has that in it already: what was made from it is then still good.
+pub(crate) fn write_new(path: &Path, text: &str) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Writes the C of one file of what is at `path`, if it is a program: its folder's name, the
+/// list of its functions and how many of them there are.
+fn module(path: &Path, file: &Path, out: &Path) -> Result<Option<(String, String, Counts)>> {
+    let Some(bytes) = crate::ps3::program(file) else { return Ok(None) };
+    let inner = file.strip_prefix(path).ok().filter(|inner| !inner.as_os_str().is_empty());
+    let folder: String = inner.map_or_else(
+        || file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        |inner| inner.to_string_lossy().replace(['\\', '/'], "_"),
+    );
+    let (prototypes, source, list, counts) = match sources(&bytes) {
+        Ok(made) => made,
+        Err(error) => {
+            println!("{folder}: not read: {error:#}");
+            return Ok(None);
+        }
+    };
+    let into = out.join(&folder);
+    std::fs::create_dir_all(&into)?;
+    write_new(&into.join("module.h"), &format!("#pragma once\n#include \"../ps3.h\"\n\n{prototypes}"))?;
+    write_new(&into.join("module.c"), &source)?;
+    write_new(&into.join("functions.txt"), &list)?;
+    Ok(Some((folder, list, counts)))
+}
+
 /// `ras decompile` of a program, a module, or every one of an unpacked firmware.
 pub(crate) fn decompile(path: &Path, out: &Path) -> Result<()> {
     let mut files = Vec::new();
@@ -2307,32 +2388,34 @@ pub(crate) fn decompile(path: &Path, out: &Path) -> Result<()> {
     }
     files.sort();
     std::fs::create_dir_all(out).with_context(|| format!("cannot make {}", out.display()))?;
-    std::fs::write(out.join("ps3.h"), HEADER.replace("/* prototypes */\n", ""))?;
+    write_new(&out.join("ps3.h"), &HEADER.replace("/* prototypes */\n", ""))?;
     let (mut modules, mut all) = (String::new(), Counts::default());
     let mut why: BTreeMap<String, usize> = BTreeMap::new();
     let only = std::env::var("RAS_PS3_ONLY").unwrap_or_default();
-    for file in &files {
-        if !only.is_empty() && !only.split(',').any(|part| file.to_string_lossy().contains(part)) {
-            continue;
-        }
-        let Some(bytes) = crate::ps3::program(file) else { continue };
-        let inner = file.strip_prefix(path).ok().filter(|inner| !inner.as_os_str().is_empty());
-        let folder: String = inner.map_or_else(
-            || file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            |inner| inner.to_string_lossy().replace(['\\', '/'], "_"),
-        );
-        let (prototypes, source, list, counts) = match sources(&bytes) {
-            Ok(made) => made,
-            Err(error) => {
-                println!("{folder}: not read: {error:#}");
-                continue;
+    files.retain(|file| only.is_empty() || only.split(',').any(|part| file.to_string_lossy().contains(part)));
+    // The modules are none of each other's business: as many at a time as there is work for.
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<Vec<(usize, String, String, Counts)>> {
+        let mut made = Vec::new();
+        loop {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(n) else { return Ok(made) };
+            if let Some((folder, list, counts)) = module(path, file, out)? {
+                made.push((n, folder, list, counts));
             }
-        };
-        let into = out.join(&folder);
-        std::fs::create_dir_all(&into)?;
-        std::fs::write(into.join("module.h"), format!("#pragma once\n#include \"../ps3.h\"\n\n{prototypes}"))?;
-        std::fs::write(into.join("module.c"), source)?;
-        std::fs::write(into.join("functions.txt"), &list)?;
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 8));
+    let ends: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        threads.into_iter().map(|thread| thread.join().expect("a reading that panicked")).collect()
+    });
+    let mut made = Vec::new();
+    for end in ends {
+        made.extend(end?);
+    }
+    made.sort_by_key(|&(n, ..)| n);
+    for (_, folder, list, counts) in made {
         for line in list.lines() {
             let parts: Vec<&str> = line.splitn(6, ' ').collect();
             if let Some(reason) = parts.get(5).filter(|reason| !other(reason)) {
@@ -2368,6 +2451,7 @@ mod tests {
         sp[1] = Some(0);
         let mut c = Ctx::new(State {
             sp,
+            numbers: [None; 32],
             slots: 0,
             fractions: 0x3ffe,
             ints: 0xff,
@@ -2412,6 +2496,34 @@ mod tests {
         assert!(text.contains("FRAME(144);"), "{text}");
         assert!(text.contains("U64(sp - 8) = r31;"), "{text}");
         assert!(text.contains("r1 = sp;"), "{text}");
+    }
+
+    #[test]
+    fn a_vector_among_the_arguments_in_memory_is_passed_and_taken() {
+        // mflr r0; std r0, 16(r1); stdu r1, -160(r1); addi r29, r1, 48 as r9; li r0, 64;
+        // stvx v2, r9, r0; mtctr r3; bctrl; addi r1, r1, 160; ld r0, 16(r1); mtlr r0; blr.
+        let words = [
+            0x7c08_02a6,
+            0xf801_0010,
+            0xf821_ff61,
+            0x3921_0030,
+            0x3800_0040,
+            0x7c49_01ce,
+            0x7c69_03a6,
+            0x4e80_0421,
+            0x3821_00a0,
+            0xe801_0010,
+            0x7c08_03a6,
+            0x4e80_0020,
+        ];
+        let (_, text) = function(&words).expect("a function of C");
+        assert!(text.contains("STVX(v2, sp - 48);"), "{text}");
+        assert!(text.contains("CALLRS("), "the callee finds it in memory: {text}");
+
+        // li r0, 112; lvx v2, r1, r0; blr
+        let (read, text) = function(&[0x3800_0070, 0x7c41_00ce, 0x4e80_0020]).expect("a function of C");
+        assert!(text.contains("LVX(above + 112)"), "{text}");
+        assert_eq!(read.takes.stack, 2);
     }
 
     #[test]
@@ -2624,7 +2736,7 @@ mod tests {
         // addi r1, r1, 160; blr
         let words = [0xf821_ff61, 0x3800_0070, 0x7e81_01ce, 0x1281_038c, 0x7e81_00ce, 0x3821_00a0, 0x4e80_0020];
         let (_, text) = function(&words).expect("a function of C");
-        assert!(text.contains("STVX(v20, r1 + r0);") && text.contains("v20 = LVX(r1 + r0);"), "{text}");
+        assert!(text.contains("STVX(v20, sp - 48);") && text.contains("v20 = LVX(sp - 48);"), "{text}");
         assert!(text.contains("FRAME(320);"), "{text}");
         // Taken back and never put there, it is the end of a function that starts elsewhere.
         let why = function(&words[4..]).err().expect("a piece");

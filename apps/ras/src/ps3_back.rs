@@ -373,16 +373,23 @@ const COMPILE: &str = "clang --target=powerpc64-unknown-linux-gnu -mcpu=970 -mno
 const PART: usize = 2 << 20;
 
 /// A module's C cut between its functions into parts of about `most` bytes. Each part starts as
-/// the whole does, by the module's header, which declares every function.
+/// the whole does, by the module's header, which declares every function. Past that length the
+/// cut is at a function whose address says so, one of some sixteen: when a function's C becomes
+/// longer the cuts after it stay where they were, and so do the parts and their objects.
 fn parts(source: &str, most: usize) -> Vec<String> {
     const FUNCTION: &str = "\n/* 0x";
     let head = source.find(FUNCTION).unwrap_or(source.len());
     let (head, mut rest) = source.split_at(head);
     let mut parts = Vec::new();
     while rest.len() > most {
-        let past = rest.as_bytes()[most..].windows(FUNCTION.len()).position(|bytes| bytes == FUNCTION.as_bytes());
-        let Some(past) = past else { break };
-        let (part, after) = rest.split_at(most + past);
+        let marked = |at: usize| {
+            let digits = rest.get(at + FUNCTION.len()..at + FUNCTION.len() + 8);
+            digits.and_then(|digits| u32::from_str_radix(digits, 16).ok()).is_some_and(|at| (at >> 2).wrapping_mul(0x9e37_79b1) >> 28 == 0)
+        };
+        // Not for more than half as much again: after that any function does.
+        let mut starts = rest[most..].match_indices(FUNCTION).map(|(at, _)| most + at);
+        let Some(past) = starts.find(|&at| marked(at) || at > most + most / 2) else { break };
+        let (part, after) = rest.split_at(past);
         parts.push(format!("{head}{part}"));
         rest = after;
     }
@@ -391,7 +398,7 @@ fn parts(source: &str, most: usize) -> Vec<String> {
 }
 
 /// The names, without their ends, of what a module's C is compiled from: the whole, or its
-/// parts where it is long, which are written here if the C is newer than they are.
+/// parts where it is long, which are written here where they are not what they were.
 fn sources(folder: &Path) -> Result<Vec<String>> {
     let whole = folder.join("module.c");
     let about = std::fs::metadata(&whole).with_context(|| format!("there is no {}", whole.display()))?;
@@ -402,11 +409,7 @@ fn sources(folder: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for (n, part) in parts(&source, PART).into_iter().enumerate() {
         let name = format!("part-{n}");
-        let path = folder.join(format!("{name}.c"));
-        let old = std::fs::metadata(&path).and_then(|part| part.modified()).ok();
-        if old.is_none_or(|old| about.modified().is_ok_and(|new| new >= old)) {
-            std::fs::write(&path, part)?;
-        }
+        crate::ps3_c::write_new(&folder.join(format!("{name}.c")), &part)?;
         names.push(name);
     }
     Ok(names)
@@ -439,8 +442,9 @@ fn compile_own(from: &Path, folder: &Path, name: &str) -> Result<Own> {
     let file = |kind: &str| folder.join(format!("{name}.{kind}"));
     let (source, ir, object, log) = (file("c"), file("ll"), file("o"), file("log"));
     let written = |path: &Path| std::fs::metadata(path).and_then(|data| data.modified()).ok();
-    let fresh =
-        written(&ir).is_some_and(|made| [&source, &from.join("ps3.h")].iter().all(|path| written(path).is_some_and(|at| made > at)));
+    let fresh = written(&ir).is_some_and(|made| {
+        [&source, &folder.join("module.h"), &from.join("ps3.h")].iter().all(|path| written(path).is_none_or(|at| made > at))
+    });
     if !fresh {
         // Asked for from the folder itself: the IR has no place yet that a path can be made of.
         let quoted = |path: &Path| there(path).map(|path| path.replace('\'', "'\\''"));
@@ -532,7 +536,8 @@ fn compile(from: &Path, folders: &[String]) -> Result<()> {
         Ok(other) => bail!("RAS_PS3_COMPILER is `{other}`, and only `clang` and `own` are known"),
     }
     let mut script = format!("cd '{}' || exit 1\none() {{\n", there(from)?.replace('\'', "'\\''"));
-    let _ = writeln!(script, "  [ \"$1.o\" -nt \"$1.c\" ] && [ \"$1.o\" -nt ps3.h ] && return 0");
+    let _ =
+        writeln!(script, "  [ \"$1.o\" -nt \"$1.c\" ] && [ \"$1.o\" -nt \"${{1%/*}}/module.h\" ] && [ \"$1.o\" -nt ps3.h ] && return 0");
     // Written beside and moved: an object cut short by a stop is none.
     let _ = writeln!(
         script,
@@ -669,6 +674,15 @@ mod tests {
         assert!(cut.iter().all(|part| part.starts_with(&format!("{head}\n/* 0x")) && part.ends_with("}\n")));
         let again: String = cut.iter().map(|part| &part[head.len()..]).collect();
         assert_eq!(format!("{head}{again}"), whole);
+
+        // A function that becomes longer moves no cut but those right after it.
+        let many = |first: &str| {
+            let functions =
+                (0..4000).map(|n| format!("\n/* 0x{:08x} */\nu64 F(u64 r3) {{\n{}}}\n", n * 36, if n == 0 { first } else { "" }));
+            parts(&format!("{head}{}", functions.collect::<String>()), 20_000)
+        };
+        let (short, long) = (many(""), many(&"    r3 = r3 + 1;\n".repeat(20)));
+        assert!(short.len() > 5 && short[2..] == long[2..]);
 
         assert_eq!(parts(&whole, whole.len()), [whole.clone()]);
         assert_eq!(parts(head, 1), [head]);
