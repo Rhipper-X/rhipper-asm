@@ -1,12 +1,15 @@
 //! The 64-bit PowerPC: small modules compiled, and run on the repository's interpreter or read
 //! back as a listing.
 
+#[path = "support/loops.rs"]
+mod loops;
 #[path = "support/ppc64.rs"]
 mod support;
 
 use std::fmt::Write;
 
-use support::{assembly, check, check_in, listing, refusal};
+use loops::LOOPS;
+use support::{assembly, call, check, check_in, listing, refusal};
 
 const HEAD: &str = "target datalayout = \"E-m:e-Fi64-i64:64-n32:64-S128\"\n";
 
@@ -677,11 +680,12 @@ define i64 @g() {
 #[test]
 fn a_place_two_registers_name_and_a_choice_by_a_comparison() {
     let m = module(
-        "define i64 @f(i64 %i, i64 %x) {
+        "define i64 @f(i64 %i, i64 %x, i64 %j) {
   %buf = alloca [4 x i64], align 8
   %at = getelementptr inbounds i64, ptr %buf, i64 %i
   store i64 %x, ptr %at, align 8
-  %v = load i64, ptr %at, align 8
+  %from = getelementptr inbounds i64, ptr %buf, i64 %j
+  %v = load i64, ptr %from, align 8
   %less = icmp slt i64 %v, 10
   %r = select i1 %less, i64 %v, i64 10
   ret i64 %r
@@ -690,8 +694,253 @@ fn a_place_two_registers_name_and_a_choice_by_a_comparison() {
     );
     let text = assembly(&[&m]);
     assert!(text.contains("stdx") && text.contains("ldx"), "{text}");
-    assert!(!text.contains("li\t3,1"), "the comparison is made where the choice is\n{text}");
-    check(&m, "f", &[(&[0, 10], 10), (&[2, 5], 5), (&[1, 50], 10), (&[3, 9], 9)]);
+    assert!(
+        !text.lines().any(|line| line.starts_with("\tli\t") && line.ends_with(",1")),
+        "the comparison is made where the choice is\n{text}"
+    );
+    check(&m, "f", &[(&[0, 10, 0], 10), (&[2, 5, 2], 5), (&[1, 50, 1], 10), (&[3, 9, 3], 9)]);
+}
+
+/// The lines of one function in the assembly of a module.
+fn body(module: &str, function: &str) -> String {
+    let text = assembly(&[module]);
+    let start = text.find(&format!(".L.{function}:\n")).unwrap_or_else(|| panic!("no function {function}\n{text}"));
+    let rest = &text[start..];
+    rest[..rest.find("\t.section").unwrap_or(rest.len())].to_owned()
+}
+
+/// How many instructions of a name the lines have.
+fn times(body: &str, name: &str) -> usize {
+    body.lines().filter(|line| line.strip_prefix('\t').and_then(|line| line.split('\t').next()) == Some(name)).count()
+}
+
+#[test]
+fn what_a_block_has_made_it_does_not_make_again() {
+    let m = module(
+        "@t = global [4 x i32] [i32 10, i32 20, i32 30, i32 40], align 4
+@u = global [4 x i32] [i32 1, i32 2, i32 3, i32 4], align 4
+@g = global i64 6, align 8
+@h = global i16 -2, align 2
+
+define i64 @index(i64 %i) {
+  %x = getelementptr inbounds [4 x i32], ptr @t, i64 0, i64 %i
+  %y = getelementptr inbounds [4 x i32], ptr @u, i64 0, i64 %i
+  %a = load i32, ptr %x, align 4
+  %b = load i32, ptr %y, align 4
+  %za = zext i32 %a to i64
+  %zb = zext i32 %b to i64
+  %s = add i64 %za, %zb
+  ret i64 %s
+}
+define i64 @again(i64 %k) {
+  %a = load i64, ptr @g, align 8
+  %m = mul i64 %a, %k
+  %b = load i64, ptr @g, align 8
+  %n = mul i64 %b, %k
+  %s = add i64 %m, %n
+  ret i64 %s
+}
+define i64 @back(i64 %x, i64 %i) {
+  %buf = alloca [4 x i64], align 8
+  %at = getelementptr inbounds i64, ptr %buf, i64 %i
+  store i64 %x, ptr %at, align 8
+  %v = load i64, ptr %at, align 8
+  %r = add i64 %v, 1
+  ret i64 %r
+}
+define i64 @low(i64 %x) {
+  %slot = alloca i64, align 8
+  %w = trunc i64 %x to i32
+  store i32 %w, ptr %slot, align 8
+  %v = load i32, ptr %slot, align 8
+  %b = trunc i64 %x to i8
+  %q = getelementptr inbounds i8, ptr %slot, i64 7
+  store i8 %b, ptr %q, align 1
+  %c = load i8, ptr %q, align 1
+  %zv = zext i32 %v to i64
+  %zc = zext i8 %c to i64
+  %s = shl i64 %zc, 40
+  %r = or i64 %zv, %s
+  ret i64 %r
+}
+define i64 @bits(i32 %a) {
+  %f = bitcast i32 %a to float
+  %d = fadd float %f, %f
+  %one = bitcast float %d to i32
+  %two = bitcast float %d to i32
+  %z = zext i32 %one to i64
+  %y = zext i32 %two to i64
+  %h = shl i64 %y, 32
+  %r = or i64 %z, %h
+  ret i64 %r
+}
+define i64 @narrow() {
+  %a = load i16, ptr @h, align 2
+  %z = zext i16 %a to i64
+  %m = and i64 %z, 65535
+  %w = and i64 %m, 4294967295
+  ret i64 %w
+}
+define i64 @numbers(i64 %a, i64 %b) {
+  %x = and i64 %a, 81985529216486895
+  %y = and i64 %b, 81985529216486895
+  %r = xor i64 %x, %y
+  ret i64 %r
+}
+define i64 @joined(i64 %a, i64 %b, i64 %c) {
+entry:
+  %m = mul i64 %a, %b
+  %t = icmp eq i64 %c, 0
+  br i1 %t, label %one, label %two
+one:
+  br label %join
+two:
+  br label %join
+join:
+  %p = phi i64 [ 1, %one ], [ 2, %two ]
+  %n = mul i64 %a, %b
+  %s = add i64 %m, %n
+  %r = add i64 %s, %p
+  ret i64 %r
+}
+",
+    );
+    let index = body(&m, "index");
+    assert_eq!(times(&index, "sldi"), 1, "one shift is the place in both tables\n{index}");
+    check(&m, "index", &[(&[0], 11), (&[3], 44)]);
+    let again = body(&m, "again");
+    assert_eq!((times(&again, "mulld"), times(&again, "ld")), (1, 2), "one load past the address, and one product\n{again}");
+    check(&m, "again", &[(&[5], 60)]);
+    let back = body(&m, "back");
+    assert_eq!((times(&back, "stdx"), times(&back, "ldx")), (1, 0), "what was stored is not read back\n{back}");
+    check(&m, "back", &[(&[41, 2], 42)]);
+    let low = body(&m, "low");
+    assert_eq!((times(&low, "lwz"), times(&low, "lbz")), (0, 0), "{low}");
+    check(&m, "low", &[(&[0xffee_ddcc_bbaa_9988], 0x8800_bbaa_9988), (&[7], 0x0700_0000_0007)]);
+    let bits = body(&m, "bits");
+    assert_eq!((times(&bits, "stfs"), times(&bits, "clrldi")), (1, 0), "the bits come over once, with nothing above them\n{bits}");
+    check(&m, "bits", &[(&[0x3f80_0000], 0x4000_0000_4000_0000), (&[0xbf00_0000], 0xbf80_0000_bf80_0000)]);
+    let narrow = body(&m, "narrow");
+    assert_eq!((times(&narrow, "clrldi"), times(&narrow, "andi.")), (0, 0), "a load of sixteen bits has no more\n{narrow}");
+    check(&m, "narrow", &[(&[], 0xfffe)]);
+    let numbers = body(&m, "numbers");
+    assert_eq!(times(&numbers, "lis"), 1, "the number is made once\n{numbers}");
+    let f = |a: u64, b: u64| (a ^ b) & 0x0123_4567_89ab_cdef;
+    check(&m, "numbers", &[(&[u64::MAX, 0], f(u64::MAX, 0)), (&[0x1111, 0xffff_0000_ffff_0000], f(0x1111, 0xffff_0000_ffff_0000))]);
+    let joined = body(&m, "joined");
+    assert_eq!(times(&joined, "mulld"), 1, "the product is there whichever way the block is come to\n{joined}");
+    check(&m, "joined", &[(&[3, 5, 0], 31), (&[3, 5, 1], 32)]);
+}
+
+#[test]
+fn what_may_have_changed_is_made_again() {
+    let m = module(
+        "@g = global i64 5, align 8
+@where = global ptr @g, align 8
+@v = global i64 100, align 8
+
+define void @set(i64 %x) {
+  store i64 %x, ptr @g, align 8
+  ret void
+}
+define void @put(ptr %p, i64 %x) {
+  store i64 %x, ptr %p, align 8
+  ret void
+}
+define i64 @other(i64 %x) {
+  %p = load ptr, ptr @where, align 8
+  %a = load i64, ptr @g, align 8
+  store i64 %x, ptr %p, align 8
+  %b = load i64, ptr @g, align 8
+  %s = shl i64 %a, 8
+  %r = add i64 %s, %b
+  ret i64 %r
+}
+define i64 @called(i64 %x) {
+  %a = load i64, ptr @g, align 8
+  call void @set(i64 %x)
+  %b = load i64, ptr @g, align 8
+  %s = shl i64 %a, 8
+  %r = add i64 %s, %b
+  ret i64 %r
+}
+define i64 @given(i64 %x) {
+  %slot = alloca i64, align 8
+  store i64 1, ptr %slot, align 8
+  call void @put(ptr %slot, i64 %x)
+  %r = load i64, ptr %slot, align 8
+  ret i64 %r
+}
+define i64 @kept(i64 %x) {
+  %slot = alloca i64, align 8
+  store i64 %x, ptr %slot, align 8
+  call void @set(i64 3)
+  %r = load i64, ptr %slot, align 8
+  ret i64 %r
+}
+define i64 @part(i64 %x) {
+  %slot = alloca i64, align 8
+  store i64 %x, ptr %slot, align 8
+  %q = getelementptr inbounds i8, ptr %slot, i64 3
+  store i8 -1, ptr %q, align 1
+  %whole = load i64, ptr %slot, align 8
+  %half = load i32, ptr %slot, align 8
+  %z = zext i32 %half to i64
+  %r = xor i64 %whole, %z
+  ret i64 %r
+}
+define i64 @each() {
+  %a = load volatile i64, ptr @v, align 8
+  %b = load volatile i64, ptr @v, align 8
+  %r = add i64 %a, %b
+  ret i64 %r
+}
+define i64 @steps(i64 %a, i64 %n) {
+entry:
+  %first = mul i64 %a, %a
+  br label %head
+head:
+  %i = phi i64 [ %a, %entry ], [ %next, %head ]
+  %sum = phi i64 [ %first, %entry ], [ %more, %head ]
+  %k = phi i64 [ 0, %entry ], [ %l, %head ]
+  %square = mul i64 %i, %i
+  %more = add i64 %sum, %square
+  %next = add i64 %i, 1
+  %l = add i64 %k, 1
+  %on = icmp ult i64 %l, %n
+  br i1 %on, label %head, label %done
+done:
+  %last = mul i64 %i, %i
+  %r = add i64 %more, %last
+  ret i64 %r
+}
+define i64 @ways(i64 %a, i64 %c) {
+entry:
+  %slot = alloca i64, align 8
+  store i64 %a, ptr %slot, align 8
+  %t = icmp eq i64 %c, 0
+  br i1 %t, label %one, label %join
+one:
+  store i64 9, ptr %slot, align 8
+  br label %join
+join:
+  %r = load i64, ptr %slot, align 8
+  ret i64 %r
+}
+",
+    );
+    check(&m, "other", &[(&[7], 0x507), (&[1], 0x701)]);
+    check(&m, "called", &[(&[7], 0x507), (&[1], 0x701)]);
+    check(&m, "given", &[(&[7], 7)]);
+    check(&m, "kept", &[(&[7], 7)]);
+    let x = 0x0102_0304_0506_0708u64;
+    check(&m, "part", &[(&[x], 0x0102_03ff_0506_0708 ^ 0x0102_03ff)]);
+    let each = body(&m, "each");
+    assert_eq!(times(&each, "ld"), 3, "each load of what may change by itself is made\n{each}");
+    check(&m, "each", &[(&[], 200)]);
+    // 9 first, then 9, 16 and 25 in the loop, and 25 again after it.
+    check(&m, "steps", &[(&[3, 3], 9 + 9 + 16 + 25 + 25), (&[2, 1], 4 + 4 + 4)]);
+    check(&m, "ways", &[(&[4, 0], 9), (&[4, 1], 4)]);
 }
 
 #[test]
@@ -1424,4 +1673,1159 @@ define i64 @{ty}{at}() {{
     }
     let error = refusal("define float @f() {\n  ret float +snan(0x1)\n}\n");
     assert!(error.contains("`+snan` of this type"), "{error}");
+}
+
+/// The branches of a listing, calls and returns apart: where each one is, where it goes, and
+/// whether it is the `b` that always goes.
+fn branches(lines: &[String]) -> Vec<(u64, u64, bool)> {
+    let branch = |(n, line): (usize, &String)| {
+        let (name, operands) = line.split_once(' ')?;
+        let to = operands.rsplit(' ').next()?.strip_prefix("0x")?;
+        let jumps = name.starts_with('b') && !matches!(name, "bl" | "bla");
+        jumps.then(|| (4 * n as u64, u64::from_str_radix(to, 16).expect("a branch names where it goes"), name == "b"))
+    };
+    lines.iter().enumerate().filter_map(branch).collect()
+}
+
+#[test]
+fn a_loop_tests_where_it_turns_back() {
+    let m = module(LOOPS);
+    // The test is above the body in the source: the body is written first and the test ends
+    // it, so a pass is the one branch, and a `b` goes in to the test once.
+    check(&m, "sum", &[(&[0], 0), (&[1], 0), (&[2], 1), (&[10], 45), (&[1000], 499_500)]);
+    let found = branches(&listing(&m, "sum"));
+    let back: Vec<_> = found.iter().filter(|(at, to, _)| to <= at).collect();
+    assert!(matches!(back[..], [(_, _, false)]), "one branch back, and not a `b`: {found:x?}");
+    let (bottom, top) = (back[0].0, back[0].1);
+    assert!(!found.iter().any(|&(at, ..)| top <= at && at < bottom), "no other branch in a pass: {found:x?}");
+    assert_eq!(found.iter().filter(|(.., always)| *always).count(), 1, "the way in: {found:x?}");
+    // The test is at the bottom in the source, and the moves of the way back were in a block
+    // of their own: they are above the branch, and nothing jumps.
+    check(&m, "count", &[(&[0], 0), (&[1], 0), (&[10], 45)]);
+    let found = branches(&listing(&m, "count"));
+    assert!(matches!(found[..], [(at, to, false)] if to <= at), "{found:x?}");
+    // What the way out reads is not written by a move put above the branch.
+    check(&m, "past", &[(&[0], 0), (&[1], 0), (&[10], 9)]);
+}
+
+#[test]
+fn loops_of_other_shapes_and_blocks_that_only_moved() {
+    let m = module(LOOPS);
+    let none = (-1i64) as u64;
+    check(&m, "first", &[(&[0, 5], none), (&[3, 50], none), (&[10, 50], 8), (&[10, 0], 1), (&[1, 0], none)]);
+    let found = branches(&listing(&m, "first"));
+    assert_eq!(found.iter().filter(|(at, to, always)| to <= at && !always).count(), 1, "the test ends the loop: {found:x?}");
+    check(&m, "grid", &[(&[0, 5], 0), (&[5, 0], 0), (&[1, 1], 0), (&[4, 5], 60), (&[10, 10], 2025), (&[2, 3], 3)]);
+    let found = branches(&listing(&m, "grid"));
+    assert!(!found.iter().any(|&(at, to, always)| to <= at && always), "each loop turns back by its test: {found:x?}");
+    // A ring entered in two places is left as it is.
+    let middle = |a: u64, n: u64| {
+        let (mut i, mut s, mut at_x) = if a == 0 { (0u64, 0u64, true) } else { (100, 5, false) };
+        loop {
+            if at_x {
+                i += 1;
+                s += i;
+            }
+            i += 2;
+            s += i;
+            if i >= n {
+                return s;
+            }
+            at_x = true;
+        }
+    };
+    let cases: Vec<([u64; 2], u64)> =
+        [(0, 0), (0, 1), (0, 4), (0, 50), (1, 0), (1, 103), (1, 120)].into_iter().map(|(a, n)| ([a, n], middle(a, n))).collect();
+    let cases: Vec<(&[u64], u64)> = cases.iter().map(|(args, result)| (&args[..], *result)).collect();
+    check(&m, "middle", &cases);
+    check(&m, "kinds", &[(&[0], 0), (&[1], 1), (&[4], 1111), (&[6], 1122), (&[40], 11_110)]);
+    // Two ways that each only moved a value to where they meet: one move is above the
+    // branch, and neither way jumps.
+    check(&m, "either", &[(&[1, 5], 3), (&[5, 1], 3), (&[2, 9], 6), (&[9, 2], 6), (&[4, 4], 12)]);
+    let found = branches(&listing(&m, "either"));
+    assert!(!found.iter().any(|&(.., always)| always), "{found:x?}");
+    check(&m, "pick", &[(&[1, 5], 9), (&[5, 1], 6), (&[3, 3], 6)]);
+}
+
+/// The instructions of a listing from where each branch back goes to the branch: the loops,
+/// the innermost first where one is in another.
+fn loops(lines: &[String]) -> Vec<&[String]> {
+    let mut loops: Vec<&[String]> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(n, line)| {
+            let target = line.rsplit_once("0x").filter(|_| line.starts_with('b') && !line.starts_with("bl "))?.1;
+            let target = usize::from_str_radix(target, 16).ok()? / 4;
+            (target <= n).then(|| &lines[target..=n])
+        })
+        .collect();
+    loops.sort_by_key(|body| body.len());
+    loops
+}
+
+fn has(body: &[String], name: &str) -> bool {
+    body.iter().any(|line| line.split(' ').next() == Some(name))
+}
+
+#[test]
+fn what_stays_the_same_in_a_loop_is_made_once_before_it() {
+    let m = module(
+        "@data = global [4 x i64] [i64 3, i64 5, i64 7, i64 11], align 8
+@table = global [4 x i64] [i64 100, i64 200, i64 300, i64 400], align 8
+define i64 @f(i64 %n, i64 %k) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %u, %loop ]
+  %a = and i64 %i, 3
+  %q = getelementptr [4 x i64], ptr @data, i64 0, i64 %a
+  %x = load i64, ptr %q, align 8
+  %m = mul i64 %k, 12345678901
+  %y = xor i64 %x, 81985529216486895
+  %g = getelementptr [4 x i64], ptr @table, i64 0, i64 %a
+  %w = load i64, ptr %g, align 8
+  %z = add i64 %y, %w
+  %v = add i64 %z, %m
+  %c = icmp ugt i64 %v, 2147483648
+  %e = zext i1 %c to i64
+  %s = add i64 %v, %e
+  %u = add i64 %t, %s
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %u
+}
+define i64 @s(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi double [ 1.0, %entry ], [ %u, %loop ]
+  %p = fmul double %t, 1.5
+  %u = fadd double %p, 0.3
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  %b = bitcast double %u to i64
+  ret i64 %b
+}
+",
+    );
+    let f = |n: u64, k: u64| {
+        (0..n).fold(0u64, |t, i| {
+            let at = (i & 3) as usize;
+            let v = ([3u64, 5, 7, 11][at] ^ 0x0123_4567_89ab_cdef)
+                .wrapping_add([100, 200, 300, 400][at])
+                .wrapping_add(k.wrapping_mul(12_345_678_901));
+            t.wrapping_add(v).wrapping_add(u64::from(v > 0x8000_0000))
+        })
+    };
+    check(&m, "f", &[(&[1, 2], f(1, 2)), (&[9, 0x1234_5678_9abc], f(9, 0x1234_5678_9abc)), (&[6, u64::MAX], f(6, u64::MAX))]);
+    let s = |n: u64| (0..n).fold(1.0f64, |t, _| t * 1.5 + 0.3).to_bits();
+    check(&m, "s", &[(&[1], s(1)), (&[12], s(12))]);
+    // The numbers, the address of the table and the product are made before the loop: in it are
+    // the loads and the sums.
+    let lines = listing(&m, "f");
+    let body = loops(&lines)[0];
+    assert!(has(body, "ldx") && has(body, "add"), "{body:#?}");
+    for made in ["lis", "ori", "oris", "mulld", "addis"] {
+        assert!(!has(body, made) && has(&lines, made), "`{made}` in the loop, or nowhere\n{lines:#?}");
+    }
+    // A double is made through the frame: the loop multiplies and adds, and reads nothing.
+    let lines = listing(&m, "s");
+    let body = loops(&lines)[0];
+    assert!(has(body, "fmul") && !has(body, "lfd") && !has(body, "std") && has(&lines, "lfd"), "{lines:#?}");
+}
+
+#[test]
+fn a_loop_come_to_from_two_blocks_and_one_in_another() {
+    // The header of the outer loop is come to from two blocks, so what is made before it has a
+    // block of its own; the numbers a phi chooses between are each made once, and the phi still
+    // changes on every pass.
+    let m = module(
+        "define i64 @g(i64 %n, i64 %c) {
+entry:
+  %z = icmp eq i64 %c, 0
+  br i1 %z, label %outer, label %other
+other:
+  br label %outer
+outer:
+  %o = phi i64 [ 0, %entry ], [ 0, %other ], [ %o2, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ 7, %other ], [ %acc3, %latch ]
+  br label %inner
+inner:
+  %i = phi i64 [ 0, %outer ], [ %j, %join ]
+  %t = phi i64 [ %acc, %outer ], [ %u, %join ]
+  %odd = and i64 %i, 1
+  %is = icmp eq i64 %odd, 0
+  br i1 %is, label %even, label %join
+even:
+  br label %join
+join:
+  %pick = phi i64 [ 4886718345, %even ], [ 78187493530, %inner ]
+  %e = add i64 %t, %pick
+  %u = xor i64 %e, 1311768467463790320
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, 5
+  br i1 %more, label %inner, label %latch
+latch:
+  %acc3 = add i64 %u, %o
+  %o2 = add i64 %o, 1
+  %again = icmp ult i64 %o2, %n
+  br i1 %again, label %outer, label %done
+done:
+  ret i64 %acc3
+}
+",
+    );
+    let g = |n: u64, c: u64| {
+        let mut acc: u64 = if c == 0 { 0 } else { 7 };
+        let mut o = 0u64;
+        loop {
+            for i in 0..5u64 {
+                let pick: u64 = if i & 1 == 0 { 4_886_718_345 } else { 78_187_493_530 };
+                acc = acc.wrapping_add(pick) ^ 0x1234_5678_9abc_def0;
+            }
+            acc = acc.wrapping_add(o);
+            o += 1;
+            if o >= n {
+                return acc;
+            }
+        }
+    };
+    check(&m, "g", &[(&[1, 0], g(1, 0)), (&[1, 1], g(1, 1)), (&[4, 0], g(4, 0)), (&[7, 9], g(7, 9))]);
+    let lines = listing(&m, "g");
+    let found = loops(&lines);
+    assert_eq!(found.len(), 2, "{lines:#?}");
+    for body in found {
+        assert!(has(body, "xor") && !has(body, "lis") && !has(body, "sldi"), "{lines:#?}");
+    }
+}
+
+#[test]
+fn what_a_loop_reads_from_memory_stays_in_it() {
+    // The address is the same on every pass, and is nothing a load may read where the loop
+    // does not come to the load: the load stays where it is.
+    let m = module(
+        "@cell = global i64 41, align 8
+define i64 @h(i64 %n, i64 %none) {
+entry:
+  %no = icmp ne i64 %none, 0
+  %p = select i1 %no, ptr null, ptr @cell
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %next ]
+  %t = phi i64 [ 0, %entry ], [ %u, %next ]
+  br i1 %no, label %next, label %read
+read:
+  %x = load i64, ptr %p, align 8
+  %d = udiv i64 1000, %x
+  br label %next
+next:
+  %v = phi i64 [ 1, %loop ], [ %d, %read ]
+  %u = add i64 %t, %v
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %u
+}
+",
+    );
+    check(&m, "h", &[(&[5, 1], 5), (&[5, 0], 5 * (1000 / 41)), (&[1, 0], 1000 / 41)]);
+    let lines = listing(&m, "h");
+    let body = loops(&lines)[0];
+    assert!(has(body, "ld") && has(body, "divdu"), "{lines:#?}");
+}
+
+#[test]
+fn an_address_made_far_from_a_loop_is_made_again_before_it() {
+    // More values live through the loop than there are registers, and the address of the array
+    // lives longest of all: it would be made on every pass where the loop reads it.
+    let mut body = String::from("@vals = global [30 x i64] [");
+    body += &(1..=30).map(|n| format!("i64 {}", n * 1000)).collect::<Vec<_>>().join(", ");
+    body += "], align 8\ndefine i64 @w(i64 %n) {\nentry:\n  %a = alloca [8 x i64], align 8\n";
+    for k in 0..8 {
+        body += &format!("  %s{k} = getelementptr [8 x i64], ptr %a, i64 0, i64 {k}\n  store i64 {}, ptr %s{k}, align 8\n", 3 * k + 1);
+    }
+    for k in 0..30 {
+        body += &format!("  %p{k} = getelementptr [30 x i64], ptr @vals, i64 0, i64 {k}\n  %v{k} = load i64, ptr %p{k}, align 8\n");
+    }
+    body += "  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = phi i64 [ 0, %entry ], [ %u, %loop ]
+  %k = and i64 %i, 7
+  %q = getelementptr [8 x i64], ptr %a, i64 0, i64 %k
+  %x = load i64, ptr %q, align 8
+  %u = add i64 %t, %x
+  %j = add i64 %i, 1
+  %more = icmp ult i64 %j, %n
+  br i1 %more, label %loop, label %done
+done:
+  %r0 = add i64 %u, 0
+";
+    for k in 0..30 {
+        body += &format!("  %r{} = add i64 %r{k}, %v{k}\n", k + 1);
+    }
+    body += "  %k2 = and i64 %n, 7
+  %q2 = getelementptr [8 x i64], ptr %a, i64 0, i64 %k2
+  %x2 = load i64, ptr %q2, align 8
+  %r = add i64 %r30, %x2
+  ret i64 %r
+}
+";
+    let m = module(&body);
+    let w = |n: u64| (0..n).map(|i| 3 * (i & 7) + 1).sum::<u64>() + (1..=30).map(|n| n * 1000).sum::<u64>() + 3 * (n & 7) + 1;
+    check(&m, "w", &[(&[1], w(1)), (&[13], w(13)), (&[200], w(200))]);
+    let lines = listing(&m, "w");
+    let body = loops(&lines)[0];
+    let address = |line: &String| line.starts_with("addi ") && line.contains(", 1, ");
+    assert!(has(body, "ldx") && !body.iter().any(address) && lines.iter().any(address), "{lines:#?}");
+}
+
+/// Calls each function of a module with each row of arguments, and checks what each gives
+/// against what `expected` says of the function's place in `names` and the row.
+fn check_all(m: &str, names: &[String], rows: &[Vec<u64>], expected: impl Fn(usize, &[u64]) -> u64) {
+    let calls: Vec<(&str, &[u64])> = names.iter().flat_map(|name| rows.iter().map(move |row| (name.as_str(), row.as_slice()))).collect();
+    // One program writes out no more results than a number of an instruction counts.
+    let results: Vec<u64> = calls.chunks(2000).flat_map(|calls| call(&[m], calls)).collect();
+    for ((n, (name, row)), result) in calls.iter().enumerate().zip(results) {
+        let wanted = expected(n / rows.len(), row);
+        assert_eq!(result, wanted, "{name}{row:x?} gave {result:#x}, not {wanted:#x}\n{}", assembly(&[m]));
+    }
+}
+
+const PREDICATES: [&str; 14] = ["oeq", "ogt", "oge", "olt", "ole", "one", "ord", "ueq", "ugt", "uge", "ult", "ule", "une", "uno"];
+
+fn predicate(name: &str, x: f64, y: f64) -> bool {
+    let unordered = x.is_nan() || y.is_nan();
+    match name {
+        "oeq" => x == y,
+        "ogt" => x > y,
+        "oge" => x >= y,
+        "olt" => x < y,
+        "ole" => x <= y,
+        "one" => !unordered && x != y,
+        "ord" => !unordered,
+        "ueq" => unordered || x == y,
+        "ugt" => unordered || x > y,
+        "uge" => unordered || x >= y,
+        "ult" => unordered || x < y,
+        "ule" => unordered || x <= y,
+        "une" => unordered || x != y,
+        _ => unordered,
+    }
+}
+
+#[test]
+fn a_comparison_of_fractions_is_tested_where_it_is_made() {
+    let mut body = String::new();
+    let mut names = Vec::new();
+    for p in PREDICATES {
+        let _ = write!(
+            body,
+            "define i64 @br_{p}(i64 %a, i64 %b) {{
+entry:
+  %x = bitcast i64 %a to double
+  %y = bitcast i64 %b to double
+  %c = fcmp {p} double %x, %y
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}}
+define i64 @pick_{p}(i64 %a, i64 %b) {{
+  %x = bitcast i64 %a to double
+  %y = bitcast i64 %b to double
+  %c = fcmp {p} double %x, %y
+  %r = select i1 %c, i64 1, i64 0
+  ret i64 %r
+}}
+define i64 @single_{p}(i32 %a, i32 %b) {{
+  %x = bitcast i32 %a to float
+  %y = bitcast i32 %b to float
+  %c = fcmp {p} float %x, %y
+  %z = zext i1 %c to i64
+  ret i64 %z
+}}
+"
+        );
+        names.extend([format!("br_{p}"), format!("pick_{p}")]);
+    }
+    let m = module(&body);
+    let values = [1.0, 2.0, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::from_bits(0x7ff0_0000_0000_0001)];
+    let rows: Vec<Vec<u64>> = values.iter().flat_map(|x| values.iter().map(move |y| vec![x.to_bits(), y.to_bits()])).collect();
+    check_all(&m, &names, &rows, |n, row| u64::from(predicate(PREDICATES[n / 2], f64::from_bits(row[0]), f64::from_bits(row[1]))));
+    // The singles, with what is above their 32 bits not theirs.
+    let names: Vec<String> = PREDICATES.iter().map(|p| format!("single_{p}")).collect();
+    let singles = [1.0f32, -1.0, 0.0, -0.0, f32::INFINITY, f32::NAN, f32::from_bits(0xff80_0001)];
+    let rows: Vec<Vec<u64>> = singles
+        .iter()
+        .flat_map(|x| singles.iter().map(move |y| vec![0xdead_beef_0000_0000 | u64::from(x.to_bits()), u64::from(y.to_bits())]))
+        .collect();
+    check_all(&m, &names, &rows, |n, row| {
+        u64::from(predicate(PREDICATES[n], f64::from(f32::from_bits(row[0] as u32)), f64::from(f32::from_bits(row[1] as u32))))
+    });
+
+    // One comparison and one branch, with no number made of the comparison in between.
+    let text = assembly(&[&module(
+        "define double @f(double %x, double %y) {
+  %c = fcmp ogt double %x, %y
+  %r = select i1 %c, double %x, double %y
+  ret double %r
+}
+define i64 @g(double %x, double %y) {
+entry:
+  %c = fcmp ule double %x, %y
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+",
+    )]);
+    assert_eq!(text.matches("fcmpu").count(), 2, "{text}");
+    assert!(!text.contains("cmpdi") && text.matches("li\t").count() == 2, "{text}");
+}
+
+#[test]
+fn a_nan_asked_of_its_bits_is_asked_of_the_unit() {
+    let m = module(
+        "declare float @llvm.fabs.f32(float)
+declare double @llvm.fabs.f64(double)
+define i64 @number(i32 %a) {
+entry:
+  %x = bitcast i32 %a to float
+  %f = call float @llvm.fabs.f32(float %x)
+  %b = bitcast float %f to i32
+  %c = icmp ult i32 %b, 2139095041
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @nan(i32 %a) {
+  %x = bitcast i32 %a to float
+  %f = call float @llvm.fabs.f32(float %x)
+  %b = bitcast float %f to i32
+  %c = icmp ugt i32 %b, 2139095040
+  %r = select i1 %c, i64 1, i64 0
+  ret i64 %r
+}
+define i64 @signed(i32 %a) {
+  %x = bitcast i32 %a to float
+  %f = call float @llvm.fabs.f32(float %x)
+  %b = bitcast float %f to i32
+  %c = icmp sge i32 %b, 2139095041
+  %z = zext i1 %c to i64
+  ret i64 %z
+}
+define i64 @masked(i32 %a) {
+entry:
+  %m = and i32 %a, 2147483647
+  %c = icmp ule i32 %m, 2139095040
+  %x = bitcast i32 %a to float
+  %y = fadd float %x, %x
+  %b = bitcast float %y to i32
+  %d = and i32 %b, 2147483647
+  %e = icmp ule i32 %d, 2139095040
+  %g = and i1 %c, %e
+  br i1 %g, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @double(i64 %a) {
+entry:
+  %x = bitcast i64 %a to double
+  %f = call double @llvm.fabs.f64(double %x)
+  %b = bitcast double %f to i64
+  %c = icmp ugt i64 %b, 9218868437227405312
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @finite(i32 %a) {
+entry:
+  %x = bitcast i32 %a to float
+  %f = call float @llvm.fabs.f32(float %x)
+  %b = bitcast float %f to i32
+  %c = icmp ult i32 %b, 2139095040
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @both(i32 %a) {
+  %x = bitcast i32 %a to float
+  %f = call float @llvm.fabs.f32(float %x)
+  %b = bitcast float %f to i32
+  %c = icmp ugt i32 %b, 2139095040
+  %r = select i1 %c, i32 2143289344, i32 %b
+  %z = zext i32 %r to i64
+  ret i64 %z
+}
+",
+    );
+    let singles: [u32; 14] = [
+        0,
+        0x8000_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7f80_0001,
+        0xff80_0001,
+        0x7fc0_0000,
+        0xffc0_0000,
+        0x7fff_ffff,
+        0xffff_ffff,
+        0x0000_0001,
+    ];
+    let names: Vec<String> = ["number", "nan", "signed", "masked", "finite", "both"].map(str::to_owned).to_vec();
+    // What is above the 32 bits of an argument is not the argument's.
+    let rows: Vec<Vec<u64>> =
+        singles.iter().flat_map(|&bits| [vec![u64::from(bits)], vec![0xffff_ffff_0000_0000 | u64::from(bits)]]).collect();
+    check_all(&m, &names, &rows, |n, row| {
+        let bits = row[0] as u32;
+        let nan = f32::from_bits(bits).is_nan();
+        match n {
+            0 | 3 => u64::from(!nan),
+            1 | 2 => u64::from(nan),
+            4 => u64::from(f32::from_bits(bits).is_finite()),
+            _ if nan => 0x7fc0_0000,
+            _ => u64::from(bits & 0x7fff_ffff),
+        }
+    });
+    let doubles = [
+        0u64,
+        1 << 63,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff0_0000_0000_0001,
+        0xfff8_0000_0000_0000,
+        u64::MAX,
+        0x3ff0_0000_0000_0000,
+    ];
+    let rows: Vec<Vec<u64>> = doubles.iter().map(|&bits| vec![bits]).collect();
+    check_all(&m, &["double".to_owned()], &rows, |_, row| u64::from(f64::from_bits(row[0]).is_nan()));
+
+    // The unit is asked of the register itself: nothing crosses to the integers for it.
+    let text = assembly(&[&module(
+        "declare float @llvm.fabs.f32(float)
+define i64 @f(float %x) {
+entry:
+  %f = call float @llvm.fabs.f32(float %x)
+  %b = bitcast float %f to i32
+  %c = icmp ult i32 %b, 2139095041
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+",
+    )]);
+    assert!(text.contains("fcmpu\t0,1,1") && (text.contains("bun") || text.contains("bnu")), "{text}");
+    assert!(!text.contains("fabs") && !text.contains("stfs") && !text.contains("cmpl"), "{text}");
+}
+
+#[test]
+fn flags_that_only_branches_read_are_branches() {
+    let m = module(
+        "define i64 @either(i64 %a, i64 %b) {
+entry:
+  %x = icmp eq i64 %a, 0
+  %y = icmp eq i64 %b, 0
+  %c = or i1 %x, %y
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @both(i64 %a, i64 %b) {
+entry:
+  %x = icmp slt i64 %a, %b
+  %y = icmp ne i64 %b, 5
+  %c = and i1 %x, %y
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @neither(i64 %a, i64 %b) {
+entry:
+  %x = icmp ult i64 %a, %b
+  %y = icmp sgt i64 %a, -3
+  %o = or i1 %x, %y
+  %c = xor i1 %o, true
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @nested(i64 %a, i64 %b) {
+entry:
+  %x = icmp eq i64 %a, 0
+  %y = icmp eq i64 %b, 0
+  %o = or i1 %x, %y
+  %z = icmp ugt i64 %a, %b
+  %c = and i1 %o, %z
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @pairs(i64 %a, i64 %b) {
+entry:
+  %x = icmp eq i64 %a, 0
+  %y = icmp slt i64 %b, 0
+  %p = and i1 %x, %y
+  %z = icmp ugt i64 %a, %b
+  %w = icmp ne i64 %b, 7
+  %q = and i1 %z, %w
+  %c = or i1 %p, %q
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @kept(i64 %a, i64 %b) {
+entry:
+  %x = icmp eq i64 %a, 0
+  %y = icmp slt i64 %b, 0
+  %c = or i1 %x, %y
+  %n = xor i1 %x, true
+  %k = zext i1 %n to i64
+  br i1 %c, label %yes, label %no
+yes:
+  %r = add i64 %k, 10
+  ret i64 %r
+no:
+  %s = select i1 %n, i64 %a, i64 %b
+  ret i64 %s
+}
+define i64 @made(i64 %a, i64 %b) {
+  %x = icmp eq i64 %a, 0
+  %y = icmp slt i64 %b, 0
+  %o = or i1 %x, %y
+  %n = icmp eq i1 %o, false
+  %m = and i1 %o, true
+  %zn = zext i1 %n to i64
+  %zm = zext i1 %m to i64
+  %zx = zext i1 %x to i64
+  %m2 = shl i64 %zm, 1
+  %x4 = shl i64 %zx, 2
+  %r0 = or i64 %zn, %m2
+  %r = or i64 %r0, %x4
+  ret i64 %r
+}
+define i64 @logical(i64 %a, i64 %b) {
+entry:
+  %x = icmp eq i64 %a, 0
+  %y = icmp slt i64 %b, 0
+  %z = icmp ugt i64 %a, %b
+  %p = select i1 %x, i1 %y, i1 false
+  %c = select i1 %p, i1 true, i1 %z
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  %k = zext i1 %p to i64
+  ret i64 %k
+}
+define i64 @chosen(i64 %a, i64 %b) {
+  %x = icmp eq i64 %a, 0
+  %y = icmp slt i64 %b, 0
+  %z = icmp ugt i64 %a, %b
+  %p = and i1 %x, %y
+  %c = or i1 %p, %z
+  %r = select i1 %c, i64 %a, i64 77
+  %d = xor i1 %c, true
+  %s = select i1 %d, i64 -5, i64 %r
+  ret i64 %s
+}
+",
+    );
+    let values = [0u64, 1, 5, 7, u64::MAX, (-3i64) as u64, (-4i64) as u64, 1 << 63, i64::MAX as u64];
+    let rows: Vec<Vec<u64>> = values.iter().flat_map(|&a| values.iter().map(move |&b| vec![a, b])).collect();
+    let names: Vec<String> =
+        ["either", "both", "neither", "nested", "pairs", "made", "chosen", "logical", "kept"].map(str::to_owned).to_vec();
+    check_all(&m, &names, &rows, |n, row| {
+        let (a, b) = (row[0], row[1]);
+        let (sa, sb) = (a as i64, b as i64);
+        match n {
+            0 => u64::from(a == 0 || b == 0),
+            1 => u64::from(sa < sb && b != 5),
+            2 => u64::from(!(a < b || sa > -3)),
+            3 => u64::from((a == 0 || b == 0) && a > b),
+            4 => u64::from((a == 0 && sb < 0) || (a > b && b != 7)),
+            5 => u64::from(!(a == 0 || sb < 0)) | u64::from(a == 0 || sb < 0) << 1 | u64::from(a == 0) << 2,
+            6 if (a == 0 && sb < 0) || a > b => a,
+            6 => (-5i64) as u64,
+            7 => u64::from((a == 0 && sb < 0) || a > b),
+            _ if a == 0 || sb < 0 => u64::from(a != 0) + 10,
+            _ => a,
+        }
+    });
+    // Two comparisons and two branches: no number is made of either, and none of the two.
+    let text = assembly(&[&module(
+        "define i64 @f(i64 %a, i64 %b) {
+entry:
+  %x = icmp eq i64 %a, 0
+  %y = icmp eq i64 %b, 0
+  %c = or i1 %x, %y
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+",
+    )]);
+    assert_eq!(text.matches("cmpdi").count(), 2, "{text}");
+    assert!(!text.contains("or\t") && !text.contains("clrldi") && !text.contains(".LU"), "{text}");
+    // Either of two pairs is four comparisons and four branches, and a choice between two
+    // numbers is one of them and then the other where the comparison says so.
+    let text = assembly(&[&module(
+        "define i64 @f(i64 %a, i64 %b) {
+entry:
+  %x = icmp eq i64 %a, 0
+  %y = icmp slt i64 %b, 0
+  %z = icmp ugt i64 %a, %b
+  %w = icmp eq i64 %b, 7
+  %p = select i1 %x, i1 %y, i1 false
+  %q = and i1 %z, %w
+  %c = select i1 %p, i1 true, i1 %q
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @g(i64 %a) {
+  %x = icmp sgt i64 %a, 9
+  %r = select i1 %x, i64 3, i64 4
+  ret i64 %r
+}
+",
+    )]);
+    let count = |name: &str| {
+        let body = &text[text.find(&format!(".L{name}$0:")).expect("the function")..];
+        body[..body.find("\tblr").expect("its end")].lines().filter(|line| line.starts_with('\t')).count()
+    };
+    // The fifth of the second is the copy to the register of the result.
+    assert_eq!((count("f"), count("g")), (9, 5), "{text}");
+    // A comparison of fractions for greater or equal is one comparison read twice.
+    let text = assembly(&[&module(
+        "define i64 @f(double %x, double %y) {
+entry:
+  %c = fcmp oge double %x, %y
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+",
+    )]);
+    assert_eq!(text.matches("fcmpu").count(), 1, "{text}");
+}
+
+#[test]
+fn words_are_compared_as_words_and_numbers_of_two_halves_in_two_instructions() {
+    let mut body = String::from(
+        "define i64 @loaded(ptr %p, i32 %b) {
+  %a = load i32, ptr %p, align 4
+  %c = icmp eq i32 %a, %b
+  %d = icmp ult i32 %a, %b
+  %e = icmp slt i32 %a, %b
+  %x = zext i1 %c to i64
+  %y = zext i1 %d to i64
+  %z = zext i1 %e to i64
+  %y2 = shl i64 %y, 1
+  %z2 = shl i64 %z, 2
+  %r0 = or i64 %x, %y2
+  %r = or i64 %r0, %z2
+  ret i64 %r
+}
+define i64 @at(i64 %a, i32 %b) {
+  %slot = alloca i32, align 4
+  %t = trunc i64 %a to i32
+  store i32 %t, ptr %slot, align 4
+  %r = call i64 @loaded(ptr %slot, i32 %b)
+  ret i64 %r
+}
+",
+    );
+    let conds = ["eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"];
+    let numbers: [i64; 6] = [70000, -70000, 0x7f80_0001, 65536, -32769, 0x1234_8000];
+    let mut names = Vec::new();
+    for cond in conds {
+        for (n, number) in numbers.iter().enumerate() {
+            let _ = write!(
+                body,
+                "define i64 @whole_{cond}_{n}(i64 %a) {{
+entry:
+  %c = icmp {cond} i64 %a, {number}
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}}
+define i64 @word_{cond}_{n}(i32 %a) {{
+  %c = icmp {cond} i32 %a, {number}
+  %r = select i1 %c, i64 1, i64 0
+  ret i64 %r
+}}
+define i64 @sign_{cond}_{n}(i32 %a) {{
+  %w = sext i32 %a to i64
+  %c = icmp {cond} i64 %w, {number}
+  %r = select i1 %c, i64 1, i64 0
+  ret i64 %r
+}}
+define i64 @wide_{cond}_{n}(i32 %a) {{
+  %w = zext i32 %a to i64
+  %c = icmp {cond} i64 %w, {}
+  %r = select i1 %c, i64 1, i64 0
+  ret i64 %r
+}}
+",
+                number & 0xffff_ffff
+            );
+            names.extend([format!("whole_{cond}_{n}"), format!("word_{cond}_{n}"), format!("sign_{cond}_{n}"), format!("wide_{cond}_{n}")]);
+        }
+    }
+    let m = module(&body);
+    let holds = |cond: &str, a: i64, b: i64| match cond {
+        "eq" => a == b,
+        "ne" => a != b,
+        "ult" => (a as u64) < b as u64,
+        "ule" => a as u64 <= b as u64,
+        "ugt" => a as u64 > b as u64,
+        "uge" => a as u64 >= b as u64,
+        "slt" => a < b,
+        "sle" => a <= b,
+        "sgt" => a > b,
+        _ => a >= b,
+    };
+    // Round each number, the ends of the 32-bit and the 64-bit ranges, and the same low words
+    // under other high ones.
+    let mut values: Vec<u64> = vec![0, 1, u64::MAX, 1 << 63, i64::MAX as u64, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000];
+    for number in numbers {
+        for near in [-1, 0, 1] {
+            let value = (number + near) as u64;
+            values.extend([value, value & 0xffff_ffff, value ^ 0x1_0000_0000, value.wrapping_add(1 << 48)]);
+        }
+    }
+    let rows: Vec<Vec<u64>> = values.iter().map(|&a| vec![a]).collect();
+    check_all(&m, &names, &rows, |n, row| {
+        let (cond, number) = (conds[n / 4 / numbers.len()], numbers[n / 4 % numbers.len()]);
+        let a = row[0];
+        u64::from(match n % 4 {
+            0 => holds(cond, a as i64, number),
+            // An `icmp` of 32 bits is of the low words, as unsigned numbers or as signed ones.
+            1 => {
+                let (x, y) = (a as u32, number as u32);
+                if cond.starts_with('s') {
+                    holds(cond, i64::from(x as i32), i64::from(y as i32))
+                } else {
+                    holds(cond, i64::from(x), i64::from(y))
+                }
+            }
+            2 => holds(cond, i64::from(a as u32 as i32), number),
+            _ => holds(cond, i64::from(a as u32), number & 0xffff_ffff),
+        })
+    });
+    let words = [0u64, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 5];
+    let rows: Vec<Vec<u64>> = words
+        .iter()
+        .flat_map(|&a| words.iter().flat_map(move |&b| [vec![a, b], vec![a | 0xabcd_0000_0000_0000, b | 0x1_0000_0000]]))
+        .collect();
+    check_all(&m, &["at".to_owned()], &rows, |_, row| {
+        let (a, b) = (row[0] as u32, row[1] as u32);
+        u64::from(a == b) | u64::from(a < b) << 1 | u64::from((a as i32) < (b as i32)) << 2
+    });
+
+    // The loaded word and the argument's are compared as they are, and a number of two halves
+    // is one subtraction and one comparison.
+    let text = assembly(&[&module(
+        "define i64 @f(ptr %p, i32 %b) {
+entry:
+  %a = load i32, ptr %p, align 4
+  %c = icmp ult i32 %a, %b
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+define i64 @g(i64 %a) {
+entry:
+  %c = icmp eq i64 %a, 2139095041
+  br i1 %c, label %yes, label %no
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+",
+    )]);
+    assert!(text.contains("cmplw\t") && !text.contains("clrldi"), "{text}");
+    assert!(text.contains("addis\t0,3,-32640\n\tcmpdi\t0,1") && !text.contains("ori"), "{text}");
+}
+
+#[test]
+fn shifts_and_masks_that_are_one_instruction() {
+    let m = module(
+        "define i64 @word(i64 %a) {
+  %l = shl i64 %a, 32
+  %r = ashr i64 %l, 32
+  ret i64 %r
+}
+define i64 @next(i64 %a) {
+  %l = shl i64 %a, 32
+  %n = add i64 %l, 4294967296
+  %r = ashr i64 %n, 32
+  ret i64 %r
+}
+define i64 @before(i64 %a) {
+  %l = shl i64 %a, 32
+  %n = add i64 %l, -12884901888
+  %r = lshr i64 %n, 32
+  ret i64 %r
+}
+define i64 @half(i64 %a) {
+  %l = shl i64 %a, 48
+  %r = ashr i64 %l, 48
+  ret i64 %r
+}
+define i64 @byte(i64 %a) {
+  %l = shl i64 %a, 56
+  %r = lshr i64 %l, 56
+  ret i64 %r
+}
+define i64 @odd(i64 %a) {
+  %l = shl i64 %a, 13
+  %r = ashr i64 %l, 13
+  ret i64 %r
+}
+define i64 @index(i64 %a) {
+  %l = shl i64 %a, 3
+  %r = and i64 %l, 4294967288
+  ret i64 %r
+}
+define i64 @field(i64 %a) {
+  %l = shl i64 %a, 4
+  %r = and i64 %l, 4080
+  ret i64 %r
+}
+define i64 @wide(i64 %a) {
+  %l = shl i64 %a, 40
+  %r = and i64 %l, 280375465082880
+  ret i64 %r
+}
+define i64 @low(i64 %a) {
+  %l = lshr i64 %a, 5
+  %r = and i64 %l, 255
+  ret i64 %r
+}
+define i64 @run(i64 %a) {
+  %l = lshr i64 %a, 3
+  %r = and i64 %l, 8184
+  ret i64 %r
+}
+define i64 @high(i64 %a) {
+  %l = lshr i64 %a, 40
+  %r = and i64 %l, 240
+  ret i64 %r
+}
+define i64 @cut(i64 %a) {
+  %l = and i64 %a, 65535
+  %r = lshr i64 %l, 3
+  ret i64 %r
+}
+define i64 @scaled(i32 %a) {
+  %w = zext i32 %a to i64
+  %r = shl i64 %w, 2
+  ret i64 %r
+}
+define i64 @lost(i64 %a) {
+  %l = and i64 %a, 72057594037927935
+  %r = shl i64 %l, 12
+  ret i64 %r
+}
+",
+    );
+    let names: Vec<String> =
+        ["word", "next", "before", "half", "byte", "odd", "index", "field", "wide", "low", "run", "high", "cut", "scaled", "lost"]
+            .map(str::to_owned)
+            .to_vec();
+    let values = [
+        0u64,
+        1,
+        u64::MAX,
+        1 << 63,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x0123_4567_89ab_cdef,
+        0xfedc_ba98_7654_3210,
+        0x8000_8000_8080_8080,
+    ];
+    let rows: Vec<Vec<u64>> = values.iter().map(|&a| vec![a]).collect();
+    check_all(&m, &names, &rows, |n, row| {
+        let a = row[0];
+        match n {
+            0 => i64::from(a as i32) as u64,
+            1 => i64::from((a as i32).wrapping_add(1)) as u64,
+            2 => u64::from((a as u32).wrapping_sub(3)),
+            3 => i64::from(a as i16) as u64,
+            4 => a & 0xff,
+            5 => (((a << 13) as i64) >> 13) as u64,
+            6 => (a << 3) & 0xffff_fff8,
+            7 => (a << 4) & 0xff0,
+            8 => (a << 40) & 0xff00_0000_0000,
+            9 => (a >> 5) & 0xff,
+            10 => (a >> 3) & 0x1ff8,
+            11 => (a >> 40) & 0xf0,
+            12 => (a & 0xffff) >> 3,
+            13 => (a & 0xffff_ffff) << 2,
+            _ => (a & 0x00ff_ffff_ffff_ffff) << 12,
+        }
+    });
+    // One instruction each, but for the one that adds, which is two, and the ones that have
+    // none.
+    let text = assembly(&[&m]);
+    let of = |name: &str| {
+        let from = text.find(&format!(".L.{name}:")).expect("the function is there");
+        let body = &text[from..];
+        body[..body.find("\tblr").expect("it returns")].lines().filter(|line| line.starts_with('\t')).count()
+    };
+    for name in ["word", "half", "byte", "index", "field", "wide", "low", "run", "cut", "scaled"] {
+        assert_eq!(of(name), 1, "{name}\n{text}");
+    }
+    assert_eq!(of("next"), 2, "{text}");
+    assert_eq!(of("before"), 2, "{text}");
+}
+
+#[test]
+fn a_word_loaded_for_its_sign_is_loaded_with_it() {
+    let m = module(
+        "@words = global [4 x i32] [i32 -2, i32 2147483647, i32 -2147483648, i32 7], align 4
+@halves = global [4 x i16] [i16 -2, i16 32767, i16 -32768, i16 7], align 2
+@packed = global [8 x i8] c\"\\01\\FF\\FF\\FF\\FB\\02\\FF\\FA\", align 1
+define i64 @word(i64 %i) {
+  %p = getelementptr inbounds [4 x i32], ptr @words, i64 0, i64 %i
+  %v = load i32, ptr %p, align 4
+  %r = sext i32 %v to i64
+  ret i64 %r
+}
+define i64 @half(i64 %i) {
+  %p = getelementptr inbounds [4 x i16], ptr @halves, i64 0, i64 %i
+  %v = load i16, ptr %p, align 2
+  %r = sext i16 %v to i64
+  ret i64 %r
+}
+define i64 @unaligned(ptr %base) {
+  %p = getelementptr inbounds i8, ptr %base, i64 1
+  %v = load i32, ptr %p, align 1
+  %q = getelementptr inbounds i8, ptr %base, i64 6
+  %h = load i16, ptr %q, align 1
+  %a = sext i32 %v to i64
+  %b = sext i16 %h to i64
+  %r = mul i64 %a, %b
+  ret i64 %r
+}
+define i64 @odd() {
+  %r = call i64 @unaligned(ptr @packed)
+  ret i64 %r
+}
+define i64 @slot(i64 %a) {
+  %s = alloca [3 x i32], align 4
+  %p = getelementptr inbounds [3 x i32], ptr %s, i64 0, i64 1
+  store i64 %a, ptr %s, align 4
+  %v = load i32, ptr %p, align 4
+  %r = sext i32 %v to i64
+  ret i64 %r
+}
+define i64 @twice(ptr %p) {
+  %v = load i32, ptr %p, align 4
+  %s = sext i32 %v to i64
+  %z = zext i32 %v to i64
+  %r = add i64 %s, %z
+  ret i64 %r
+}
+define i64 @through() {
+  %r = call i64 @twice(ptr @words)
+  ret i64 %r
+}
+",
+    );
+    check(&m, "word", &[(&[0], (-2i64) as u64), (&[1], 0x7fff_ffff), (&[2], (-0x8000_0000i64) as u64), (&[3], 7)]);
+    check(&m, "half", &[(&[0], (-2i64) as u64), (&[1], 0x7fff), (&[2], (-0x8000i64) as u64), (&[3], 7)]);
+    check(&m, "odd", &[(&[], 30)]);
+    check(&m, "slot", &[(&[0x1234_5678_8765_4321], 0xffff_ffff_8765_4321), (&[0xffff_ffff_0000_0009], 9)]);
+    check(&m, "through", &[(&[], 0xffff_fffe_u64.wrapping_sub(2))]);
+    let text = assembly(&[&m]);
+    assert!(text.contains("lwa") && text.contains("lha") && text.contains("lwax"), "{text}");
+    assert_eq!(text.matches("extsw").count(), 1, "only where the word is read both ways\n{text}");
+    assert!(!text.contains("extsh"), "{text}");
+}
+
+#[test]
+fn a_number_goes_where_it_is_wanted_and_a_branch_past_a_jump_is_one_branch() {
+    let m = module(
+        "define i64 @f(i64 %a, i64 %b) {
+entry:
+  %c = icmp slt i64 %a, %b
+  br i1 %c, label %hop, label %other
+hop:
+  br label %far
+other:
+  %x = add i64 %a, 1
+  ret i64 %x
+far:
+  ret i64 %b
+}
+define i64 @g(i64 %a) {
+entry:
+  %c = icmp eq i64 %a, 0
+  br i1 %c, label %one, label %two
+one:
+  br label %join
+two:
+  br label %join
+join:
+  %p = phi i64 [ 70000, %one ], [ 5, %two ]
+  %r = add i64 %p, %a
+  ret i64 %r
+}
+",
+    );
+    check(&m, "f", &[(&[1, 2], 2), (&[2, 1], 3), (&[(-1i64) as u64, 0], 0), (&[5, 5], 6)]);
+    check(&m, "g", &[(&[0], 70000), (&[3], 8)]);
+    let text = assembly(&[&m]);
+    let f = &text[text.find(".L.f:").expect("f is there")..text.find(".L.g:").expect("g is there")];
+    assert!(!f.contains("\tb\t"), "{f}");
+    let g = &text[text.find(".L.g:").expect("g is there")..];
+    assert!(!g.contains("\tmr\t"), "{g}");
 }

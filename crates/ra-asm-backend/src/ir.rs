@@ -291,6 +291,8 @@ pub struct Function {
     pub ret_attrs: Attrs,
     pub params: Vec<Param>,
     pub varargs: bool,
+    /// Whether a load or a store of it is `volatile`.
+    pub volatile: bool,
     pub blocks: Vec<Block>,
     /// The names of the locals, by their numbers.
     pub locals: Vec<String>,

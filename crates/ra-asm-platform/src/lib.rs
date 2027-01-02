@@ -82,6 +82,13 @@ pub mod profile {
         }
     }
 
+    /// Counts under `part` a time its device measured for itself, when the times are looked at.
+    pub fn spent(part: Part, time: std::time::Duration) {
+        if on() || crate::meter::on() {
+            NANOS[part as usize].fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
     /// What the run's thread is doing, as the carrier and the devices say when they change
     /// it: a sampler reads it a thousand times a second ([`sample`]).
     static PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -378,6 +385,7 @@ pub mod host;
 pub mod iso;
 pub mod meter;
 pub mod n64;
+pub mod notice;
 pub mod pad;
 pub mod play;
 pub mod png;

@@ -48,6 +48,8 @@ struct Sel<'a> {
     frame: Frame,
     /// The inline assemblies so far: each one's labels are its own.
     assemblies: u32,
+    /// The labels within blocks so far.
+    locals: u32,
     /// The registers that are only ever the address of a place in a slot, and that place: a load
     /// or a store names the place itself.
     places: HashMap<V, (u32, i32)>,
@@ -60,14 +62,82 @@ struct Sel<'a> {
     widened: HashMap<V, (V, bool)>,
     /// The registers that only ever hold the sum of two others that are written once.
     sums: HashMap<V, (V, V)>,
-    /// The registers that only ever hold how two others that are written once compare.
-    compared: HashMap<V, (Cond, V, Rhs)>,
-    /// Those of them that only choices read, which compare for themselves: they are not made.
-    fused: HashSet<V>,
+    /// The registers that only ever hold one or zero by a comparison of others that are written
+    /// once, or by other such registers.
+    flags: HashMap<V, Flag>,
+    /// Those of them that only branches, choices and other flags read, which compare for
+    /// themselves: they are not made.
+    unmade: HashSet<V>,
+    /// The integer registers that only ever hold the bits of a floating-point one that is
+    /// written once, and that one.
+    bits: HashMap<V, V>,
+    /// The floating-point registers that only ever hold another that is written once without
+    /// its sign.
+    absolutes: HashMap<V, V>,
+    /// The registers that only ever hold another that is written once without the highest of
+    /// its low 32 bits, or of all 64: that other, and whether it is of all 64.
+    cleared: HashMap<V, (V, bool)>,
+    /// What is known of the whole of a register that is written once: that it is below two to
+    /// the 32nd, and that it is a 32-bit number with its sign carried up.
+    clean: HashMap<V, (bool, bool)>,
+    /// The registers that only ever hold another that is written once shifted left, and by how
+    /// many bits.
+    shifted: HashMap<V, (V, u32)>,
+    /// The same of a shift right that brings in zeros.
+    unshifted: HashMap<V, (V, u32)>,
+    /// The registers that only ever hold the bits of another that is written once that a mask
+    /// has, and the mask.
+    masks: HashMap<V, (V, u64)>,
+    /// The registers that only ever hold another that is written once with a number added.
+    offsets: HashMap<V, (V, u64)>,
+    /// How many instructions read each register.
+    reads: HashMap<V, u32>,
+    /// The numbers a copy in the block that makes them reads.
+    near: HashSet<V>,
+    /// The registers a halfword or a word is loaded into that are only read to carry its sign
+    /// up into a register that is written once, and that register: the load writes it.
+    signs: HashMap<V, V>,
+    /// The registers such a load writes.
+    loaded: HashSet<V>,
 }
 
+/// What a register that holds one or zero says.
+#[derive(Debug, Clone, Copy)]
+enum Flag {
+    /// How two registers compare.
+    Ints(Cond, V, Rhs),
+    /// That the first is greater than the second, or else equal to it, and neither is a NaN.
+    Floats {
+        gt: bool,
+        a: V,
+        b: V,
+    },
+    /// That neither of two floating-point registers is a NaN.
+    Ordered(V, V),
+    /// The opposite of another, either of two others, both of them, and another as it is.
+    Not(V),
+    Either(V, V),
+    Both(V, V),
+    Same(V),
+}
+
+/// How deep a flag is followed through the flags it is made of.
+const DEPTH: u32 = 12;
+
+/// Where a branch goes: a block, by its place in the layout, or a label within a block.
+#[derive(Debug, Clone)]
+enum To {
+    Block(usize),
+    Local(String),
+}
+
+/// The bits of a single as an integer, and of a double: what the frame's doubleword is written
+/// and read for.
+const BITS_SINGLE: &str = "stfs\t{1},{T}(1)\nlwz\t{0},{T}(1)";
+const BITS_DOUBLE: &str = "stfd\t{1},{T}(1)\nld\t{0},{T}(1)";
+
 /// The one instruction that leaves of a register the bits a mask has, if there is one.
-fn masked(mask: u64) -> Option<String> {
+pub(super) fn masked(mask: u64) -> Option<String> {
     let run = |mask: u64| mask != 0 && (mask >> mask.trailing_zeros()).wrapping_add(1).is_power_of_two();
     if mask == 0 || mask == u64::MAX {
         None
@@ -164,6 +234,76 @@ impl Sel<'_> {
         self.push(plain(lines.join("\n"), regs));
     }
 
+    /// A shift right of what was shifted left by as much, which is the low bits widened: one
+    /// instruction from the register that was shifted, or two where a number whose low bits are
+    /// all zero was added in between, which is that number shifted back added first.
+    fn shifted_back(&mut self, signed: bool, d: V, a: V, count: u64) -> bool {
+        let (from, added) = self.offsets.get(&a).map_or((a, 0), |&(from, added)| (from, added as i64));
+        let Some(&(x, by)) = self.shifted.get(&from) else { return false };
+        let add = added >> by;
+        if u64::from(by) != count || add << by != added || !fits16(add) {
+            return false;
+        }
+        let widen = |from: &str| match (signed, count) {
+            (true, 32) => Some(format!("extsw\t{{0}},{from}")),
+            (true, 48) => Some(format!("extsh\t{{0}},{from}")),
+            (true, 56) => Some(format!("extsb\t{{0}},{from}")),
+            (true, _) => None,
+            (false, _) => Some(format!("clrldi\t{{0}},{from},{count}")),
+        };
+        let text = if add == 0 { widen("{1}") } else { widen("{0}").map(|widen| format!("addi\t{{0}},{{1}},{add}\n{widen}")) };
+        let Some(text) = text else { return false };
+        self.push(plain(text, &[(v(d), Def), (v(x), Use)]));
+        true
+    }
+
+    /// A shift by a number and a mask, one after the other, as the one instruction that turns
+    /// a register round and keeps a run of its bits, with the register it reads: a mask of
+    /// what was shifted, or a shift of what was masked to its low bits.
+    fn rotated(&self, op: Op, a: V, number: u64) -> Option<(String, V)> {
+        let run = |mask: u64| mask != 0 && (mask >> mask.trailing_zeros()).wrapping_add(1).is_power_of_two();
+        let low = |mask: u64| mask & 1 != 0 && mask.wrapping_add(1).is_power_of_two();
+        // The run of a word's bits as the instruction of words numbers them, from the highest.
+        let word =
+            |turn: u32, mask: u64| format!("rlwinm\t{{0}},{{1}},{turn},{},{}", mask.leading_zeros() - 32, 31 - mask.trailing_zeros());
+        match op {
+            Op::And => {
+                if let Some(&(from, by)) = self.shifted.get(&a).filter(|&&(_, by)| by > 0) {
+                    // The bits the shift left zero are zero whatever the mask says.
+                    let mask = number & u64::MAX << by;
+                    if run(mask) && mask.trailing_zeros() == by {
+                        return Some((format!("rldic\t{{0}},{{1}},{by},{}", mask.leading_zeros()), from));
+                    }
+                    if run(mask) && by < 32 && mask <= 0xffff_ffff {
+                        return Some((word(by, mask), from));
+                    }
+                }
+                let &(from, by) = self.unshifted.get(&a).filter(|&&(_, by)| by > 0)?;
+                let mask = number & u64::MAX >> by;
+                if low(mask) {
+                    Some((format!("rldicl\t{{0}},{{1}},{},{}", 64 - by, mask.leading_zeros()), from))
+                } else if run(mask) && 63 - mask.leading_zeros() + by < 32 {
+                    // Every bit kept comes from the low word.
+                    Some((word(32 - by, mask), from))
+                } else {
+                    None
+                }
+            }
+            Op::Lshr | Op::Shl if (1..64).contains(&number) => {
+                let by = number as u32;
+                let &(from, mask) = self.masks.get(&a).filter(|&&(_, mask)| low(mask))?;
+                if op == Op::Lshr {
+                    let kept = mask >> by;
+                    (kept != 0).then(|| (format!("rldicl\t{{0}},{{1}},{},{}", 64 - by, kept.leading_zeros()), from))
+                } else {
+                    let kept = mask << by;
+                    (kept >> by == mask).then(|| (format!("rldic\t{{0}},{{1}},{by},{}", kept.leading_zeros()), from))
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn bin(&mut self, op: Op, d: V, a: V, b: Rhs) {
         // A number in a register is as good as one in the instruction, if there is room there.
         let (a, b) = match b {
@@ -176,14 +316,34 @@ impl Sel<'_> {
             Rhs::V(b) => self.numbers.get(&b).copied(),
             Rhs::Imm(b) => Some(i64::from(b as i32) as u64),
         };
+        if op == Op::And && number == Some(0xffff_ffff) && self.clean.get(&a).is_some_and(|&(zero, _)| zero) {
+            self.copy(a, d);
+            return;
+        }
+        if matches!(op, Op::Lshr | Op::Ashr)
+            && let Some(count) = number
+            && self.shifted_back(op == Op::Ashr, d, a, count)
+        {
+            return;
+        }
+        if let Some((text, from)) = number.and_then(|number| self.rotated(op, a, number)) {
+            self.push(plain(text, &[(v(d), Def), (v(from), Use)]));
+            return;
+        }
         if op == Op::And
             && let Some(text) = number.and_then(masked)
         {
             self.push(plain(text, &[(v(d), Def), (v(a), Use)]));
             return;
         }
+        // A number in a register is taken as a number only where the instruction carries it:
+        // the register is there already, and to make the number again would cost more.
+        let carried = |number: i64| match op {
+            Op::And | Op::Or | Op::Xor => (-1..0x8000).contains(&number),
+            _ => (-0x8000..0x8000).contains(&number),
+        };
         let b = match number {
-            Some(number) if (-0x8000..0x8000).contains(&(number as i64)) => Rhs::Imm(number as u32),
+            Some(number) if matches!(b, Rhs::V(_)) && carried(number as i64) => Rhs::Imm(number as u32),
             _ => b,
         };
         let regs = |b: V| [(v(d), Def), (v(a), Use), (v(b), Use)];
@@ -261,7 +421,7 @@ impl Sel<'_> {
     fn compare(&mut self, cond: Cond, a: V, b: Rhs) -> (Test, bool) {
         let signed = matches!(cond, Cond::Slt | Cond::Sle | Cond::Sgt | Cond::Sge);
         let unsigned = matches!(cond, Cond::Ult | Cond::Ule | Cond::Ugt | Cond::Uge);
-        if !self.compare_words(signed, unsigned, a, b) {
+        if !self.compare_words(unsigned, a, b) {
             self.compare_whole(signed, unsigned, a, b);
         }
         match cond {
@@ -274,31 +434,50 @@ impl Sel<'_> {
         }
     }
 
-    /// Compares the low words of what two registers were widened from, where both were alike
-    /// and as the condition needs them.
-    fn compare_words(&mut self, signed: bool, unsigned: bool, a: V, b: Rhs) -> bool {
-        let Some(&(a, sign)) = self.widened.get(&a) else { return false };
-        if signed && !sign || unsigned && sign {
-            return false;
-        }
-        let number = match b {
+    /// The number a second operand is, where it only ever is one.
+    fn number_of(&self, b: Rhs) -> Option<i64> {
+        match b {
             Rhs::Imm(b) => Some(i64::from(b as i32)),
             Rhs::V(b) => self.numbers.get(&b).map(|&number| number as i64),
-        };
-        match (number, b) {
-            (Some(number), _) if sign && fits16(number) => self.push(plain(format!("cmpwi\t{{0}},{number}"), &[(v(a), Use)])),
-            (Some(number), _) if !sign && (0..0x1_0000).contains(&number) => {
-                self.push(plain(format!("cmplwi\t{{0}},{number}"), &[(v(a), Use)]));
-            }
-            (None, Rhs::V(b))
-                if let Some(&(b, other)) = self.widened.get(&b)
-                    && sign == other =>
-            {
-                let name = if sign { "cmpw" } else { "cmplw" };
-                self.push(plain(format!("{name}\t{{0}},{{1}}"), &[(v(a), Use), (v(b), Use)]));
-            }
-            _ => return false,
         }
+    }
+
+    /// A register whose low word is a register's whole value, with whether that value is below
+    /// two to the 32nd and whether it is the word with its sign carried up: what the register
+    /// was widened from, or else the register itself where its whole is known.
+    fn word(&self, a: V) -> Option<(V, bool, bool)> {
+        match self.widened.get(&a) {
+            Some(&(from, sign)) => Some((from, !sign, sign)),
+            None => self.clean.get(&a).map(|&(zero, sign)| (a, zero, sign)),
+        }
+    }
+
+    /// Compares the low words of two registers, where the whole of each is its word widened
+    /// the same way. Two values below two to the 32nd compare as unsigned words whatever the
+    /// condition; two with their signs carried up as signed words, or as unsigned words where
+    /// the condition is of unsigned numbers.
+    fn compare_words(&mut self, unsigned: bool, a: V, b: Rhs) -> bool {
+        let Some((x, zero, sign)) = self.word(a) else { return false };
+        if let Some(number) = self.number_of(b) {
+            if (zero || sign && unsigned) && (0..0x1_0000).contains(&number) {
+                self.push(plain(format!("cmplwi\t{{0}},{number}"), &[(v(x), Use)]));
+            } else if sign && !unsigned && fits16(number) {
+                self.push(plain(format!("cmpwi\t{{0}},{number}"), &[(v(x), Use)]));
+            } else {
+                return false;
+            }
+            return true;
+        }
+        let Rhs::V(b) = b else { return false };
+        let Some((y, other_zero, other_sign)) = self.word(b) else { return false };
+        let name = if zero && other_zero || sign && other_sign && unsigned {
+            "cmplw"
+        } else if sign && other_sign {
+            "cmpw"
+        } else {
+            return false;
+        };
+        self.push(plain(format!("{name}\t{{0}},{{1}}"), &[(v(x), Use), (v(y), Use)]));
         true
     }
 
@@ -309,10 +488,24 @@ impl Sel<'_> {
             Rhs::Imm(b) => {
                 let b = i64::from(b as i32);
                 let regs = [(v(a), Use)];
+                // The number as a low half with its sign and what is left above it.
+                let low = i64::from(b as i16);
+                let high = (b - low) >> 16;
+                // With the upper part taken off the register, the low half is left to compare
+                // with. Equality does not mind the difference going round; an order needs the
+                // register to be a 32-bit value, and an unsigned one that neither is negative.
+                let (zero, sign) = self.clean.get(&a).copied().unwrap_or((false, false));
+                let exact = match (signed, unsigned) {
+                    (false, false) => true,
+                    (true, _) => zero || sign,
+                    (_, true) => zero && b >= 0,
+                };
                 if !unsigned && fits16(b) {
                     self.push(plain(format!("cmpdi\t{{0}},{b}"), &regs));
                 } else if !signed && (0..0x1_0000).contains(&b) {
                     self.push(plain(format!("cmpldi\t{{0}},{b}"), &regs));
+                } else if exact && low != 0 && fits16(-high) {
+                    self.push(plain(format!("addis\t0,{{0}},{}\ncmpdi\t0,{low}", -high), &regs));
                 } else {
                     self.through_r0(b, &format!("{name}\t{{0}},0"), &regs);
                 }
@@ -320,9 +513,196 @@ impl Sel<'_> {
         }
     }
 
+    /// The floating-point register whose bits without the sign a register holds, and whether
+    /// it is a double: the bits of what the unit made of it without its sign, or its bits with
+    /// the sign's masked off.
+    fn magnitude(&self, a: V) -> Option<(V, bool)> {
+        let narrow = |a: V| self.widened.get(&a).map_or(a, |&(from, _)| from);
+        let a = narrow(a);
+        if let Some(&without) = self.bits.get(&a) {
+            let &x = self.absolutes.get(&without)?;
+            return Some((x, self.class(x) == DOUBLE));
+        }
+        let &(whole, double) = self.cleared.get(&a)?;
+        let &x = self.bits.get(&narrow(whole))?;
+        (double == (self.class(x) == DOUBLE)).then_some((x, double))
+    }
+
+    /// A comparison as a flag, and the value of the flag where the comparison holds. The bits
+    /// of a floating-point register without its sign are above those of infinity where it is a
+    /// NaN and nowhere else, which the unit says of the register itself.
+    fn leaf(&self, cond: Cond, a: V, b: Rhs) -> (Flag, bool) {
+        if let Some((x, double)) = self.magnitude(a)
+            && let Some(number) = self.number_of(b)
+        {
+            let infinity: i64 = if double { 0x7ff0_0000_0000_0000 } else { 0x7f80_0000 };
+            match (cond, number.wrapping_sub(infinity)) {
+                (Cond::Ugt | Cond::Sgt, 0) | (Cond::Uge | Cond::Sge, 1) => return (Flag::Ordered(x, x), false),
+                (Cond::Ult | Cond::Slt, 1) | (Cond::Ule | Cond::Sle, 0) => return (Flag::Ordered(x, x), true),
+                _ => {}
+            }
+        }
+        (Flag::Ints(cond, a, b), true)
+    }
+
+    /// The instruction that last set the field, where nothing since has done anything but
+    /// branch on it: the field is still as that instruction left it.
+    fn settled(&self) -> Option<&MI> {
+        let branches = |mi: &&MI| match mi.kind {
+            Kind::CondJump { .. } => true,
+            Kind::Plain => mi.regs.is_empty() && mi.text.starts_with('b') && mi.text.contains("\t.LK") && !mi.text.contains('\n'),
+            _ => false,
+        };
+        self.out.iter().rev().find(|mi| !branches(mi))
+    }
+
+    /// Compares two floating-point registers, unless the field already has that comparison;
+    /// says whether it has it the other way round.
+    fn compare_floats(&mut self, a: V, b: V) -> bool {
+        const TEXT: &str = "fcmpu\t0,{0},{1}";
+        let has = |a: V, b: V| self.settled().is_some_and(|mi| mi.text == TEXT && mi.regs == [(v(a), Use), (v(b), Use)]);
+        let (same, turned) = (has(a, b), has(b, a));
+        if !same && !turned {
+            self.push(plain(TEXT, &[(v(a), Use), (v(b), Use)]));
+        }
+        !same && turned
+    }
+
+    /// The instructions that set the condition register's first field by a flag that is a
+    /// comparison, and the bit of it, with the value it has, that means the flag is one. A
+    /// comparison the field still has is not made again.
+    fn set(&mut self, flag: Flag) -> (Test, bool) {
+        let (flag, sense) = match flag {
+            Flag::Ints(cond, a, b) => self.leaf(cond, a, b),
+            other => (other, true),
+        };
+        let (test, on) = match flag {
+            Flag::Ints(cond, a, b) => {
+                let before = self.out.len();
+                let found = self.compare(cond, a, b);
+                if self.out.len() == before + 1
+                    && let Some(again) = self.out.pop()
+                {
+                    let same = self.settled().is_some_and(|mi| mi.kind == Kind::Plain && mi.text == again.text && mi.regs == again.regs);
+                    if !same {
+                        self.out.push(again);
+                    }
+                }
+                found
+            }
+            // Where either is a NaN the field says only that: no other bit is set.
+            Flag::Floats { gt: true, a, b } => (if self.compare_floats(a, b) { Test::Lt } else { Test::Gt }, true),
+            Flag::Floats { gt: false, a, b } => {
+                self.compare_floats(a, b);
+                (Test::Eq, true)
+            }
+            Flag::Ordered(a, b) => {
+                self.compare_floats(a, b);
+                (Test::Un, false)
+            }
+            Flag::Not(_) | Flag::Either(..) | Flag::Both(..) | Flag::Same(_) => unreachable!("a flag made of flags is no comparison"),
+        };
+        (test, on == sense)
+    }
+
+    /// How many comparisons a flag is, through the flags it is made of, where a branch or a
+    /// choice may make them for itself: few enough that making them at each is no more than
+    /// making the flag.
+    fn comparisons(&self, flag: V, depth: u32) -> Option<u32> {
+        if depth == 0 {
+            return None;
+        }
+        match *self.flags.get(&flag)? {
+            Flag::Not(of) | Flag::Same(of) => self.comparisons(of, depth - 1),
+            Flag::Either(x, y) | Flag::Both(x, y) => Some(self.comparisons(x, depth - 1)? + self.comparisons(y, depth - 1)?),
+            _ => Some(1),
+        }
+    }
+
+    fn fuses(&self, flag: V) -> bool {
+        self.comparisons(flag, DEPTH).is_some_and(|count| count <= 6)
+    }
+
+    /// A label of the function's own, for a branch within a block.
+    fn local(&mut self) -> To {
+        self.locals += 1;
+        To::Local(format!(".LK{}${}", self.name, self.locals))
+    }
+
+    fn branch(&mut self, test: Test, on: bool, to: &To) {
+        match to {
+            To::Block(to) => {
+                let kind = Kind::CondJump { test, on, to: *to };
+                self.push(MI { kind, text: String::new(), regs: Vec::new(), clobbers: 0, toc: None });
+            }
+            To::Local(label) => self.push(plain(format!("{}\t{label}", test.branch(on)), &[])),
+        }
+    }
+
+    /// Goes to a place where the flag is `sense`, and on to the next instruction where it is
+    /// not. Either of two flags is one where the first is or the second is, which is a branch
+    /// for each; both are one only where the second is and the first was not zero, which is a
+    /// branch past the second for the first. `after` is the label of the next instruction,
+    /// where it has one.
+    fn jump(&mut self, flag: V, sense: bool, to: &To, after: Option<&To>) {
+        match self.flags[&flag] {
+            Flag::Not(of) => self.jump(of, !sense, to, after),
+            Flag::Same(of) => self.jump(of, sense, to, after),
+            Flag::Either(x, y) | Flag::Both(x, y) => {
+                if sense == matches!(self.flags[&flag], Flag::Either(..)) {
+                    self.jump(x, sense, to, None);
+                    self.jump(y, sense, to, after);
+                } else {
+                    let own = if after.is_none() { Some(self.local()) } else { None };
+                    let past = after.or(own.as_ref()).expect("one of the two is there").clone();
+                    self.jump(x, !sense, &past, None);
+                    self.jump(y, sense, to, Some(&past));
+                    if let Some(To::Local(label)) = own {
+                        self.push(plain(format!("{label}:"), &[]));
+                    }
+                }
+            }
+            comparison => {
+                let (test, on) = self.set(comparison);
+                self.branch(test, on == sense, to);
+            }
+        }
+    }
+
+    /// The end of a block that goes to `then` where the flag is one and to `otherwise` where
+    /// it is zero.
+    fn fork(&mut self, flag: V, then: B, otherwise: B, place: &[usize], next: Option<B>) {
+        let (yes, no) = (To::Block(place[then]), To::Block(place[otherwise]));
+        if Some(then) == next {
+            self.jump(flag, false, &no, Some(&yes));
+        } else {
+            // Past the branches is the jump to the other block, or that block.
+            self.jump(flag, true, &yes, Some(&no));
+            if Some(otherwise) != next {
+                self.jump_to(place[otherwise]);
+            }
+        }
+    }
+
+    /// The branches that end a block by a bit of the field: to `then` where it is `on`.
+    fn ends(&mut self, test: Test, on: bool, then: B, otherwise: B, place: &[usize], next: Option<B>) {
+        if Some(then) == next {
+            self.branch(test, !on, &To::Block(place[otherwise]));
+        } else {
+            self.branch(test, on, &To::Block(place[then]));
+            if Some(otherwise) != next {
+                self.jump_to(place[otherwise]);
+            }
+        }
+    }
+
     fn memory(&mut self, load: bool, value: V, addr: V, off: i32, mem: Mem) {
         // The doubleword forms have no room for the low two bits of a displacement.
+        let widened = self.signs.get(&value).copied().filter(|_| load);
+        let value = widened.unwrap_or(value);
         let (name, fours) = match (mem, load) {
+            (Mem::I16, true) if widened.is_some() => ("lha", false),
+            (Mem::I32, true) if widened.is_some() => ("lwa", true),
             (Mem::I8, true) => ("lbz", false),
             (Mem::I16, true) => ("lhz", false),
             (Mem::I32, true) => ("lwz", false),
@@ -636,7 +1016,33 @@ impl Sel<'_> {
                 self.push(MI { kind, text: String::new(), regs: vec![(v(*d), Def)], clobbers: 0, toc: None });
             }
             Inst::Trap => self.push(plain("trap", &[])),
+            // A number is put where it goes, where that takes no more instructions than
+            // putting it in a register of its own and moving it: one instruction makes it, or
+            // this copy is all that reads it and is in the block that makes it.
+            Inst::Copy(d, s)
+                if self
+                    .numbers
+                    .get(s)
+                    .is_some_and(|&value| number("0", value).len() == 1 || self.reads.get(s) == Some(&1) && self.near.contains(s)) =>
+            {
+                self.push(plain(number("{0}", self.numbers[s]).join("\n"), &[(v(*d), Def)]));
+            }
             Inst::Copy(d, s) => self.copy(*s, *d),
+            Inst::Cmp(_, d, ..)
+            | Inst::FCmp { dst: d, .. }
+            | Inst::Bin(_, d, ..)
+            | Inst::Ext { dst: d, .. }
+            | Inst::Select { dst: d, .. }
+                if self.unmade.contains(d) => {}
+            // A flag that is another as it is, or its opposite, is made of that one's register.
+            Inst::Cmp(_, d, ..) | Inst::Bin(_, d, ..) | Inst::Ext { dst: d, .. } if matches!(self.flags.get(d), Some(Flag::Same(_))) => {
+                let Flag::Same(of) = self.flags[d] else { unreachable!("it was matched") };
+                self.copy(of, *d);
+            }
+            Inst::Cmp(_, d, ..) if matches!(self.flags.get(d), Some(Flag::Not(_))) => {
+                let Flag::Not(of) = self.flags[d] else { unreachable!("it was matched") };
+                self.push(plain("xori\t{0},{1},1", &[(v(*d), Def), (v(of), Use)]));
+            }
             Inst::Bin(op, d, a, b) => self.bin(*op, *d, *a, *b),
             Inst::AddWide { sub, lo, hi, alo, ahi, blo, bhi } => {
                 // The low word is written while the high ones are still to be read.
@@ -656,6 +1062,14 @@ impl Sel<'_> {
                 let name = if *bits == 32 { "cntlzw" } else { "cntlzd" };
                 self.push(plain(format!("{name}\t{{0}},{{1}}"), &[(v(*dst), Def), (v(*src), Use)]));
             }
+            // What is already a word widened the way asked is only moved, and what was loaded
+            // with its sign for this is there.
+            Inst::Ext { dst, src, bits: 32, signed }
+                if self.clean.get(src).is_some_and(|&(zero, sign)| if *signed { sign } else { zero }) =>
+            {
+                self.copy(*src, *dst);
+            }
+            Inst::Ext { dst, .. } if self.loaded.contains(dst) => {}
             Inst::Ext { dst, src, bits, signed } => {
                 let text = match (signed, bits) {
                     (false, bits) => format!("clrldi\t{{0}},{{1}},{}", 64 - u32::from(*bits)),
@@ -665,9 +1079,8 @@ impl Sel<'_> {
                 };
                 self.push(plain(text, &[(v(*dst), Def), (v(*src), Use)]));
             }
-            Inst::Cmp(_, d, ..) if self.fused.contains(d) => {}
             Inst::Cmp(cond, d, a, b) => {
-                let (test, on) = self.compare(*cond, *a, *b);
+                let (test, on) = self.set(Flag::Ints(*cond, *a, *b));
                 let text = format!("li\t{{0}},1\n{}\t{{U}}\nli\t{{0}},0\n{{U}}:", test.branch(on));
                 self.push(plain(text, &[(v(*d), Def)]));
             }
@@ -678,15 +1091,29 @@ impl Sel<'_> {
                 self.push(plain(text, &[(v(*dst), Tmp), (v(*a), Use), (v(*b), Use)]));
             }
             Inst::Select { dst, cond, a, b } => {
-                self.copy(*b, *dst);
-                let take = if self.class(*dst) == INT { "mr" } else { "fmr" };
-                if let Some(&(held, x, y)) = self.compared.get(cond) {
-                    let (test, on) = self.compare(held, x, y);
-                    let text = format!("{}\t{{U}}\n{take}\t{{1}},{{0}}\n{{U}}:", test.branch(!on));
-                    self.push(plain(text, &[(v(*a), Use), (v(*dst), UseDef)]));
+                // A number that is one instruction is put where it is chosen into.
+                let short = |value: &u64| number("0", *value).len() == 1;
+                let (one, other) = (self.numbers.get(a).copied().filter(short), self.numbers.get(b).copied().filter(short));
+                match other {
+                    Some(value) => self.push(plain(number("{0}", value).join("\n"), &[(v(*dst), Def)])),
+                    None => self.copy(*b, *dst),
+                }
+                let (take, mut regs) = match one {
+                    Some(value) => (number("{0}", value).join("\n"), vec![(v(*dst), UseDef)]),
+                    None if self.class(*dst) == INT => ("mr\t{0},{1}".to_owned(), vec![(v(*dst), UseDef), (v(*a), Use)]),
+                    None => ("fmr\t{0},{1}".to_owned(), vec![(v(*dst), UseDef), (v(*a), Use)]),
+                };
+                if self.fuses(*cond) {
+                    let past = self.local();
+                    self.jump(*cond, false, &past, None);
+                    self.push(plain(take, &regs));
+                    if let To::Local(label) = past {
+                        self.push(plain(format!("{label}:"), &[]));
+                    }
                 } else {
-                    let text = format!("cmpdi\t{{0}},0\nbeq\t{{U}}\n{take}\t{{2}},{{1}}\n{{U}}:");
-                    self.push(plain(text, &[(v(*cond), Use), (v(*a), Use), (v(*dst), UseDef)]));
+                    let text = format!("cmpdi\t{{{}}},0\nbeq\t{{U}}\n{take}\n{{U}}:", regs.len());
+                    regs.push((v(*cond), Use));
+                    self.push(plain(text, &regs));
                 }
             }
             Inst::Load { dst, addr, off, mem } => self.memory(true, *dst, *addr, *off, *mem),
@@ -722,8 +1149,8 @@ impl Sel<'_> {
                     // A register holds a single as the double it is.
                     Conv::Widen => self.push(plain("fmr\t{0},{1}", &regs)),
                     Conv::Narrow => self.push(plain("frsp\t{0},{1}", &regs)),
-                    Conv::Bits if double => self.through("stfd\t{1},{T}(1)\nld\t{0},{T}(1)", &regs),
-                    Conv::Bits => self.through("stfs\t{1},{T}(1)\nlwz\t{0},{T}(1)", &regs),
+                    Conv::Bits if double => self.through(BITS_DOUBLE, &regs),
+                    Conv::Bits => self.through(BITS_SINGLE, &regs),
                     Conv::FromBits if double => self.through("std\t{1},{T}(1)\nlfd\t{0},{T}(1)", &regs),
                     Conv::FromBits => self.through("stw\t{1},{T}(1)\nlfs\t{0},{T}(1)", &regs),
                 }
@@ -735,7 +1162,7 @@ impl Sel<'_> {
         Ok(())
     }
 
-    fn jump(&mut self, to: usize) {
+    fn jump_to(&mut self, to: usize) {
         self.push(MI { kind: Kind::Jump(to), text: String::new(), regs: Vec::new(), clobbers: 0, toc: None });
     }
 
@@ -744,26 +1171,19 @@ impl Sel<'_> {
         match term {
             Term::Jump(to) => {
                 if Some(*to) != next {
-                    self.jump(place[*to]);
+                    self.jump_to(place[*to]);
                 }
             }
+            // A flag that is tested for being zero or not is the comparisons it stands for.
+            Term::Br(Cond::Ne, flag, Rhs::Imm(0), then, otherwise) if self.fuses(*flag) => {
+                self.fork(*flag, *then, *otherwise, place, next);
+            }
+            Term::Br(Cond::Eq, flag, Rhs::Imm(0), then, otherwise) if self.fuses(*flag) => {
+                self.fork(*flag, *otherwise, *then, place, next);
+            }
             Term::Br(cond, a, b, then, otherwise) => {
-                let (test, on) = self.compare(*cond, *a, *b);
-                let branch = |on: bool, to: B| MI {
-                    kind: Kind::CondJump { test, on, to: place[to] },
-                    text: String::new(),
-                    regs: Vec::new(),
-                    clobbers: 0,
-                    toc: None,
-                };
-                if Some(*then) == next {
-                    self.push(branch(!on, *otherwise));
-                } else {
-                    self.push(branch(on, *then));
-                    if Some(*otherwise) != next {
-                        self.jump(place[*otherwise]);
-                    }
-                }
+                let (test, on) = self.set(Flag::Ints(*cond, *a, *b));
+                self.ends(test, on, *then, *otherwise, place, next);
             }
             Term::Ret(value) => {
                 let mut regs = Vec::new();
@@ -791,12 +1211,14 @@ impl Test {
             (Test::Gt, false) => "ble",
             (Test::Eq, true) => "beq",
             (Test::Eq, false) => "bne",
+            (Test::Un, true) => "bun",
+            (Test::Un, false) => "bnu",
         }
     }
 }
 
 pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> {
-    let classes = func
+    let classes: Vec<u8> = func
         .classes
         .iter()
         .map(|class| match class {
@@ -843,12 +1265,27 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
     }
     let once = |v: V| writes.get(&v) == Some(&1);
     let mut numbers = HashMap::new();
-    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
-        match *inst {
-            Inst::Const(d, number) if once(d) => numbers.insert(d, u64::from(number)),
-            Inst::Const64(d, number) if once(d) => numbers.insert(d, number),
-            _ => None,
-        };
+    // The numbers copied in the block that makes them: one made before a loop and copied
+    // within it is made once, and making it at the copy would make it on every pass.
+    let mut near = HashSet::new();
+    for block in &func.blocks {
+        let mut here = HashSet::new();
+        for inst in &block.insts {
+            match *inst {
+                Inst::Const(d, number) if once(d) => {
+                    numbers.insert(d, u64::from(number));
+                    here.insert(d);
+                }
+                Inst::Const64(d, number) if once(d) => {
+                    numbers.insert(d, number);
+                    here.insert(d);
+                }
+                Inst::Copy(_, s) if here.contains(&s) => {
+                    near.insert(s);
+                }
+                _ => {}
+            }
+        }
     }
     let mut params = HashSet::new();
     for param in &func.params {
@@ -858,19 +1295,155 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
     }
     // A parameter is written once too, if no instruction writes it.
     let steady = |v: V| if params.contains(&v) { !writes.contains_key(&v) } else { once(v) };
+    let number_of = |b: Rhs| match b {
+        Rhs::Imm(b) => Some(i64::from(b as i32) as u64),
+        Rhs::V(b) => numbers.get(&b).copied(),
+    };
+    let steady_rhs = |b: Rhs| match b {
+        Rhs::V(b) => steady(b),
+        Rhs::Imm(_) => true,
+    };
+    let (mut shifted, mut unshifted, mut masks, mut offsets) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+    let (mut bits, mut absolutes, mut cleared) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let mut clean: HashMap<V, (bool, bool)> = HashMap::new();
+    let mut flags: HashMap<V, Flag> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        // What the whole of the register written is known to be.
+        let mut known = None;
+        match *inst {
+            Inst::Bin(Op::Shl, d, s, Rhs::Imm(by)) if once(d) && steady(s) && by < 64 => {
+                shifted.insert(d, (s, by));
+            }
+            Inst::Bin(Op::Add, d, a, Rhs::V(b)) if once(d) => {
+                if let Some(&number) = numbers.get(&b) {
+                    offsets.insert(d, (a, number));
+                } else if let Some(&number) = numbers.get(&a) {
+                    offsets.insert(d, (b, number));
+                }
+            }
+            Inst::Bin(Op::And, d, a, b) => {
+                let (mask, of) = match (number_of(b), b) {
+                    (None, Rhs::V(b)) => (numbers.get(&a).copied(), b),
+                    (mask, _) => (mask, a),
+                };
+                known = mask.filter(|&mask| mask <= 0xffff_ffff).map(|mask| (d, (true, mask <= 0x7fff_ffff)));
+                if once(d) && steady(of) && matches!(mask, Some(0x7fff_ffff | 0x7fff_ffff_ffff_ffff)) {
+                    cleared.insert(d, (of, mask != Some(0x7fff_ffff)));
+                }
+                if let Some(mask) = mask
+                    && once(d)
+                    && steady(of)
+                {
+                    masks.insert(d, (of, mask));
+                }
+            }
+            Inst::Bin(Op::Lshr, d, s, Rhs::Imm(by)) if by < 64 => {
+                if once(d) && steady(s) {
+                    unshifted.insert(d, (s, by));
+                }
+                if by >= 32 {
+                    known = Some((d, (true, by > 32)));
+                }
+            }
+            Inst::Bin(Op::Ashr, d, _, Rhs::Imm(by)) if (32..64).contains(&by) => known = Some((d, (false, true))),
+            Inst::Load { dst, mem: Mem::I8 | Mem::I16, .. } => known = Some((dst, (true, true))),
+            Inst::Load { dst, mem: Mem::I32, .. } => known = Some((dst, (true, false))),
+            Inst::Ext { dst, src, bits, signed } => {
+                known = Some((dst, (!signed, signed || bits < 32)));
+                if !signed && once(dst) && steady(src) {
+                    masks.insert(dst, (src, (1 << bits) - 1));
+                }
+            }
+            Inst::Conv(Conv::Bits, d, s) => {
+                if classes[s as usize] == SINGLE {
+                    known = Some((d, (true, false)));
+                }
+                if once(d) && steady(s) {
+                    bits.insert(d, s);
+                }
+            }
+            Inst::FAbs(d, s) if once(d) && steady(s) => {
+                absolutes.insert(d, s);
+            }
+            Inst::Cmp(cond, d, a, b) => {
+                known = Some((d, (true, true)));
+                if once(d) && steady(a) && steady_rhs(b) {
+                    flags.insert(d, Flag::Ints(cond, a, b));
+                }
+            }
+            Inst::FCmp { gt, dst, a, b } => {
+                known = Some((dst, (true, true)));
+                if once(dst) && steady(a) && steady(b) {
+                    flags.insert(dst, Flag::Floats { gt, a, b });
+                }
+            }
+            _ => {}
+        }
+        if let Some((d, known)) = known
+            && once(d)
+        {
+            clean.insert(d, known);
+        }
+    }
     let mut widened = HashMap::new();
     for inst in func.blocks.iter().flat_map(|block| &block.insts) {
         let (d, s, signed) = match *inst {
             Inst::Ext { dst, src, bits: 32, signed } => (dst, src, signed),
             Inst::Bin(Op::And, d, s, Rhs::V(mask)) if numbers.get(&mask) == Some(&0xffff_ffff) => (d, s, false),
+            // What was shifted left by 32 bits and is shifted back is the low word widened.
+            Inst::Bin(op @ (Op::Lshr | Op::Ashr), d, s, Rhs::Imm(32)) => match shifted.get(&s) {
+                Some(&(from, 32)) => (d, from, op == Op::Ashr),
+                _ => continue,
+            },
             _ => continue,
         };
         if once(d) && steady(s) {
             widened.insert(d, (s, signed));
         }
     }
-    let (mut sums, mut compared) = (HashMap::new(), HashMap::new());
-    let (mut reads, mut chosen): (HashMap<V, u32>, HashMap<V, u32>) = (HashMap::new(), HashMap::new());
+    // The flags that are made of other flags; one may be written before what it is made of.
+    let mut composed: HashSet<V> = HashSet::new();
+    loop {
+        let mut more = Vec::new();
+        for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+            // A flag is made of what was a flag before this round, so that none is made of
+            // itself.
+            let is = |v: V| flags.contains_key(&v);
+            let one = |b: Rhs| number_of(b) == Some(1);
+            let (d, flag) = match *inst {
+                Inst::Cmp(Cond::Ne, d, a, Rhs::Imm(0)) if is(a) => (d, Flag::Same(a)),
+                Inst::Cmp(Cond::Eq, d, a, Rhs::Imm(0)) if is(a) => (d, Flag::Not(a)),
+                Inst::Bin(Op::Xor, d, a, b) if is(a) && one(b) => (d, Flag::Not(a)),
+                Inst::Bin(Op::And, d, a, b) if is(a) && one(b) => (d, Flag::Same(a)),
+                Inst::Bin(Op::Or, d, a, Rhs::V(b)) if is(a) && is(b) => (d, Flag::Either(a, b)),
+                // Each of two registers equal to itself is the two ordered, which is one
+                // comparison of them.
+                Inst::Bin(Op::And, d, a, Rhs::V(b)) if is(a) && is(b) => match (flags[&a], flags[&b]) {
+                    (Flag::Floats { gt: false, a: x, b: same }, Flag::Floats { gt: false, a: y, b: also }) if x == same && y == also => {
+                        (d, Flag::Ordered(x, y))
+                    }
+                    _ => (d, Flag::Both(a, b)),
+                },
+                Inst::Ext { dst, src, .. } if is(src) => (dst, Flag::Same(src)),
+                // A choice between one and a flag, or between a flag and zero, is how either
+                // of two and both of two are written where the second must not be looked at
+                // before the first.
+                Inst::Select { dst, cond, a, b } if is(cond) && is(b) && numbers.get(&a) == Some(&1) => (dst, Flag::Either(cond, b)),
+                Inst::Select { dst, cond, a, b } if is(cond) && is(a) && numbers.get(&b) == Some(&0) => (dst, Flag::Both(cond, a)),
+                _ => continue,
+            };
+            if once(d) && !composed.contains(&d) {
+                more.push((d, flag));
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        composed.extend(more.iter().map(|&(d, _)| d));
+        flags.extend(more);
+    }
+    let mut sums = HashMap::new();
+    let mut reads: HashMap<V, u32> = HashMap::new();
     for block in &func.blocks {
         for inst in &block.insts {
             inst.regs(&mut |v| *reads.entry(v).or_default() += 1, &mut |_| {});
@@ -880,15 +1453,6 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
                         sums.insert(d, (a, b));
                     }
                 }
-                Inst::Cmp(cond, d, a, b) if once(d) && steady(a) => {
-                    if match b {
-                        Rhs::V(b) => steady(b),
-                        Rhs::Imm(_) => true,
-                    } {
-                        compared.insert(d, (cond, a, b));
-                    }
-                }
-                Inst::Select { cond, a, b, .. } if a != cond && b != cond => *chosen.entry(cond).or_default() += 1,
                 _ => {}
             }
         }
@@ -904,7 +1468,26 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
             _ => {}
         }
     }
-    let fused: HashSet<V> = compared.keys().copied().filter(|d| chosen.contains_key(d) && reads.get(d) == chosen.get(d)).collect();
+    let mut loads: HashMap<V, Mem> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        if let Inst::Load { dst, mem, .. } = *inst
+            && once(dst)
+            && reads.get(&dst) == Some(&1)
+        {
+            loads.insert(dst, mem);
+        }
+    }
+    let (mut signs, mut loaded) = (HashMap::new(), HashSet::new());
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        if let Inst::Ext { dst, src, bits, signed: true } = *inst
+            && once(dst)
+            && matches!((loads.get(&src), bits), (Some(Mem::I16), 16) | (Some(Mem::I32), 32))
+        {
+            signs.insert(src, dst);
+            loaded.insert(dst);
+            widened.remove(&dst);
+        }
+    }
     let frame = Frame::default();
     let mut sel = Sel {
         target,
@@ -913,14 +1496,76 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
         classes,
         frame,
         assemblies: 0,
+        locals: 0,
         places,
         made,
         numbers,
         widened,
         sums,
-        compared,
-        fused,
+        flags,
+        unmade: HashSet::new(),
+        bits,
+        absolutes,
+        cleared,
+        clean,
+        shifted,
+        unshifted,
+        masks,
+        offsets,
+        reads,
+        near,
+        signs,
+        loaded,
     };
+    // A flag is made where something reads its register: anything but a branch or a choice
+    // that compares for itself, and a flag made of it that is not made either.
+    let mut needed: HashSet<V> = HashSet::new();
+    loop {
+        let before = needed.len();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                let written = match inst {
+                    Inst::Cmp(_, d, ..) | Inst::Bin(_, d, ..) | Inst::Ext { dst: d, .. } | Inst::Select { dst: d, .. } => Some(d),
+                    _ => None,
+                };
+                if written.is_some_and(|d| composed.contains(d) && !needed.contains(d)) {
+                    continue;
+                }
+                let chooses = match inst {
+                    Inst::Select { cond, a, b, .. } if a != cond && b != cond && sel.fuses(*cond) => Some(*cond),
+                    _ => None,
+                };
+                inst.regs(
+                    &mut |v| {
+                        if Some(v) != chooses && sel.flags.contains_key(&v) {
+                            needed.insert(v);
+                        }
+                    },
+                    &mut |_| {},
+                );
+            }
+            let mut read = |v: V| {
+                if sel.flags.contains_key(&v) {
+                    needed.insert(v);
+                }
+            };
+            match &block.term {
+                Term::Br(Cond::Eq | Cond::Ne, flag, Rhs::Imm(0), ..) if sel.fuses(*flag) => {}
+                Term::Br(_, a, b, ..) => {
+                    read(*a);
+                    if let Rhs::V(b) = b {
+                        read(*b);
+                    }
+                }
+                Term::Ret(Some(value)) => value.each(&mut read),
+                _ => {}
+            }
+        }
+        if needed.len() == before {
+            break;
+        }
+    }
+    sel.unmade = sel.flags.keys().copied().filter(|d| !needed.contains(d)).collect();
     // The place of each block in the layout.
     let mut place = vec![usize::MAX; func.blocks.len()];
     for (n, &block) in func.order.iter().enumerate() {
@@ -961,13 +1606,19 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
 }
 
 /// Takes out what makes only a register that nothing reads: numbers that went into the
-/// instructions that read them, and what was widened for a comparison of words.
+/// instructions that read them, what was widened for a comparison of words, and the bits of
+/// what the floating-point unit was asked about instead. An instruction that names no register
+/// is an inline assembly's, and stays.
 fn drop_unread(blocks: &mut [Vec<MI>]) {
-    const MAKES: [&str; 14] =
-        ["li", "lis", "ori", "oris", "addi", "clrldi", "rldicr", "rlwinm", "extsw", "extsh", "extsb", "sldi", "and", "add"];
+    const MAKES: [&str; 19] = [
+        "li", "lis", "ori", "oris", "addi", "clrldi", "rldicr", "rlwinm", "extsw", "extsh", "extsb", "sldi", "and", "add", "srdi", "sradi",
+        "fabs", "fneg", "fmr",
+    ];
     let only_makes = |mi: &MI| match &mi.kind {
         Kind::Copy(_) => matches!(mi.regs[1].0, Reg::V(_)),
         Kind::Stack(StackOp::Addr, _) => true,
+        Kind::Plain if mi.regs.is_empty() => false,
+        Kind::Plain if mi.text == BITS_SINGLE || mi.text == BITS_DOUBLE => true,
         Kind::Plain => mi.text.lines().all(|line| MAKES.contains(&line.split('\t').next().unwrap_or_default())),
         _ => false,
     };

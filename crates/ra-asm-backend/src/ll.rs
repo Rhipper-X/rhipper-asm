@@ -106,6 +106,8 @@ struct Parser {
     at: usize,
     module: Module,
     names: Names,
+    /// Whether the function being read has had a `volatile` load or store.
+    volatile: bool,
 }
 
 type Res<T> = Result<T, Error>;
@@ -754,7 +756,7 @@ impl Parser {
                 }
                 "unreachable" => InstKind::Unreachable,
                 "load" => {
-                    self.eat_word("volatile");
+                    self.volatile |= self.eat_word("volatile");
                     let ty = self.ty()?;
                     self.expect(',')?;
                     let (_, ptr) = self.typed_value()?;
@@ -762,7 +764,7 @@ impl Parser {
                     InstKind::Load { ty, ptr, align }
                 }
                 "store" => {
-                    self.eat_word("volatile");
+                    self.volatile |= self.eat_word("volatile");
                     let (ty, value) = self.typed_value()?;
                     self.expect(',')?;
                     let (_, ptr) = self.typed_value()?;
@@ -1044,7 +1046,8 @@ impl Parser {
         for (name, &id) in &names.locals {
             locals[id as usize].clone_from(name);
         }
-        self.module.functions.push(Function { name, global, ret, ret_attrs, params, varargs, blocks, locals, line });
+        let volatile = std::mem::take(&mut self.volatile);
+        self.module.functions.push(Function { name, global, ret, ret_attrs, params, varargs, volatile, blocks, locals, line });
         Ok(())
     }
 
@@ -1172,7 +1175,7 @@ pub fn parse(source: &str) -> Result<Module, Error> {
         globals: Vec::new(),
         functions: Vec::new(),
     };
-    let mut parser = Parser { toks: lex(source)?, at: 0, module, names: Names::default() };
+    let mut parser = Parser { toks: lex(source)?, at: 0, module, names: Names::default(), volatile: false };
     parser.top()?;
     Ok(parser.module)
 }

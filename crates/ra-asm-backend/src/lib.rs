@@ -13,8 +13,9 @@
 //! The reader ([`parse`]) makes a [`ir::Module`] of the source. Legalization ([`lower`]) makes
 //! of each function a [`lir::Func`]: 64-bit integers as two registers, narrow integers widened
 //! where their upper bits are read, addresses as arithmetic, a switch as compares, the phis as
-//! moves on the edges, and what the processor lacks as calls of the helpers below. Those two
-//! know a processor only as its [`Caps`]. A [`Target`] does the rest for one processor:
+//! moves on the edges, and what the processor lacks as calls of the helpers below; its blocks
+//! are left in the order in which the fewest jumps are taken, a loop ending in its test. Those
+//! two know a processor only as its [`Caps`]. A [`Target`] does the rest for one processor:
 //! instruction selection over virtual registers, the linear-scan allocator of [`regalloc`], the
 //! frame, and the text. A further processor is one more module with a `Target`.
 //!
@@ -170,6 +171,9 @@
 //!   is handed to the assembler with the operands written in. The constraints are `r`, `b`,
 //!   `f`, `i`, a register by name, `=` and `=&` before one of those, a number that ties an
 //!   operand to a result, and `~{...}` for what is destroyed.
+//! - A value is computed once where it can be: a load of a place that was read or written just
+//!   before, with nothing between that may have changed it, is not made. Every store is made,
+//!   and in a function with a `volatile` load or store so is every load.
 //!
 //! The calling convention is the first ABI's: a function's name is its descriptor in `.opd`,
 //! `r2` is the table of contents, through which every address of a global is read, arguments
@@ -189,12 +193,15 @@
 #![allow(clippy::doc_markdown, reason = "SuperH is the name of the processors, not of an item")]
 
 mod data;
+mod hoist;
 pub mod ir;
+mod layout;
 mod legalize;
 mod lex;
 mod lifetimes;
 pub mod lir;
 mod ll;
+mod once;
 mod ppc64;
 pub mod regalloc;
 mod sh;

@@ -18,7 +18,7 @@
 //! A conditional branch reaches 32 kilobytes: one that does not is the opposite branch over a
 //! `b`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::select::{Frame, number};
@@ -233,6 +233,95 @@ impl Finish<'_> {
         }
     }
 
+    /// Shortens the ways between blocks, now that the moves the allocator made nothing of are
+    /// gone: a branch to a block that is only a jump goes where the jump goes, a conditional
+    /// branch over such a block is the opposite branch to where the block went, and a branch to
+    /// what follows it is no instruction. `blocks` are the labels of the blocks, which only the
+    /// branches here name.
+    fn thread(&mut self, blocks: &HashSet<String>) {
+        // The block each block that is only a jump goes to.
+        let mut only: HashMap<String, String> = HashMap::new();
+        for (n, item) in self.items.iter().enumerate() {
+            let Item::Label(label) = item else { continue };
+            let after = self.items[n..].iter().find(|item| !matches!(item, Item::Label(_)));
+            if let Some(Item::Jump(to)) = after
+                && blocks.contains(label)
+                && to != label
+            {
+                only.insert(label.clone(), to.clone());
+            }
+        }
+        let end = |label: &String| {
+            let mut label = label.clone();
+            // A ring of jumps has no end: what is in one stays as it is.
+            for _ in 0..16 {
+                match only.get(&label) {
+                    Some(to) => label.clone_from(to),
+                    None => return Some(label),
+                }
+            }
+            None
+        };
+        for item in &mut self.items {
+            if let Item::Cond { to, .. } | Item::Jump(to) = item
+                && let Some(ended) = end(to)
+            {
+                *to = ended;
+            }
+        }
+        let mut named: HashMap<String, u32> = HashMap::new();
+        for item in &self.items {
+            if let Item::Cond { to, .. } | Item::Jump(to) = item {
+                *named.entry(to.clone()).or_default() += 1;
+            }
+        }
+        let mut items: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
+        // The first instruction from a place on, past the labels and what was taken out, and
+        // whether one of those labels is the one asked.
+        let past = |items: &[Option<Item>], from: usize| {
+            from + items[from..].iter().take_while(|item| matches!(item, None | Some(Item::Label(_)))).count()
+        };
+        let follows = |items: &[Option<Item>], from: usize, label: &String| {
+            items[from..past(items, from)].iter().any(|item| matches!(item, Some(Item::Label(here)) if here == label))
+        };
+        for n in 0..items.len() {
+            let jump = past(&items, n + 1);
+            let over = match (&items[n], items.get(jump)) {
+                (Some(Item::Cond { to, .. }), Some(Some(Item::Jump(far)))) => {
+                    let unnamed = items[n + 1..jump].iter().flatten().all(|item| match item {
+                        Item::Label(label) => blocks.contains(label) && !named.contains_key(label),
+                        _ => false,
+                    });
+                    (unnamed && follows(&items, jump + 1, to)).then(|| far.clone())
+                }
+                _ => None,
+            };
+            if let Some(far) = over {
+                // The jump is passed by: the labels before it stay, and fall to what follows.
+                items[jump] = None;
+                if let Some(Item::Cond { on, to, .. }) = &mut items[n] {
+                    (*on, *to) = (!*on, far);
+                }
+            }
+            if matches!(&items[n], Some(Item::Cond { to, .. } | Item::Jump(to)) if follows(&items, n + 1, to)) {
+                items[n] = None;
+            }
+        }
+        // A jump that follows a jump, with no label between that anything goes to, is never
+        // come to: the blocks that were only jumps, now that what went to them goes further.
+        let mut after_jump = false;
+        for item in &mut items {
+            match item {
+                Some(Item::Jump(_)) if after_jump => *item = None,
+                Some(Item::Jump(_)) => after_jump = true,
+                Some(Item::Label(label)) => after_jump &= blocks.contains(label) && !named.contains_key(label),
+                Some(_) => after_jump = false,
+                None => {}
+            }
+        }
+        self.items = items.into_iter().flatten().collect();
+    }
+
     /// Which conditional branches do not reach their blocks, and are the opposite branch over
     /// a `b`.
     fn relax(&self) -> Result<Vec<bool>, Error> {
@@ -335,6 +424,8 @@ pub(super) fn finish(func: &Func, code: &Code<MI>, alloc: &Alloc, needs: &Frame,
             finish.lower(mi);
         }
     }
+    let blocks: HashSet<String> = (0..code.blocks.len()).map(|place| finish.block(place)).collect();
+    finish.thread(&blocks);
     let over = finish.relax()?;
 
     let name = &func.name;

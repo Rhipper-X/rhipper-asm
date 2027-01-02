@@ -1,25 +1,39 @@
-//! Register allocation for any processor: a linear scan over live intervals.
+//! Register allocation for any processor: a linear scan over the ranges in which values live.
 //!
 //! The instructions are a target's own; the allocator asks each only which registers it reads
 //! and writes. A register of the machine is named by a number the target chooses, and occupies
 //! one or more *units*: what two registers share when writing one changes the other (the two
 //! singles of a double). A virtual register is given one unit of its class's list.
 //!
-//! An interval is one range: from the first place the register is written or live to the last
-//! it is read or live, by the liveness of the blocks, so a value that lives round a loop lives
-//! through all of it. A register of the machine that an instruction names is busy from where it
-//! is written to where it is last read, and through a call for the ones the call does not keep;
-//! no interval that crosses such a place gets its unit. That is what keeps values across calls
-//! in the registers a callee saves, or in the frame.
+//! A virtual register holds a value in ranges: from where it is written to where that value is
+//! last read, by the liveness of the blocks, so a register is not held where it is dead between
+//! two lives, in a block its value does not pass through or from its last reading to its next
+//! writing. A register of the machine that an instruction names is busy from where it is
+//! written to where it is last read, and through a call for the ones the call does not keep; no
+//! virtual register whose ranges meet such a place gets its unit. That is what keeps values
+//! across calls in the registers a callee saves, or in the frame.
 //!
-//! When no unit is free, the interval that ends last goes to a slot of the frame: each
-//! instruction that reads it loads it into a register of its own just before, each that writes
-//! it stores it just after, and the scan runs again. Those short registers are never spilled,
-//! so the scan ends. A value that one instruction makes of nothing (a number, an address) has no
-//! slot: it is made again where it is read. In the end, slots whose values are never there at
-//! the same time are one.
+//! Before the scan, two registers a copy joins are made one where they hold values at the same
+//! places and those values are the same: from a copy between them until either is next
+//! written, on every way there. What the scan and the check after it see is then one register.
+//!
+//! The scan takes the virtual registers in the order their values begin, and gives each a unit
+//! free in all its ranges. Registers that copies join and that never hold values at the same
+//! place are a family: the first of one the scan comes to takes a unit for all of them if one
+//! is free for all, and every copy among them is then no instruction. A register alone prefers
+//! the register of the machine it is copied from or to, then the unit of one it is copied with,
+//! then a unit no other register will want meanwhile and whose use costs the function no save.
+//!
+//! When no unit is free, what goes to a slot of the frame is what costs least for what it
+//! frees: the register itself, or the ones that hold some unit in its ranges, each counted by
+//! how often it is read and written (more in a loop) over how long it is held. Each instruction
+//! that reads a register in the frame loads it into a register of its own just before, each
+//! that writes it stores it just after, and the scan runs again. Those short registers are
+//! never sent to the frame, so the scan ends. A value that one instruction makes of nothing (a
+//! number, an address) has no slot: it is made again where it is read. In the end, slots whose
+//! values are never there at the same time are one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reg {
@@ -71,6 +85,11 @@ pub trait Machine<I> {
     fn names_slots(&self) -> bool {
         false
     }
+    /// The units a function gives back as it got them: the first use of one costs the function
+    /// a save and a load.
+    fn kept(&self) -> u64 {
+        0
+    }
 }
 
 /// A function's instructions in the order they are laid out.
@@ -91,10 +110,24 @@ pub struct Alloc {
     pub used: u64,
 }
 
-struct Interval {
-    v: u32,
-    start: u32,
-    end: u32,
+/// Places of the function where a register holds a value: each from a place to a place, both
+/// counted, in order and apart. An instruction is two places, where it reads and where it writes.
+type Ranges = Vec<(u32, u32)>;
+
+/// What the scan knows of the function before it gives anything.
+struct Lives {
+    /// Where each virtual register holds a value.
+    ranges: Vec<Ranges>,
+    /// For each unit, where a register of the machine holds it.
+    blocked: Vec<Ranges>,
+    /// How often each virtual register is read or written, an instruction in a loop counting
+    /// for more.
+    refs: Vec<f32>,
+    /// How much an instruction of each block counts.
+    often: Vec<f32>,
+    /// The virtual registers that hold a value where each block begins, and where it ends.
+    live_in: Vec<Vec<u64>>,
+    live_out: Vec<Vec<u64>>,
 }
 
 fn bit(set: &[u64], v: u32) -> bool {
@@ -105,10 +138,54 @@ fn set_bit(set: &mut [u64], v: u32) {
     set[v as usize / 64] |= 1 << (v % 64);
 }
 
-/// The intervals of the virtual registers, and for each unit the ranges in which a register of
-/// the machine holds it.
-#[allow(clippy::type_complexity)]
-fn analyse<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M) -> (Vec<Interval>, Vec<Vec<(u32, u32)>>) {
+/// Ranges in order with those that touch made one.
+fn joined(mut ranges: Ranges) -> Ranges {
+    ranges.sort_unstable();
+    let mut out: Ranges = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1 + 1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// Whether any place is in both.
+fn overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].1 < b[j].0 {
+            i += 1;
+        } else if b[j].1 < a[i].0 {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// How much an instruction of each block counts: eight times more for each loop it is in. A
+/// loop is the blocks from one a later block goes back to, to the last that does.
+fn often(succs: &[Vec<usize>]) -> Vec<f32> {
+    let mut last: HashMap<usize, usize> = HashMap::new();
+    for (b, succs) in succs.iter().enumerate() {
+        for &succ in succs.iter().filter(|&&succ| succ <= b) {
+            let entry = last.entry(succ).or_insert(b);
+            *entry = (*entry).max(b);
+        }
+    }
+    let mut depth = vec![0i32; succs.len()];
+    for (head, last) in last {
+        depth[head..=last].iter_mut().for_each(|depth| *depth += 1);
+    }
+    depth.into_iter().map(|depth| 8f32.powi(depth.min(4))).collect()
+}
+
+/// Where the virtual registers hold values, by the liveness of the blocks, and where the
+/// registers of the machine do.
+fn analyse<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M) -> Lives {
     let words = code.classes.len().div_ceil(64).max(1);
     let count = code.blocks.len();
     let (mut generated, mut killed) = (vec![vec![0u64; words]; count], vec![vec![0u64; words]; count]);
@@ -149,12 +226,15 @@ fn analyse<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M) -> (Vec<Inte
         }
     }
 
-    let mut range: Vec<Option<(u32, u32)>> = vec![None; code.classes.len()];
-    let mut touch = |v: u32, at: u32| {
-        let entry = &mut range[v as usize];
-        *entry = Some(entry.map_or((at, at), |(start, end)| (start.min(at), end.max(at))));
-    };
-    let mut blocked: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 64];
+    let often = often(&code.succs);
+    let mut refs = vec![0f32; code.classes.len()];
+    // Each piece of a register's life: the register, and from where to where.
+    let mut pieces: Vec<(u32, u32, u32)> = Vec::new();
+    // Where the value each register holds at the place of the walk is last read, if it holds one.
+    const DEAD: u32 = u32::MAX;
+    let mut ends = vec![DEAD; code.classes.len()];
+    let mut open: Vec<u32> = Vec::new();
+    let mut blocked: Vec<Ranges> = vec![Vec::new(); 64];
     let mut block_units = |mask: u64, from: u32, to: u32| {
         for (unit, ranges) in blocked.iter_mut().enumerate() {
             if mask >> unit & 1 != 0 {
@@ -165,12 +245,15 @@ fn analyse<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M) -> (Vec<Inte
     let mut first = 0u32;
     for (b, block) in code.blocks.iter().enumerate() {
         let end = first + block.len() as u32;
-        for v in 0..code.classes.len() as u32 {
-            if bit(&live_in[b], v) {
-                touch(v, 2 * first);
-            }
-            if bit(&live_out[b], v) {
-                touch(v, if end > first { 2 * end - 1 } else { 2 * first });
+        if end > first {
+            for (w, &word) in live_out[b].iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let v = w as u32 * 64 + word.trailing_zeros();
+                    word &= word - 1;
+                    ends[v as usize] = 2 * end - 1;
+                    open.push(v);
+                }
             }
         }
         let mut live_end: HashMap<u8, u32> = HashMap::new();
@@ -179,11 +262,12 @@ fn analyse<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M) -> (Vec<Inte
             block_units(inst.clobbers(), at + 1, at + 1);
             for &(reg, role) in inst.regs() {
                 match (reg, role) {
-                    (Reg::V(v), Role::Use) => touch(v, at),
-                    (Reg::V(v), Role::Def) => touch(v, at + 1),
+                    (Reg::V(v), Role::Use) => refs[v as usize] += often[b],
                     (Reg::V(v), _) => {
-                        touch(v, at);
-                        touch(v, at + 1);
+                        refs[v as usize] += often[b];
+                        let from = if role == Role::Tmp { at } else { at + 1 };
+                        let to = std::mem::replace(&mut ends[v as usize], DEAD);
+                        pieces.push((v, from, if to == DEAD { at + 1 } else { to }));
                     }
                     (Reg::P(p), Role::Def | Role::Tmp) => {
                         let start = if role == Role::Tmp { at } else { at + 1 };
@@ -194,20 +278,83 @@ fn analyse<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M) -> (Vec<Inte
                 }
             }
             for &(reg, role) in inst.regs() {
-                if let (Reg::P(p), Role::Use | Role::UseDef) = (reg, role) {
-                    live_end.entry(p).or_insert(at);
+                match (reg, role) {
+                    (Reg::V(v), Role::Use | Role::UseDef) if ends[v as usize] == DEAD => {
+                        ends[v as usize] = at;
+                        open.push(v);
+                    }
+                    (Reg::P(p), Role::Use | Role::UseDef) => {
+                        live_end.entry(p).or_insert(at);
+                    }
+                    _ => {}
                 }
             }
         }
         for (p, until) in live_end {
             block_units(machine.units(p), 2 * first, until);
         }
+        for v in open.drain(..) {
+            let to = std::mem::replace(&mut ends[v as usize], DEAD);
+            if to != DEAD {
+                pieces.push((v, 2 * first, to));
+            }
+        }
         first = end;
     }
-    let mut intervals: Vec<Interval> =
-        range.iter().enumerate().filter_map(|(v, range)| range.map(|(start, end)| Interval { v: v as u32, start, end })).collect();
-    intervals.sort_by_key(|interval| (interval.start, interval.end));
-    (intervals, blocked)
+    let mut ranges: Vec<Ranges> = vec![Vec::new(); code.classes.len()];
+    for (v, from, to) in pieces {
+        ranges[v as usize].push((from, to));
+    }
+    Lives {
+        ranges: ranges.into_iter().map(joined).collect(),
+        blocked: blocked.into_iter().map(joined).collect(),
+        refs,
+        often,
+        live_in,
+        live_out,
+    }
+}
+
+/// The ranges in which a unit is held, each by its first place: its last, and the virtual
+/// register that holds it there, or [`MACHINE`].
+type Held = BTreeMap<u32, (u32, u32)>;
+
+/// What holds a unit where a register of the machine does.
+const MACHINE: u32 = u32::MAX;
+
+/// What holds the unit at any place of the ranges.
+fn holders(held: &Held, ranges: &[(u32, u32)], out: &mut Vec<u32>) {
+    for &(from, to) in ranges {
+        for (_, &(last, v)) in held.range(..=to).rev() {
+            if last < from {
+                break;
+            }
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+}
+
+fn free(held: &Held, ranges: &[(u32, u32)]) -> bool {
+    ranges.iter().all(|&(from, to)| held.range(..=to).next_back().is_none_or(|(_, &(last, _))| last < from))
+}
+
+/// The unit to give: of those that are free, the most wanted, and else the first of the list
+/// that no other register wants meanwhile, and else the first.
+fn choose(candidates: &[u8], wanted: &[(u8, f32)], free: impl Fn(u8) -> bool, spoken: impl Fn(u8) -> bool) -> Option<u8> {
+    let mut wanted: Vec<(u8, f32)> = wanted.iter().copied().filter(|(unit, _)| candidates.contains(unit)).collect();
+    wanted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let wanted = wanted.iter().map(|&(unit, _)| unit);
+    let unspoken = candidates.iter().copied().filter(|&unit| !spoken(unit));
+    wanted.chain(unspoken).chain(candidates.iter().copied()).find(|&unit| free(unit))
+}
+
+fn want(wanted: &mut Vec<(u8, f32)>, unit: u8, much: f32) {
+    match wanted.iter_mut().find(|entry| entry.0 == unit) {
+        Some(entry) => entry.1 += much,
+        None => wanted.push((unit, much)),
+    }
 }
 
 /// Puts values that are never in the frame at the same time in the same slot, and gives what
@@ -280,78 +427,369 @@ fn share_slots<I: MachInst>(code: &mut Code<I>, slots: &[u8]) -> Vec<u8> {
     left
 }
 
+fn root(family: &mut [u32], mut v: u32) -> u32 {
+    while family[v as usize] != v {
+        family[v as usize] = family[family[v as usize] as usize];
+        v = family[v as usize];
+    }
+    v
+}
+
+/// One scan: the unit of each virtual register that got one, and the registers that go to the
+/// frame instead. `short` are the registers a value in the frame is in for one instruction.
+#[allow(clippy::type_complexity)]
+fn scan<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M, short: &HashSet<u32>) -> Result<(Vec<Option<u8>>, HashSet<u32>), String> {
+    let lives = analyse(code, machine);
+    let count = code.classes.len();
+    // What a copy is between: the units of the machine's registers each virtual register is
+    // copied from or to, the other virtual registers, and how much each copy counts.
+    let mut fixed: Vec<Vec<(u8, f32)>> = vec![Vec::new(); count];
+    let mut partners: Vec<Vec<(u32, f32)>> = vec![Vec::new(); count];
+    let mut copies: Vec<(f32, u32, u32)> = Vec::new();
+    for (inst, &much) in code.blocks.iter().zip(&lives.often).flat_map(|(block, much)| block.iter().map(move |inst| (inst, much))) {
+        if !inst.is_copy() {
+            continue;
+        }
+        match (inst.regs()[0].0, inst.regs()[1].0) {
+            (Reg::V(a), Reg::V(b)) if a != b => {
+                partners[a as usize].push((b, much));
+                partners[b as usize].push((a, much));
+                copies.push((much, a, b));
+            }
+            (Reg::V(v), Reg::P(p)) | (Reg::P(p), Reg::V(v)) => want(&mut fixed[v as usize], machine.units(p).trailing_zeros() as u8, much),
+            _ => {}
+        }
+    }
+    // A family is registers copies join that never hold values at the same place: one unit
+    // for all of them makes every copy among them no instruction. The copies that count most
+    // choose first who is of a family.
+    let mut family: Vec<u32> = (0..count as u32).collect();
+    let mut whole: Vec<Ranges> = lives.ranges.clone();
+    copies.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for &(_, a, b) in &copies {
+        let (a, b) = (root(&mut family, a), root(&mut family, b));
+        if a == b || code.classes[a as usize] != code.classes[b as usize] || overlap(&whole[a as usize], &whole[b as usize]) {
+            continue;
+        }
+        family[b as usize] = a;
+        let mut both = std::mem::take(&mut whole[b as usize]);
+        both.append(&mut whole[a as usize]);
+        whole[a as usize] = joined(both);
+    }
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut family_wants: Vec<Vec<(u8, f32)>> = vec![Vec::new(); count];
+    for v in (0..count as u32).filter(|&v| !lives.ranges[v as usize].is_empty()) {
+        let of = root(&mut family, v) as usize;
+        members[of].push(v);
+        for &(unit, much) in &fixed[v as usize] {
+            want(&mut family_wants[of], unit, much);
+        }
+    }
+    // Where each unit is wanted: wherever a register copied from or to it holds a value.
+    let mut wishes: Vec<Ranges> = vec![Vec::new(); 64];
+    for (v, fixed) in fixed.iter().enumerate() {
+        for &(unit, _) in fixed {
+            wishes[unit as usize].extend(&lives.ranges[v]);
+        }
+    }
+    let wishes: Vec<Ranges> = wishes.into_iter().map(joined).collect();
+    // The registers whose values would be made again where they are read and not kept in the
+    // frame: sending one costs no store, and no memory is read.
+    let mut writes: Vec<(u32, bool)> = vec![(0, false); count];
+    for inst in code.blocks.iter().flatten() {
+        for &(reg, role) in inst.regs() {
+            if let (Reg::V(v), true) = (reg, role != Role::Use) {
+                writes[v as usize] = (writes[v as usize].0 + 1, inst.is_constant());
+            }
+        }
+    }
+    let remade: Vec<bool> = writes.iter().map(|&(count, constant)| count == 1 && constant).collect();
+    // What sending a register to the frame costs for what it frees: how often it is read and
+    // written, over how long it holds a value, and half that for one made again. One that
+    // holds a value for one instruction frees nothing, and is never sent.
+    let weight: Vec<f32> = (0..count)
+        .map(|v| {
+            let ranges = &lives.ranges[v];
+            let length: u32 = ranges.iter().map(|&(from, to)| to - from + 1).sum();
+            let tiny = ranges.len() == 1 && length <= 2;
+            if tiny || short.contains(&(v as u32)) {
+                f32::INFINITY
+            } else {
+                lives.refs[v] * if remade[v] { 0.5 } else { 1.0 } / length as f32
+            }
+        })
+        .collect();
+
+    let mut held: Vec<Held> = vec![Held::new(); 64];
+    for (unit, ranges) in lives.blocked.iter().enumerate() {
+        held[unit].extend(ranges.iter().map(|&(from, to)| (from, (to, MACHINE))));
+    }
+    let hold = |held: &mut Held, v: u32| held.extend(lives.ranges[v as usize].iter().map(|&(from, to)| (from, (to, v))));
+    let mut order: Vec<u32> = (0..count as u32).filter(|&v| !lives.ranges[v as usize].is_empty()).collect();
+    order.sort_by_key(|&v| (lives.ranges[v as usize][0].0, lives.ranges[v as usize].last().map(|range| range.1)));
+    let mut units: Vec<Option<u8>> = vec![None; count];
+    let mut spilled: HashSet<u32> = HashSet::new();
+    let mut reached = vec![false; count];
+    let mut tried = vec![false; count];
+    // The units whose first use would cost a save.
+    let mut unused = machine.kept();
+    for &cur in &order {
+        reached[cur as usize] = true;
+        if units[cur as usize].is_some() || spilled.contains(&cur) {
+            continue;
+        }
+        let candidates = machine.candidates(code.classes[cur as usize]);
+        let of = root(&mut family, cur) as usize;
+        // The first of a family the scan comes to takes a unit for all of it, if one is free
+        // wherever any of them holds a value.
+        if members[of].len() > 1 && !std::mem::replace(&mut tried[of], true) {
+            let spoken = |unit: u8| unused >> unit & 1 != 0 || overlap(&wishes[unit as usize], &whole[of]);
+            if let Some(unit) = choose(candidates, &family_wants[of], |unit| free(&held[unit as usize], &whole[of]), spoken) {
+                unused &= !(1 << unit);
+                for &member in &members[of] {
+                    units[member as usize] = Some(unit);
+                    hold(&mut held[unit as usize], member);
+                }
+                continue;
+            }
+        }
+        // A unit is spoken for where another register wants it meanwhile, or where its first
+        // use would cost the function a save: it is given only when no other is free.
+        let ranges = &lives.ranges[cur as usize];
+        let mut wanted = family_wants[of].clone();
+        for &(unit, much) in &fixed[cur as usize] {
+            want(&mut wanted, unit, much);
+        }
+        for &(other, much) in &partners[cur as usize] {
+            if let Some(unit) = units[other as usize] {
+                want(&mut wanted, unit, 2.0 * much);
+            }
+        }
+        let spoken = |unit: u8| unused >> unit & 1 != 0 || overlap(&wishes[unit as usize], ranges);
+        if let Some(unit) = choose(candidates, &wanted, |unit| free(&held[unit as usize], ranges), spoken) {
+            unused &= !(1 << unit);
+            units[cur as usize] = Some(unit);
+            hold(&mut held[unit as usize], cur);
+            continue;
+        }
+        // No unit is free: the one whose holders cost least to send away, if that is less than
+        // sending this one. A holder the scan has not come to only loses the unit its family
+        // took for it, and is given another in its turn.
+        let mut cheapest: Option<(f32, u8, Vec<u32>)> = None;
+        for &unit in candidates {
+            let mut holders_of = Vec::new();
+            holders(&held[unit as usize], ranges, &mut holders_of);
+            if holders_of.contains(&MACHINE) {
+                continue;
+            }
+            let cost: f32 = holders_of
+                .iter()
+                .map(|&v| if reached[v as usize] { weight[v as usize] } else { partners[v as usize].iter().map(|&(_, much)| much).sum() })
+                .sum();
+            if cost.is_finite() && cheapest.as_ref().is_none_or(|&(least, ..)| cost < least) {
+                cheapest = Some((cost, unit, holders_of));
+            }
+        }
+        match cheapest {
+            Some((cost, unit, holders_of)) if cost < weight[cur as usize] => {
+                for v in holders_of {
+                    for (from, _) in &lives.ranges[v as usize] {
+                        held[unit as usize].remove(from);
+                    }
+                    units[v as usize] = None;
+                    if reached[v as usize] {
+                        spilled.insert(v);
+                    }
+                }
+                units[cur as usize] = Some(unit);
+                hold(&mut held[unit as usize], cur);
+            }
+            _ if weight[cur as usize].is_finite() => {
+                spilled.insert(cur);
+            }
+            _ => return Err("the instruction needs more registers than the machine has".to_owned()),
+        }
+    }
+    Ok((units, spilled))
+}
+
+fn holds_at(ranges: &[(u32, u32)], place: u32) -> bool {
+    let after = ranges.partition_point(|&(from, _)| from <= place);
+    after > 0 && ranges[after - 1].1 >= place
+}
+
+/// Whether two registers a copy joins may be one: at no place do both hold a value unless the
+/// two values are the same, which they are from a copy between them until either is next
+/// written, on every way to the place.
+fn same_where_both<I: MachInst>(code: &Code<I>, preds: &[Vec<usize>], lives: &Lives, a: u32, b: u32) -> bool {
+    // What an instruction does to the two being the same: makes them so, ends it, or neither.
+    let effect = |inst: &I| {
+        let writes = |v: u32| inst.regs().iter().any(|&(reg, role)| reg == Reg::V(v) && role != Role::Use);
+        let joins = |from: u32, to: u32| inst.regs()[0].0 == Reg::V(from) && inst.regs()[1].0 == Reg::V(to);
+        if inst.is_copy() && (joins(a, b) || joins(b, a)) {
+            Some(true)
+        } else if writes(a) || writes(b) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let last: Vec<Option<bool>> = code.blocks.iter().map(|block| block.iter().rev().find_map(effect)).collect();
+    // Whether they are the same where each block begins: so on every way into it, and never
+    // where the function begins or where nothing comes.
+    let mut same_in: Vec<bool> = preds.iter().enumerate().map(|(n, preds)| n != 0 && !preds.is_empty()).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for n in 0..code.blocks.len() {
+            if same_in[n] && !preds[n].iter().all(|&pred| last[pred].unwrap_or(same_in[pred])) {
+                same_in[n] = false;
+                changed = true;
+            }
+        }
+    }
+    let (of_a, of_b) = (&lives.ranges[a as usize], &lives.ranges[b as usize]);
+    let both = |place: u32| holds_at(of_a, place) && holds_at(of_b, place);
+    let mut at = 0u32;
+    for (block, &same) in code.blocks.iter().zip(&same_in) {
+        let mut same = same;
+        for inst in block {
+            let after = effect(inst).unwrap_or(same);
+            // An instruction that writes one before it has read all it reads ends it sooner.
+            let early = inst.regs().iter().any(|&(reg, role)| role == Role::Tmp && (reg == Reg::V(a) || reg == Reg::V(b)));
+            if ((!same || early) && both(at)) || (!after && both(at + 1)) {
+                return false;
+            }
+            same = after;
+            at += 2;
+        }
+    }
+    true
+}
+
+/// Makes one register of two that a copy joins and that hold values at the same places, where
+/// those values are the same: the copy is then no instruction, and a value a loop carries
+/// needs no second register for what is read of it after the loop. Two that never hold values
+/// at the same place are left to the scan, which gives them one unit where it can and is free
+/// to give them two.
+fn join_copies<I: MachInst, M: Machine<I>>(code: &mut Code<I>, machine: &M) {
+    let copy = |inst: &I| match (inst.is_copy(), inst.regs()) {
+        (true, &[(Reg::V(a), _), (Reg::V(b), _), ..]) => Some((a, b)),
+        _ => None,
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); code.blocks.len()];
+    for (b, succs) in code.succs.iter().enumerate() {
+        succs.iter().for_each(|&succ| preds[succ].push(b));
+    }
+    // Joining two changes where they hold values, so each round joins pairs that share no
+    // register, and the next looks again.
+    for _ in 0..8 {
+        if !code.blocks.iter().flatten().filter_map(copy).any(|(a, b)| a != b) {
+            return;
+        }
+        let lives = analyse(code, machine);
+        let mut renamed: HashMap<u32, u32> = HashMap::new();
+        let mut taken: HashSet<u32> = HashSet::new();
+        for (a, b) in code.blocks.iter().flatten().filter_map(copy) {
+            if a == b
+                || taken.contains(&a)
+                || taken.contains(&b)
+                || code.classes[a as usize] != code.classes[b as usize]
+                || !overlap(&lives.ranges[a as usize], &lives.ranges[b as usize])
+                || !same_where_both(code, &preds, &lives, a, b)
+            {
+                continue;
+            }
+            taken.extend([a, b]);
+            renamed.insert(b, a);
+        }
+        if renamed.is_empty() {
+            return;
+        }
+        for block in &mut code.blocks {
+            for inst in block.iter_mut() {
+                for (reg, _) in inst.regs_mut() {
+                    if let Reg::V(v) = *reg
+                        && let Some(&to) = renamed.get(&v)
+                    {
+                        *reg = Reg::V(to);
+                    }
+                }
+            }
+            block.retain(|inst| copy(inst).is_none_or(|(a, b)| a != b));
+        }
+    }
+}
+
+/// Follows every block with the units given, and stops the program if a register is read where
+/// its unit holds another's value, or does not hold at the end of a block what the blocks after
+/// it read. The scan's own ranges are not asked: only the liveness of the blocks.
+fn verify<I: MachInst, M: Machine<I>>(code: &Code<I>, machine: &M, units: &[Option<u8>]) {
+    let lives = analyse(code, machine);
+    let unit_of = |v: u32| usize::from(units[v as usize].expect("every register an instruction names is allocated"));
+    let live = |set: &[u64]| (0..units.len() as u32).filter(|&v| bit(set, v)).collect::<Vec<u32>>();
+    for (b, block) in code.blocks.iter().enumerate() {
+        let mut holds: Vec<Option<u32>> = vec![None; 64];
+        for v in live(&lives.live_in[b]) {
+            assert!(holds[unit_of(v)].is_none(), "block {b}: v{v} comes in where another does");
+            holds[unit_of(v)] = Some(v);
+        }
+        for inst in block {
+            let reads = |reg: Reg, role: Role| match (reg, role) {
+                (Reg::V(v), Role::Use | Role::UseDef) => Some(v),
+                _ => None,
+            };
+            let mut gone = inst.clobbers();
+            for &(reg, role) in inst.regs() {
+                if let Some(v) = reads(reg, role) {
+                    assert_eq!(holds[unit_of(v)], Some(v), "block {b}: v{v} is read where another is");
+                }
+                let mask = match reg {
+                    Reg::V(v) => 1 << unit_of(v),
+                    Reg::P(p) => machine.units(p),
+                };
+                if role == Role::Tmp {
+                    let shared = inst.regs().iter().filter_map(|&(reg, role)| reads(reg, role)).any(|v| mask >> unit_of(v) & 1 != 0);
+                    assert!(!shared, "block {b}: written before a register in the same unit is read");
+                }
+                if matches!(reg, Reg::P(_)) && role != Role::Use {
+                    gone |= mask;
+                }
+            }
+            for (unit, holds) in holds.iter_mut().enumerate() {
+                if gone >> unit & 1 != 0 {
+                    *holds = None;
+                }
+            }
+            for &(reg, role) in inst.regs() {
+                if let (Reg::V(v), true) = (reg, role != Role::Use) {
+                    assert!(gone >> unit_of(v) & 1 == 0, "block {b}: v{v} is written where the instruction destroys");
+                    holds[unit_of(v)] = Some(v);
+                }
+            }
+        }
+        for v in live(&lives.live_out[b]) {
+            assert_eq!(holds[unit_of(v)], Some(v), "block {b}: v{v} is not there for the blocks after");
+        }
+    }
+}
+
 /// Gives every virtual register a unit, rewriting the instructions round the values that go to
 /// the frame.
 pub fn allocate<I: MachInst + Clone, M: Machine<I>>(code: &mut Code<I>, machine: &M) -> Result<Alloc, String> {
     let mut slots: Vec<u8> = Vec::new();
     let mut short: HashSet<u32> = HashSet::new();
+    join_copies(code, machine);
     for _ in 0..64 {
-        let (intervals, blocked) = analyse(code, machine);
-        let mut hints: Vec<Option<Reg>> = vec![None; code.classes.len()];
-        for inst in code.blocks.iter().flatten().filter(|inst| inst.is_copy()) {
-            match (inst.regs()[0].0, inst.regs()[1].0) {
-                (Reg::V(a), Reg::V(b)) => {
-                    hints[a as usize].get_or_insert(Reg::V(b));
-                    hints[b as usize].get_or_insert(Reg::V(a));
-                }
-                (Reg::V(v), phys @ Reg::P(_)) | (phys @ Reg::P(_), Reg::V(v)) => hints[v as usize] = Some(phys),
-                _ => {}
-            }
-        }
-        // The intervals one instruction long: sending one to the frame would free nothing.
-        let mut tiny = vec![false; code.classes.len()];
-        for interval in &intervals {
-            tiny[interval.v as usize] = interval.end - interval.start <= 1;
-        }
-        let mut units: Vec<Option<u8>> = vec![None; code.classes.len()];
-        let mut used = 0u64;
-        let mut spilled: HashSet<u32> = HashSet::new();
-        // The intervals that hold a unit where the scan is: their ends, registers and units.
-        let mut active: Vec<(u32, u32, u8)> = Vec::new();
-        for cur in &intervals {
-            active.retain(|&(end, ..)| end >= cur.start);
-            let candidates = machine.candidates(code.classes[cur.v as usize]);
-            let busy = |unit: u8| blocked[unit as usize].iter().any(|&(from, to)| from <= cur.end && cur.start <= to);
-            let free = |unit: u8| !active.iter().any(|&(_, _, held)| held == unit) && !busy(unit);
-            let wanted = match hints[cur.v as usize] {
-                Some(Reg::P(p)) => Some(machine.units(p).trailing_zeros() as u8),
-                Some(Reg::V(other)) => units[other as usize],
-                None => None,
-            };
-            let unspillable = |interval: &Interval| short.contains(&interval.v) || interval.end - interval.start <= 1;
-            let chosen = wanted
-                .filter(|unit| candidates.contains(unit) && free(*unit))
-                .or_else(|| candidates.iter().copied().find(|&unit| free(unit)));
-            if let Some(unit) = chosen {
-                units[cur.v as usize] = Some(unit);
-                used |= 1 << unit;
-                active.push((cur.end, cur.v, unit));
-                continue;
-            }
-            // The active interval that ends last, of those whose unit this one could take.
-            let victim = active
-                .iter()
-                .enumerate()
-                .filter(|&(_, &(_, v, unit))| candidates.contains(&unit) && !busy(unit) && !short.contains(&v) && !tiny[v as usize])
-                .max_by_key(|&(_, &(end, ..))| end)
-                .map(|(at, &entry)| (at, entry));
-            match victim {
-                Some((at, (end, v, unit))) if end > cur.end || unspillable(cur) => {
-                    spilled.insert(v);
-                    units[v as usize] = None;
-                    units[cur.v as usize] = Some(unit);
-                    active[at] = (cur.end, cur.v, unit);
-                }
-                _ if !unspillable(cur) => {
-                    spilled.insert(cur.v);
-                }
-                _ => return Err("the instruction needs more registers than the machine has".to_owned()),
-            }
-        }
+        let (units, mut spilled) = scan(code, machine, &short)?;
         if spilled.is_empty() {
             if machine.names_slots() && !slots.is_empty() {
                 slots = share_slots(code, &slots);
             }
+            if cfg!(debug_assertions) {
+                verify(code, machine, &units);
+            }
+            let used = units.iter().flatten().fold(0u64, |used, &unit| used | 1 << unit);
             return Ok(Alloc { units, slots, used });
         }
         // What one instruction makes of nothing is made again where it is read.

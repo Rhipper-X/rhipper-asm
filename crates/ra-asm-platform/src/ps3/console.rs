@@ -43,6 +43,9 @@ impl Whole for Console {
                 false
             }
         };
+        if on {
+            super::meters::frame(&self.kernel);
+        }
         // A console that is looked at keeps the picture of its last whole frame. One that is
         // not has none of an earlier frame to keep, so where it ends is its picture.
         if on == self.looked

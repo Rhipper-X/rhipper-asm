@@ -70,12 +70,14 @@ enum StackOp {
     Access(&'static str, bool),
 }
 
-/// The bit of the condition register's first field a branch tests.
+/// The bit of the condition register's first field a branch tests. The last is the one a
+/// comparison of floating-point registers sets where either is a NaN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
     Lt,
     Gt,
     Eq,
+    Un,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +177,10 @@ impl Machine<MI> for PowerPc64 {
         true
     }
 
+    fn kept(&self) -> u64 {
+        CALLEE_SAVED
+    }
+
     fn store(&self, slot: u32, class: u8, from: Reg) -> MI {
         MI {
             kind: Kind::Stack(StackOp::Store(class), Place::Spill(slot)),
@@ -270,7 +276,22 @@ impl Target for PowerPc64 {
         let fours = |mem: Mem| mem == Mem::I64;
         crate::lir::forward_copies(&mut func);
         crate::lir::fold_addresses(&mut func, |off, mem| i16::try_from(off).is_ok() && (!fours(mem) || off % 4 == 0));
+        crate::once::once(&mut func, self.caps());
         crate::lir::remove_dead(&mut func);
+        crate::hoist::hoist(&mut func, 64, [[20, 14], [22, 14]], |op, n| {
+            use crate::lir::Op::{And, Or, Xor};
+            // What the selector puts in the instruction itself: a mask of one run of bits,
+            // and of the logical operations only what has no sign to carry up.
+            match op {
+                Some(And) => u16::try_from(n).is_ok() || n == -1 || select::masked(n as u64).is_some(),
+                Some(Or | Xor) => {
+                    u16::try_from(n).is_ok()
+                        || n == -1 && op == Some(Xor)
+                        || n.trailing_zeros() >= 16 && u32::try_from(n).is_ok_and(|n| n < 1 << 31)
+                }
+                _ => i16::try_from(n).is_ok() || u16::try_from(n).is_ok(),
+            }
+        });
         let func = &func;
         let selected = select::select(*self, func).map_err(named)?;
         let mut code = Code { blocks: selected.blocks, succs: selected.succs, classes: selected.classes };

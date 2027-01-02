@@ -293,6 +293,9 @@ pub struct Func {
     pub classes: Vec<Class>,
     /// The slots of the frame: the size and the alignment of each, in bytes.
     pub slots: Vec<(u32, u32)>,
+    /// Whether a load or a store of the source was `volatile`: every load of the function is
+    /// then made, however lately its place was read or written.
+    pub volatile: bool,
 }
 
 impl Func {
@@ -424,7 +427,7 @@ impl Inst {
 
 impl Inst {
     /// Every register the instruction names, read or written.
-    fn each_mut(&mut self, f: &mut impl FnMut(&mut V)) {
+    pub(crate) fn each_mut(&mut self, f: &mut impl FnMut(&mut V)) {
         let abi = |value: &mut AbiVal, f: &mut dyn FnMut(&mut V)| match value {
             AbiVal::I32(v) | AbiVal::F32(v) | AbiVal::F64(v) | AbiVal::Sret(v) => f(v),
             AbiVal::I64 { lo, hi } => {
@@ -773,6 +776,7 @@ mod tests {
             order: Vec::new(),
             classes: vec![Class::I; 4],
             slots: Vec::new(),
+            volatile: false,
         };
         let insts = sequence(&mut func, moves.to_vec());
         let mut values: Vec<u32> = (0..8).map(|n| 100 + n).collect();

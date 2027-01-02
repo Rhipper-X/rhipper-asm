@@ -576,13 +576,18 @@ impl Gpu {
                 self.found += 1;
                 Ok(bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect())
             }
-            None => text().and_then(|text| shade::compile(&text)).inspect(|words| {
-                self.made += 1;
-                if let Some(file) = &file {
-                    // A shader that is not kept is made again the next time.
-                    let _ = std::fs::write(file, words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
-                }
-            }),
+            None => {
+                let told = crate::notice::making();
+                let words = text().and_then(|text| shade::compile(&text)).inspect(|words| {
+                    self.made += 1;
+                    if let Some(file) = &file {
+                        // A shader that is not kept is made again the next time.
+                        let _ = std::fs::write(file, words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
+                    }
+                });
+                told.over(words.is_ok());
+                words
+            }
         };
         let made = words.and_then(|words| Module::new(&self.device, &words)).map(Arc::new);
         self.modules.insert(name, made.clone());
@@ -797,7 +802,11 @@ impl Gpu {
         let look = Look { program: key, form: pass.form, mix: pass.blend.then_some((pass.factors, pass.equation)), write: pass.write };
         if !self.pipelines.contains_key(&look) {
             let mix = look.mix.map(|(factors, ways)| Mix { factors: factors.map(factor), ways: ways.map(way) });
-            self.pipelines.insert(look, Pipeline::new(&program, &self.targets[&pass.form], &self.kept, inputs, mix, pass.write)?);
+            // The host's graphics processor compiles the shaders for a look when it is first drawn.
+            let told = crate::notice::making();
+            let made = Pipeline::new(&program, &self.targets[&pass.form], &self.kept, inputs, mix, pass.write);
+            told.over(made.is_ok());
+            self.pipelines.insert(look, made?);
             self.added = true;
         }
         // What the shader reads is said once for the shader and its textures, and kept. All of

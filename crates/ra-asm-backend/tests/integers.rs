@@ -3,6 +3,8 @@
 
 #![allow(clippy::many_single_char_names, reason = "the names are those of the IR beside them")]
 
+#[path = "support/loops.rs"]
+mod loops;
 mod support;
 
 use support::{check, check_wide};
@@ -205,6 +207,42 @@ out:
         &[(&[1, 3, 5], swap(1, 3, 5)), (&[2, 3, 5], swap(2, 3, 5)), (&[7, 100, 9], swap(7, 100, 9)), (&[8, 100, 9], swap(8, 100, 9))],
     );
     check(module, "rotate3", &[(&[1], 123), (&[2], 231), (&[3], 312), (&[4], 123)]);
+}
+
+#[test]
+fn loops_as_the_blocks_are_laid_out() {
+    // The shapes the order of the blocks is changed for: a test above its body and one below,
+    // two ways out, a loop in a loop, a ring entered in two places, a switch, and ways that
+    // only moved a value to where they meet.
+    let module = &loops::LOOPS.replace("i64", "i32");
+    check(module, "sum", &[(&[0], 0), (&[1], 0), (&[2], 1), (&[10], 45), (&[1000], 499_500)]);
+    check(module, "count", &[(&[0], 0), (&[1], 0), (&[10], 45)]);
+    check(module, "past", &[(&[0], 0), (&[1], 0), (&[10], 9)]);
+    let none = u32::MAX;
+    check(module, "first", &[(&[0, 5], none), (&[3, 50], none), (&[10, 50], 8), (&[10, 0], 1), (&[1, 0], none)]);
+    check(module, "grid", &[(&[0, 5], 0), (&[5, 0], 0), (&[1, 1], 0), (&[4, 5], 60), (&[10, 10], 2025), (&[2, 3], 3)]);
+    let middle = |a: u32, n: u32| {
+        let (mut i, mut s, mut at_x) = if a == 0 { (0u32, 0u32, true) } else { (100, 5, false) };
+        loop {
+            if at_x {
+                i += 1;
+                s += i;
+            }
+            i += 2;
+            s += i;
+            if i >= n {
+                return s;
+            }
+            at_x = true;
+        }
+    };
+    let cases: Vec<([u32; 2], u32)> =
+        [(0, 0), (0, 1), (0, 4), (0, 50), (1, 0), (1, 103), (1, 120)].into_iter().map(|(a, n)| ([a, n], middle(a, n))).collect();
+    let cases: Vec<(&[u32], u32)> = cases.iter().map(|(args, result)| (&args[..], *result)).collect();
+    check(module, "middle", &cases);
+    check(module, "kinds", &[(&[0], 0), (&[1], 1), (&[4], 1111), (&[6], 1122), (&[40], 11_110)]);
+    check(module, "either", &[(&[1, 5], 3), (&[5, 1], 3), (&[2, 9], 6), (&[9, 2], 6), (&[4, 4], 12)]);
+    check(module, "pick", &[(&[1, 5], 9), (&[5, 1], 6), (&[3, 3], 6)]);
 }
 
 #[test]

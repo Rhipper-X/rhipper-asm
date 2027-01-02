@@ -24,19 +24,7 @@ use crate::{Function, Host};
 /// The most parts a program's module is compiled in.
 const PARTS: usize = 16;
 
-/// What a person is told of the code found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum News {
-    /// Some was found, and waits for the compiler or is with it until it is `Over`.
-    Found,
-    /// So many of the functions known of the program it is of are compiled, out of all: those the
-    /// run had before count.
-    Program { compiled: usize, all: usize },
-    /// The compiler is done with one find: the run has its functions, or it had them all.
-    Over,
-    /// The compiler is done with one, which did not compile: the processor goes on running it.
-    Failed,
-}
+pub(crate) use ra_asm_platform::notice::News;
 
 /// Starts the compiler behind the run: `image` is the port's ROM, `port` the programs the port
 /// was made with, `dir` where the run records the code it finds, and `tell` is told what becomes
