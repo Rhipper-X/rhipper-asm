@@ -690,7 +690,10 @@ fn a_place_two_registers_name_and_a_choice_by_a_comparison() {
     );
     let text = assembly(&[&m]);
     assert!(text.contains("stdx") && text.contains("ldx"), "{text}");
-    assert!(!text.contains("li\t3,1"), "the comparison is made where the choice is\n{text}");
+    assert!(
+        !text.lines().any(|line| line.starts_with("\tli\t") && line.ends_with(",1")),
+        "the comparison is made where the choice is\n{text}"
+    );
     check(&m, "f", &[(&[0, 10], 10), (&[2, 5], 5), (&[1, 50], 10), (&[3, 9], 9)]);
 }
 
