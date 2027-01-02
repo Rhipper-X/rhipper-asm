@@ -103,6 +103,18 @@ fn a_vertexs_sum_is_of_its_first_operand_and_its_third() {
 }
 
 #[test]
+fn a_vertexs_bytes_are_its_parts_in_the_order_they_lie_in() {
+    // Four bytes to a vertex, each a part of one at most: red, green, blue, then alpha.
+    let colour = draw::Array { at: 0, stride: 4, size: 4, form: 4 };
+    let mut unknown = None;
+    assert_eq!(colour.decode(&[255, 0, 51, 102], &mut unknown), [1.0, 0.0, 0.2, 0.4]);
+    // Fewer than four leave the rest as a vertex has them with no array.
+    let two = draw::Array { size: 2, ..colour };
+    assert_eq!(two.decode(&[255, 51, 9, 9], &mut unknown), [1.0, 0.2, 0.0, 1.0]);
+    assert_eq!(unknown, None);
+}
+
+#[test]
 fn pixels_written_from_the_commands_are_one_row_and_no_wider() {
     // A row of three from 4 across and 2 down: the commands come in pairs, so a fourth word
     // follows that is no pixel.

@@ -272,7 +272,7 @@ impl Array {
                 1 => f32::from(short(part) as i16) / 32767.0,
                 2 => f32::from_be_bytes([bytes[part * 4], bytes[part * 4 + 1], bytes[part * 4 + 2], bytes[part * 4 + 3]]),
                 3 => half(short(part)),
-                4 if self.size == 4 => f32::from(bytes[3 - part]) / 255.0,
+                // Bytes have no order to turn: four of them are the four parts as they lie.
                 4 => f32::from(bytes[part]) / 255.0,
                 5 => f32::from(short(part) as i16),
                 7 => f32::from(bytes[part]),
