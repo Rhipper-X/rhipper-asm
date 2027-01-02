@@ -21,13 +21,15 @@ pub enum Type {
     Named(String),
 }
 
-/// What the data layout says that a 32-bit machine leaves open.
+/// What the data layout says that the reader does not take as given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub big_endian: bool,
     /// The alignment of `i64` and of `double`, in bytes.
     pub i64_align: u64,
     pub f64_align: u64,
+    /// The bytes of a pointer: four or eight.
+    pub ptr_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,8 +53,8 @@ pub enum Const {
     },
     /// `ptrtoint`, `inttoptr` and `bitcast` of a constant.
     Cast(Box<Const>),
-    /// `add` or `sub` of two constants of 32 bits, one of them an address: a number the
-    /// code works out where it runs, and that no initializer of a global can hold.
+    /// `add` or `sub` of two constants of 32 bits or of a pointer's, one of them an address: a
+    /// number the code works out where it runs, and that no initializer of a global can hold.
     Arith {
         sub: bool,
         a: Box<Const>,
@@ -203,6 +205,30 @@ pub enum InstKind {
         ret_attrs: Attrs,
         callee: Value,
         args: Vec<(Type, Value, Attrs)>,
+        /// The call states the type of a function that takes a variable number of arguments.
+        variadic: bool,
+    },
+    /// `call ... asm`: the text, the constraints as the source has them, and the operands. The
+    /// result is a struct where the text writes more than one value.
+    Asm {
+        ret: Type,
+        text: String,
+        constraints: String,
+        args: Vec<(Type, Value)>,
+    },
+    /// `extractvalue`: the part of a struct or an array the indices lead to.
+    Extract {
+        ty: Type,
+        agg: Value,
+        path: Vec<u32>,
+    },
+    /// `insertvalue`: a struct or an array with the part the indices lead to replaced.
+    Insert {
+        ty: Type,
+        agg: Value,
+        part: Type,
+        value: Value,
+        path: Vec<u32>,
     },
     Load {
         ty: Type,
@@ -284,8 +310,9 @@ pub struct Global {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub layout: Layout,
-    /// Whether the source has a `target datalayout` line.
+    /// Whether the source has a `target datalayout` line, and the line it is on.
     pub layout_given: bool,
+    pub layout_line: u32,
     /// The named types; `None` for an opaque one.
     pub types: HashMap<String, Option<Type>>,
     /// The globals the module defines. One it only declares has no entry: its name is a symbol
@@ -323,7 +350,8 @@ impl Module {
                 64 => 8,
                 _ => return Err(format!("an i{bits} in memory")),
             },
-            Type::Float | Type::Ptr => 4,
+            Type::Float => 4,
+            Type::Ptr => self.layout.ptr_bytes,
             Type::Double => 8,
             Type::Array(count, element) => count * self.size_of(element)?,
             Type::Struct(fields, packed) => {
@@ -380,6 +408,12 @@ impl Module {
             Const::Int(value) => Ok((None, *value as i64)),
             Const::Global(name) => Ok((Some(name.clone()), 0)),
             Const::Cast(inner) => self.address(inner),
+            // An address and a number, or two numbers.
+            Const::Arith { sub, a, b } => match (self.address(a)?, self.address(b)?, sub) {
+                ((symbol, x), (None, y), true) => Ok((symbol, x.wrapping_sub(y))),
+                ((symbol, x), (None, y), false) | ((None, x), (symbol, y), false) => Ok((symbol, x.wrapping_add(y))),
+                _ => Err("a sum or a difference of two addresses as an address".to_owned()),
+            },
             Const::Gep { base_ty, base, indices } => {
                 let (symbol, mut offset) = self.address(base)?;
                 let mut ty = base_ty.clone();

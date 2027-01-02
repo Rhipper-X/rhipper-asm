@@ -542,6 +542,8 @@ const GROUPS: &[Group] = &[
             ("stdux", x(31, 181)),
             ("ldarx", x(31, 84)),
             ("stdcx.", x(31, 214) | 1),
+            ("ldbrx", x(31, 532)),
+            ("stdbrx", x(31, 660)),
         ],
     ),
     group(Base, &[G(21), G(16), U(11, 5)], &[("lswi", x(31, 597)), ("stswi", x(31, 725))]),
@@ -1474,6 +1476,43 @@ mod tests {
         assert_eq!(word("bdnzt+ eq, 0x100", 0x100), Err(Error::Mnemonic("bdnzt+".to_owned())));
         // The older processors say it in another way.
         assert_eq!(encode(Ppc::default(), "beq+ 0x110", 0x100), Err(Error::Mnemonic("beq+".to_owned())));
+    }
+
+    #[test]
+    fn a_half_of_a_distance_from_the_table_of_contents() {
+        let fixup = |line: &str| encode(ALL, line, 0).map(|(word, fixup)| (word, fixup.map(|f| (f.kind, f.symbol, f.addend))));
+        assert_eq!(fixup("addis 3, 2, entry@toc@ha"), Ok((0x3c62_0000, Some((RelocKind::PpcTocHa16, "entry".to_owned(), 0)))));
+        assert_eq!(fixup("ld 3, entry@toc@l(3)"), Ok((0xe863_0000, Some((RelocKind::PpcTocLo16Ds, "entry".to_owned(), 0)))));
+        assert_eq!(fixup("addi 3, 3, entry+8@toc@l"), Ok((0x3863_0000, Some((RelocKind::PpcTocLo16, "entry".to_owned(), 8)))));
+        assert!(matches!(fixup("lis 3, entry@toc@h"), Err(Error::Operands(_))));
+    }
+
+    #[test]
+    fn the_doubleword_machine() {
+        assert_eq!(word("cmpd 3, 4", 0), Ok(0x7c23_2000));
+        assert_eq!(word("cmpld 3, 4", 0), Ok(0x7c23_2040));
+        assert_eq!(word("cmpldi 3, 9", 0), Ok(0x2823_0009));
+        assert_eq!(word("mulld 3, 4, 5", 0), Ok(0x7c64_29d2));
+        assert_eq!(word("mulhd 3, 4, 5", 0), Ok(0x7c64_2892));
+        assert_eq!(word("mulhdu 3, 4, 5", 0), Ok(0x7c64_2812));
+        assert_eq!(word("divd 3, 4, 5", 0), Ok(0x7c64_2bd2));
+        assert_eq!(word("divdu 3, 4, 5", 0), Ok(0x7c64_2b92));
+        assert_eq!(word("sld 3, 4, 5", 0), Ok(0x7c83_2836));
+        assert_eq!(word("srd 3, 4, 5", 0), Ok(0x7c83_2c36));
+        assert_eq!(word("srad 3, 4, 5", 0), Ok(0x7c83_2e34));
+        assert_eq!(word("sradi 3, 4, 33", 0), Ok(0x7c83_0e76));
+        assert_eq!(word("clrldi 3, 4, 32", 0), Ok(0x7883_0020));
+        assert_eq!(word("extsw 3, 4", 0), Ok(0x7c83_07b4));
+        assert_eq!(word("cntlzd 3, 4", 0), Ok(0x7c83_0074));
+        assert_eq!(word("ldx 3, 4, 5", 0), Ok(0x7c64_282a));
+        assert_eq!(word("stdx 3, 4, 5", 0), Ok(0x7c64_292a));
+        assert_eq!(word("stdux 1, 1, 0", 0), Ok(0x7c21_016a));
+        assert_eq!(word("ldbrx 3, 4, 5", 0), Ok(0x7c64_2c28));
+        assert_eq!(word("stdbrx 3, 4, 5", 0), Ok(0x7c64_2d28));
+        assert_eq!(word("fcfid 1, 2", 0), Ok(0xfc20_169c));
+        assert_eq!(word("fctidz 1, 2", 0), Ok(0xfc20_165e));
+        assert_eq!(word("fmadd 1, 2, 3, 4", 0), Ok(0xfc22_20fa));
+        assert_eq!(encode(Ppc::default(), "ldbrx 3, 4, 5", 0), Err(Error::Mnemonic("ldbrx".to_owned())));
     }
 
     #[test]

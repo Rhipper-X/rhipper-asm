@@ -148,16 +148,39 @@ impl Object {
             starts.push(start);
         }
         let big_endian = self.cpu.big_endian();
+        // The base of a 64-bit PowerPC program's table of contents: 0x8000 past the start of
+        // `.toc`, or of the program when it has no such section.
+        let toc = self.sections.iter().position(|section| section.name == ".toc").map_or(base, |at| starts[at]) + 0x8000;
         for (section, &start) in self.sections.iter().zip(&starts) {
             for reloc in &section.relocs {
-                let symbol = self.symbol(&reloc.symbol).ok_or_else(|| Error::Symbol(reloc.symbol.clone()))?;
-                let value = (starts[symbol.section] + symbol.offset).wrapping_add_signed(reloc.addend);
                 let place = start + reloc.offset;
                 let (at, size) = ((place - base) as usize, reloc.kind.size());
+                if reloc.kind == RelocKind::PpcTocBase {
+                    image[at..at + 8].copy_from_slice(&toc.to_be_bytes());
+                    continue;
+                }
+                let symbol = self.symbol(&reloc.symbol).ok_or_else(|| Error::Symbol(reloc.symbol.clone()))?;
+                let mut value = (starts[symbol.section] + symbol.offset).wrapping_add_signed(reloc.addend);
                 if matches!(reloc.kind, RelocKind::Abs64 | RelocKind::PpcRel64) {
                     let value = if reloc.kind == RelocKind::Abs64 { value } else { value.wrapping_sub(place) };
-                    image[at..at + 8].copy_from_slice(&if big_endian { value.to_be_bytes() } else { value.to_le_bytes() });
+                    let bytes = if big_endian { value.to_be_bytes() } else { value.to_le_bytes() };
+                    image[at..at + 8].copy_from_slice(&bytes);
                     continue;
+                }
+                if reloc.kind.from_toc() {
+                    value = value.wrapping_sub(toc);
+                }
+                // A call of a function by its descriptor goes to the code the descriptor's first
+                // doubleword names, as a linker of such programs makes it.
+                if reloc.kind == RelocKind::PpcRel24 && self.sections[symbol.section].name == ".opd" {
+                    let entry = self.sections[symbol.section]
+                        .relocs
+                        .iter()
+                        .find(|entry| entry.kind == RelocKind::Abs64 && entry.offset == symbol.offset)
+                        .and_then(|entry| self.symbol(&entry.symbol).map(|code| (code, entry.addend)));
+                    if let Some((code, addend)) = entry {
+                        value = (starts[code.section] + code.offset).wrapping_add_signed(addend).wrapping_add_signed(reloc.addend);
+                    }
                 }
                 let word = reloc.kind.apply(read(&image, at, size, big_endian), place, value)?;
                 write(&mut image, at, size, big_endian, word);
@@ -1206,6 +1229,78 @@ mod tests {
             [(0, index("far"), 4, -4), (2, index("far"), 3, -4), (4, index("pool"), 5, -4), (6, index("pool"), 6, -2)]
         );
         assert_eq!(records(&elf, section(&all, ".rela.rodata"), false), [(0, index("start"), 1, 0)]);
+    }
+
+    /// A function of a 64-bit PowerPC program: its descriptor, an entry of the table of
+    /// contents, and the code that reads the entry and calls.
+    const DESCRIBED: &str = "
+            .section .opd
+            .align 3
+            .global main
+            main:   .quad .L.main, .TOC.@tocbase, 0
+            .section .toc
+            .LC0:   .quad counter+16
+            .section .text.main
+            .L.main:
+                    addis 3, 2, .LC0@toc@ha
+                    ld    3, .LC0@toc@l(3)
+                    bl    other
+                    nop
+                    blr";
+
+    #[test]
+    fn a_64_bit_powerpc_object() {
+        let object = assemble_source(Cpu::PPC64_ALTIVEC, DESCRIBED).unwrap();
+        let elf = object.to_elf64().unwrap();
+        assert_eq!(&elf[..8], b"\x7fELF\x02\x02\x01\x00", "64 bits, the high byte first");
+        let long = |at: usize| u64::from_be_bytes(elf[at..at + 8].try_into().unwrap());
+        assert_eq!((read(&elf, 16, 2, true), read(&elf, 18, 2, true), read(&elf, 48, 4, true)), (1, 21, 1), "relocatable, the first ABI");
+        let (start, count, names) = (long(40) as usize, read(&elf, 60, 2, true) as usize, read(&elf, 62, 2, true) as usize);
+        // A section's header: its name, its type, and the six doublewords and two words after.
+        let header = |n: usize| start + 64 * n;
+        let titles = long(header(names) + 24) as usize;
+        let text = |from: usize| String::from_utf8_lossy(&elf[from..from + elf[from..].iter().position(|&b| b == 0).unwrap()]).into_owned();
+        let all: Vec<String> = (0..count).map(|n| text(titles + read(&elf, header(n), 4, true) as usize)).collect();
+        assert_eq!(all, ["", ".opd", ".toc", ".text.main", ".rela.opd", ".rela.toc", ".rela.text.main", ".symtab", ".strtab", ".shstrtab"]);
+        let at = |name: &str| header(all.iter().position(|title| title == name).unwrap());
+        let kind = |name: &str| (read(&elf, at(name) + 4, 4, true), long(at(name) + 8), long(at(name) + 32));
+        assert_eq!((kind(".opd"), kind(".toc"), kind(".text.main")), ((1, 3, 24), (1, 3, 8), (1, 6, 20)));
+        let strings = long(at(".strtab") + 24) as usize;
+        let symbol = |n: u64| text(strings + read(&elf, long(at(".symtab") + 24) as usize + 24 * n as usize, 4, true) as usize);
+        // Each record: where, the symbol and the kind, and what is added.
+        let records = |name: &str| -> Vec<(u64, String, u64, u64)> {
+            let (from, size) = (long(at(name) + 24) as usize, long(at(name) + 32) as usize);
+            assert_eq!((read(&elf, at(name) + 4, 4, true), long(at(name) + 56)), (4, 24), "with addends");
+            (0..size / 24)
+                .map(|n| from + 24 * n)
+                .map(|r| (long(r), symbol(long(r + 8) >> 32), long(r + 8) & 0xffff_ffff, long(r + 16)))
+                .collect()
+        };
+        let named = |name: &str| name.to_owned();
+        assert_eq!(records(".rela.opd"), [(0, named(".L.main"), 38, 0), (8, named(".TOC."), 51, 0)]);
+        assert_eq!(records(".rela.toc"), [(0, named("counter"), 38, 16)]);
+        // A half is the low two bytes of its instruction; a branch is the whole word.
+        assert_eq!(records(".rela.text.main"), [(2, named(".LC0"), 50, 0), (6, named(".LC0"), 64, 0), (8, named("other"), 10, 0)]);
+        assert!(assemble_source(Cpu::GAMECUBE, "blr").unwrap().to_elf64().is_err(), "a 32-bit processor has no such object");
+    }
+
+    #[test]
+    fn a_64_bit_powerpc_program_reads_its_table_of_contents() {
+        let source = format!(
+            "{DESCRIBED}\n.section .opd\nother: .quad .L.other, .TOC.@tocbase, 0\n.section .text.other\n.L.other: blr\n.data\ncounter: .space 24"
+        );
+        let object = assemble_source(Cpu::PPC64_ALTIVEC, &source).unwrap();
+        let image = object.image(0x1_0000).unwrap();
+        let long = |at: usize| u64::from_be_bytes(image[at..at + 8].try_into().unwrap());
+        // The descriptors, 48 bytes; the table, 8; the two functions, 20 and 4; the data.
+        let (toc, main, other, counter) = (0x1_0030 + 0x8000, 0x1_0038, 0x1_004c, 0x1_0050);
+        assert_eq!([long(0), long(8), long(16)], [main, toc, 0]);
+        assert_eq!([long(24), long(32)], [other, toc]);
+        assert_eq!(long(0x30), counter + 16);
+        let word = |at: usize| read(&image, at, 4, true);
+        assert_eq!(word(0x38), 0x3c62_0000, "the entry is 0x8000 below the base: no high part");
+        assert_eq!(word(0x3c), 0xe863_8000);
+        assert_eq!(word(0x40), 0x4800_000d, "a call of a descriptor goes to its code");
     }
 
     #[test]

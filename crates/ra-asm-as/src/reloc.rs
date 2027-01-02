@@ -121,7 +121,8 @@ pub(crate) struct Fixup {
 }
 
 impl RelocKind {
-    /// The bytes at the place: four, the two of an SH instruction, or the eight of a doubleword.
+    /// The bytes at the place: four, the two of an SH instruction, or the eight of a doubleword
+    /// of data.
     pub fn size(self) -> usize {
         match self {
             RelocKind::ShBranch8
@@ -177,8 +178,18 @@ impl RelocKind {
             )
     }
 
+    /// Whether the place holds a distance from the base of the table of contents.
+    pub fn from_toc(self) -> bool {
+        matches!(
+            self,
+            RelocKind::PpcToc16 | RelocKind::PpcToc16Ds | RelocKind::PpcTocHa16 | RelocKind::PpcTocLo16 | RelocKind::PpcTocLo16Ds
+        )
+    }
+
     /// `word`, the bytes at the address `place`, holding the address `value`: the symbol's with the
-    /// addend added. Refused when the address is out of reach or off the form's alignment.
+    /// addend added, or for a kind that is [`RelocKind::from_toc`] how far that is from the
+    /// table's base. Refused when the address is out of reach or off the form's alignment, and for
+    /// a doubleword of data, which is no word: its eight bytes are the value.
     pub fn apply(self, word: u32, place: u64, value: u64) -> Result<u32, Error> {
         // A distance in the 32 bits of either machine's space.
         let from = |origin: u64| i64::from(value.wrapping_sub(origin) as u32 as i32);
@@ -193,7 +204,7 @@ impl RelocKind {
         };
         match self {
             // A doubleword is more than a word holds: the object's image writes it itself.
-            RelocKind::Abs64 | RelocKind::PpcRel64 => {
+            RelocKind::Abs64 | RelocKind::PpcTocBase | RelocKind::PpcRel64 => {
                 Err(Error::Range(format!("{value:#x} is a doubleword, which no instruction's word holds")))
             }
             RelocKind::PpcRel32 => i32::try_from(value.wrapping_sub(place) as i64)
@@ -205,12 +216,6 @@ impl RelocKind {
             | RelocKind::PpcThreadHa16
             | RelocKind::PpcThreadLo16
             | RelocKind::PpcThreadLo16Ds => Err(Error::Range(format!("{value:#x} is no place in a thread's own data"))),
-            RelocKind::PpcTocBase
-            | RelocKind::PpcToc16
-            | RelocKind::PpcToc16Ds
-            | RelocKind::PpcTocHa16
-            | RelocKind::PpcTocLo16
-            | RelocKind::PpcTocLo16Ds => Err(Error::Symbol(".TOC.".to_owned())),
             RelocKind::Abs32 => {
                 let high = value >> 32;
                 if high != 0 && high != u64::from(u32::MAX) {
@@ -225,8 +230,10 @@ impl RelocKind {
                 }
                 Ok((word & 0xfc00_0000) | ((value >> 2) as u32 & 0x03ff_ffff))
             }
-            RelocKind::MipsHi16 | RelocKind::PpcHa16 => Ok((word & 0xffff_0000) | ((value.wrapping_add(0x8000) >> 16) as u32 & 0xffff)),
-            RelocKind::MipsLo16 | RelocKind::PpcLo16 => Ok((word & 0xffff_0000) | (value as u32 & 0xffff)),
+            RelocKind::MipsHi16 | RelocKind::PpcHa16 | RelocKind::PpcTocHa16 => {
+                Ok((word & 0xffff_0000) | ((value.wrapping_add(0x8000) >> 16) as u32 & 0xffff))
+            }
+            RelocKind::MipsLo16 | RelocKind::PpcLo16 | RelocKind::PpcTocLo16 => Ok((word & 0xffff_0000) | (value as u32 & 0xffff)),
             RelocKind::ShBranch8 | RelocKind::ThumbBranch8 => field(word, 8, from(place.wrapping_add(4)), 2, true),
             RelocKind::ShBranch12 => field(word, 12, from(place.wrapping_add(4)), 2, true),
             RelocKind::ShWord8 => field(word, 8, from(place.wrapping_add(4)), 2, false),
@@ -238,7 +245,12 @@ impl RelocKind {
                 Ok((word & !(((1 << bits) - 1) << 2)) | (field(0, bits, from(origin), 4, true)? << 2))
             }
             RelocKind::PpcHi16 => Ok((word & 0xffff_0000) | ((value >> 16) as u32 & 0xffff)),
-            RelocKind::PpcLo16Ds => {
+            // The whole distance from the table, not a half of it: 32 KiB to each side.
+            RelocKind::PpcToc16 | RelocKind::PpcToc16Ds if i16::try_from(value.cast_signed()).is_err() => {
+                Err(Error::Range(format!("{:#x} from the table of contents does not fit 16 bits", value.cast_signed())))
+            }
+            RelocKind::PpcToc16 => Ok((word & 0xffff_0000) | (value as u32 & 0xffff)),
+            RelocKind::PpcLo16Ds | RelocKind::PpcTocLo16Ds | RelocKind::PpcToc16Ds => {
                 if value & 3 != 0 {
                     return Err(Error::Range(format!("{value:#x} is no multiple of four")));
                 }
@@ -277,6 +289,8 @@ impl RelocKind {
     /// `word` holding what `expr` names: a number is filled in now, a symbol is left for later.
     pub(crate) fn place(self, word: u32, place: u64, expr: Expr) -> Result<(u32, Option<Fixup>), Error> {
         match expr {
+            // How far a number is from the table of contents only a linker knows.
+            Expr::Num(_) if self.from_toc() => Err(Error::Symbol(".TOC.".to_owned())),
             Expr::Num(value) => Ok((self.apply(word, place, value as u64)?, None)),
             Expr::Sym { name, addend } => Ok((word, Some(Fixup { kind: self, symbol: name, addend }))),
         }
@@ -302,6 +316,16 @@ mod tests {
         assert_eq!(RelocKind::MipsJump26.apply(0x0c00_0000, 0x8000_0400, 0x8000_1000), Ok(0x0c00_0400));
         assert_eq!(RelocKind::ShBranch12.apply(0xa000, 0x10, 0x10), Ok(0xaffe));
         assert_eq!(RelocKind::ShLong8.apply(0xd100, 0x12, 0x1c), Ok(0xd102));
+    }
+
+    #[test]
+    fn a_distance_from_the_table_of_contents() {
+        let below = (-0x8000i64).cast_unsigned();
+        assert_eq!(RelocKind::PpcToc16.apply(0x3882_0000, 0, below), Ok(0x3882_8000));
+        assert_eq!(RelocKind::PpcToc16Ds.apply(0xe882_0000, 0, 0x7ffc), Ok(0xe882_7ffc));
+        assert!(RelocKind::PpcToc16.apply(0, 0, 0x8000).is_err());
+        assert!(RelocKind::PpcToc16Ds.apply(0, 0, 0x7ffe).is_err());
+        assert_eq!(RelocKind::PpcTocHa16.apply(0x3c62_0000, 0, 0x1_8000), Ok(0x3c62_0002));
     }
 
     #[test]

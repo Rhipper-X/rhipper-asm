@@ -141,6 +141,10 @@ impl Object {
         title_of.push(name(&mut titles, ".shstrtab"));
         all.push(Part { name: ".shstrtab".to_owned(), header: [3, 0, titles.len() as u64, 0, 0, 1, 0], bytes: titles });
 
+        if all.len() + 1 >= 0xff00 {
+            return Err(Error::Range(format!("{} sections are more than the file's header counts", all.len() + 1)));
+        }
+
         let mut out = vec![0; 64];
         let mut offsets = Vec::with_capacity(all.len());
         for part in &all {
@@ -170,7 +174,8 @@ impl Object {
         for wide in [0, 0, headers_at] {
             put64(&mut head, wide);
         }
-        put32(&mut head, 0);
+        // The flags: the first version of the ABI, the one with descriptors.
+        put32(&mut head, 1);
         for half in [64, 0, 0, 64, all.len() + 1, all.len()] {
             put16(&mut head, half as u16);
         }

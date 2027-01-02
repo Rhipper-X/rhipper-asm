@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use ra_asm_format::ps3::module::{LOAD, Module, Segment};
@@ -362,8 +363,8 @@ fn there(path: &Path) -> Result<String> {
     })
 }
 
-/// How the C is compiled. The compiler is the stock one for now: its part is to go when the
-/// PowerPC back end of this project's own compiler is there.
+/// How the C is compiled. The compiler is the stock one unless `RAS_PS3_COMPILER` is `own`: then
+/// it only reads the C, and the code is made by this project's own back end.
 const COMPILE: &str = "clang --target=powerpc64-unknown-linux-gnu -mcpu=970 -mno-altivec -mno-red-zone -Os -ffreestanding -fno-builtin -fno-jump-tables \
                        -ffunction-sections -w -c";
 
@@ -411,8 +412,125 @@ fn sources(folder: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// What `COMPILE` is given besides where the compiler only reads the C: the module as IR, with
+/// no vectors in it, which the back end has none of.
+const AS_IR: &str = "-fno-vectorize -fno-slp-vectorize -emit-llvm -S";
+
+/// The object this project's own back end makes of a module's IR, or why it makes none.
+fn own_object(ir: &str) -> Result<Vec<u8>, String> {
+    let assembly = ra_asm_backend::compile(ir, &ra_asm_backend::PowerPc64).map_err(|error| error.to_string())?;
+    let object = ra_asm_as::assemble_source(ra_asm_as::Cpu::PS3, &assembly).map_err(|error| format!("the assembler: {error}"))?;
+    object.to_elf64().map_err(|error| format!("the object: {error}"))
+}
+
+/// How the one way of compiling a file of C went that has this project's own back end in it.
+enum Own {
+    Made,
+    /// The stock compiler did not read the C.
+    Unread,
+    /// The back end has no code for something in the IR.
+    Refused,
+}
+
+/// Compiles `<name>.c` of a folder to `<name>.o`: by the stock compiler as far as IR, in
+/// `<name>.ll`, and from there by this project's own back end. Where it is refused there is no
+/// object, and `<name>.log` says why.
+fn compile_own(from: &Path, folder: &Path, name: &str) -> Result<Own> {
+    let file = |kind: &str| folder.join(format!("{name}.{kind}"));
+    let (source, ir, object, log) = (file("c"), file("ll"), file("o"), file("log"));
+    let written = |path: &Path| std::fs::metadata(path).and_then(|data| data.modified()).ok();
+    let fresh =
+        written(&ir).is_some_and(|made| [&source, &from.join("ps3.h")].iter().all(|path| written(path).is_some_and(|at| made > at)));
+    if !fresh {
+        // Asked for from the folder itself: the IR has no place yet that a path can be made of.
+        let quoted = |path: &Path| there(path).map(|path| path.replace('\'', "'\\''"));
+        let line = format!("cd '{}' && {COMPILE} {AS_IR} '{}' -o '{name}.ll'", quoted(folder)?, quoted(&source)?);
+        let mut command = if cfg!(windows) { Command::new("wsl") } else { Command::new("bash") };
+        if cfg!(windows) {
+            command.args(["--exec", "bash"]);
+        }
+        let out = command.args(["-c", &line]).stdin(Stdio::null()).output().context("cannot run the compiler")?;
+        if !out.status.success() {
+            std::fs::write(&log, &out.stderr)?;
+            let _ = std::fs::remove_file(&ir);
+            let _ = std::fs::remove_file(&object);
+            return Ok(Own::Unread);
+        }
+    }
+    match own_object(&std::fs::read_to_string(&ir)?) {
+        Ok(bytes) => {
+            std::fs::write(&object, bytes)?;
+            std::fs::write(&log, "")?;
+            Ok(Own::Made)
+        }
+        Err(why) => {
+            let _ = std::fs::remove_file(&object);
+            std::fs::write(&log, format!("{name}.ll: {why}\n"))?;
+            Ok(Own::Refused)
+        }
+    }
+}
+
+/// Compiles the C of each module's folder through this project's own back end, as many parts at a
+/// time as there are `jobs`.
+fn compile_all_own(from: &Path, folders: &[String], jobs: usize) -> Result<()> {
+    let mut all = Vec::new();
+    for folder in folders {
+        all.extend(sources(&from.join(folder))?.into_iter().map(|source| (folder, source)));
+    }
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<[usize; 3]> {
+        let mut counts = [0; 3];
+        while let Some((folder, source)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+            match compile_own(from, &from.join(folder), source).with_context(|| format!("compiling {folder}/{source}"))? {
+                Own::Made => counts[0] += 1,
+                Own::Refused => {
+                    counts[1] += 1;
+                    println!("{folder}: refused by the back end, see {source}.log");
+                }
+                Own::Unread => {
+                    counts[2] += 1;
+                    println!("{folder}: not compiled, see {source}.log");
+                }
+            }
+        }
+        Ok(counts)
+    };
+    let ends: Vec<Result<[usize; 3]>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..jobs).map(|_| scope.spawn(work)).collect();
+        threads.into_iter().map(|thread| thread.join().expect("a compile that panicked")).collect()
+    });
+    let mut counts = [0; 3];
+    for end in ends {
+        counts.iter_mut().zip(end?).for_each(|(all, one)| *all += one);
+    }
+    let [made, refused, unread] = counts;
+    println!("{made} sources compiled by this project's own back end, {refused} refused by it, {unread} not read by the C compiler");
+    Ok(())
+}
+
+/// Takes away the objects of a folder that this project's own back end made, each of which has
+/// its IR beside it: the stock compiler is to make them anew.
+fn forget_own(folder: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|kind| kind == "ll") {
+            let _ = std::fs::remove_file(path.with_extension("o"));
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Compiles the C of each module's folder that has no object newer than its source.
 fn compile(from: &Path, folders: &[String]) -> Result<()> {
+    // Six run at a time, or as many as `RAS_PS3_JOBS` says.
+    let jobs = std::env::var("RAS_PS3_JOBS").ok().and_then(|jobs| jobs.parse::<u32>().ok()).filter(|jobs| *jobs > 0).unwrap_or(6);
+    match std::env::var("RAS_PS3_COMPILER").as_deref() {
+        Ok("own") => return compile_all_own(from, folders, jobs as usize),
+        Ok("clang") | Err(_) => folders.iter().try_for_each(|folder| forget_own(&from.join(folder)))?,
+        Ok(other) => bail!("RAS_PS3_COMPILER is `{other}`, and only `clang` and `own` are known"),
+    }
     let mut script = format!("cd '{}' || exit 1\none() {{\n", there(from)?.replace('\'', "'\\''"));
     let _ = writeln!(script, "  [ \"$1.o\" -nt \"$1.c\" ] && [ \"$1.o\" -nt ps3.h ] && return 0");
     // Written beside and moved: an object cut short by a stop is none.
@@ -420,8 +538,6 @@ fn compile(from: &Path, folders: &[String]) -> Result<()> {
         script,
         "  {COMPILE} \"$1.c\" -o \"$1.o.new\" 2> \"$1.log\" && mv \"$1.o.new\" \"$1.o\" || {{ rm -f \"$1.o\" \"$1.o.new\"; echo \"$1: not compiled, see $1.log\"; }}"
     );
-    // Six run at a time, or as many as `RAS_PS3_JOBS` says.
-    let jobs = std::env::var("RAS_PS3_JOBS").ok().and_then(|jobs| jobs.parse::<u32>().ok()).filter(|jobs| *jobs > 0).unwrap_or(6);
     let _ = writeln!(script, "}}\nexport -f one\nxargs -P {jobs} -I{{}} bash -c 'one \"{{}}\"' <<'MODULES'");
     for folder in folders {
         for source in sources(&from.join(folder))? {
@@ -539,7 +655,7 @@ pub(crate) fn rebuild(from: &Path, original: &Path, out: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parts;
+    use super::*;
 
     #[test]
     fn long_c_is_cut_between_its_functions() {
@@ -556,5 +672,49 @@ mod tests {
 
         assert_eq!(parts(&whole, whole.len()), [whole.clone()]);
         assert_eq!(parts(head, 1), [head]);
+    }
+
+    /// IR in the shape the compiler makes of a module's C.
+    const IR: &str = "target datalayout = \"E-m:e-Fi64-i64:64-n32:64-S128\"
+declare i64 @F_00002000(i64)
+define i64 @F_00001000(i64 %a, ptr %p) {
+  %v = load i32, ptr %p, align 1
+  %z = zext i32 %v to i64
+  %s = add i64 %z, %a
+  store i64 %s, ptr %p, align 1
+  ret i64 %s
+}
+define i64 @F_00001020(i64 %a) {
+  %r = call i64 @F_00002000(i64 %a)
+  %s = add i64 %r, 1
+  ret i64 %s
+}
+define i64 @F_00001060(i64 %a) {
+  %r = call { i64, i64 } asm sideeffect \"bl F_00001020\\0A\\09nop\", \"={r3},={r4},{r3},~{r0},~{r11},~{r12},~{lr},~{ctr},~{memory}\"(i64 %a)
+  %x = extractvalue { i64, i64 } %r, 1
+  ret i64 %x
+}
+";
+
+    #[test]
+    fn what_the_own_back_end_makes_is_read_as_any_object() {
+        let functions = object(&own_object(IR).unwrap()).unwrap();
+        assert_eq!(functions.len(), 3);
+        let leaf = &functions["F_00001000"];
+        assert!(leaf.calls.is_empty() && leaf.other.is_none());
+        assert_eq!(leaf.code[leaf.code.len() - 4..], 0x4e80_0020_u32.to_be_bytes(), "it ends by its return");
+        for (name, callee) in [("F_00001020", "F_00002000"), ("F_00001060", "F_00001020")] {
+            let function = &functions[name];
+            let [(at, called)] = &function.calls[..] else { panic!("{name} has the calls {:?}", function.calls) };
+            assert_eq!((called.as_str(), function.other), (callee, None));
+            let word = |at: usize| u32::from_be_bytes(function.code[at..at + 4].try_into().unwrap());
+            assert_eq!((word(*at), word(at + 4)), (0x4800_0001, NOP), "a call to fill in, and the room after it");
+        }
+    }
+
+    #[test]
+    fn what_the_own_back_end_refuses_is_named() {
+        let why = own_object("define <4 x i32> @F_00001000(<4 x i32> %a) {\n  ret <4 x i32> %a\n}\n").unwrap_err();
+        assert!(why.contains("vector"), "{why}");
     }
 }

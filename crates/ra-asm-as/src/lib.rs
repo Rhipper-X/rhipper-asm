@@ -11,7 +11,8 @@
 //! could not fill in. A branch to a label of the same section is filled in; an absolute address,
 //! or a symbol of another section or of no section, is left to the linker. [`Object::image`]
 //! fills in the rest for a program that is one file, and [`Object::to_elf`] writes the object as
-//! the relocatable ELF file a linker reads.
+//! the relocatable ELF file a linker reads ([`Object::to_elf64`] for the 64-bit PowerPC, whose
+//! objects are of 64 bits).
 //!
 //! A source line is labels (`name:`), then a directive or an instruction, then a comment (`//` or
 //! `;` on both machines, `#` on MIPS, `!` on the SH). The directives:
@@ -77,8 +78,10 @@
 //! `.quad` may name a symbol, `.quad .TOC.@tocbase` is the base of the table of contents (the
 //! second doubleword of a function's descriptor in `.opd`), `.tc name[TC], value` is an entry of
 //! that table, and a 16-bit operand may be a distance from it (`name@toc`, `name@toc@ha`,
-//! `name@toc@l`) or from a thread's pointer to its own data (`name@tprel` and its halves). [`Object::to_elf64`] writes such an object as the 64-bit ELF file its linker
-//! reads.
+//! `name@toc@l`) or from a thread's pointer to its own data (`name@tprel` and its halves).
+//! [`Object::to_elf64`] writes such an object as the 64-bit ELF file its linker reads.
+//! [`Object::image`] puts the table's base 0x8000 past the start of `.toc`, and sends a call of
+//! a descriptor in `.opd` to the code it names.
 //!
 //! 32-bit ARM ([`Cpu::Arm`], little-endian: the ARM7TDMI, the ARM946E-S and the ARM11) has its
 //! encodings in this crate, since `ra-asm-arm64`'s ARM and Thumb decoders read a word as an

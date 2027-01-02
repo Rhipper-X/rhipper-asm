@@ -339,6 +339,31 @@ impl Parser {
         Ok((ty, value))
     }
 
+    /// The newest printer's words for an infinity and for what is no number: `+inf`, `+qnan`, and
+    /// with the bits of the fraction below its highest one `+nan(0x5)` and, signalling,
+    /// `+snan(0x5)`.
+    fn no_number(&mut self, ty: &Type, word: &str, line: u32) -> Res<Const> {
+        let fraction = if *ty == Type::Float { 23 } else { 52 };
+        let quiet = 1u64 << (fraction - 1);
+        let (negative, kind) = (word.starts_with('-'), &word[1..]);
+        let refuse = || Error::at(line, format!("the constant `{word}` of this type"));
+        let mut low = 0;
+        if matches!(kind, "nan" | "snan") {
+            self.expect('(')?;
+            let Tok::Hex(bits) = self.next() else { return Err(refuse()) };
+            self.expect(')')?;
+            low = bits;
+        }
+        // A constant is kept as a double, and making one of a signalling single quiets it.
+        if low >= quiet || (kind == "snan" && (low == 0 || *ty == Type::Float)) {
+            return Err(refuse());
+        }
+        let low = if matches!(kind, "nan" | "qnan") { low | quiet } else { low };
+        // A double has the single's fraction at its top.
+        let bits = u64::from(negative) << 63 | 0x7ff << 52 | low << (52 - fraction);
+        Ok(Const::Float(f64::from_bits(bits)))
+    }
+
     fn constant(&mut self, ty: &Type) -> Res<Const> {
         let line = self.line();
         Ok(match self.next() {
@@ -347,6 +372,11 @@ impl Parser {
                 #[allow(clippy::cast_precision_loss)]
                 Type::Float | Type::Double => Const::Float(value as f64),
                 Type::Int(bits) if *bits < 64 => Const::Int(value as u64 & ((1u64 << bits) - 1)),
+                // A constant keeps 64 bits: one of a wider type is taken where those hold it
+                // with nothing but zeros above.
+                Type::Int(bits) if *bits > 64 && !(0..=i128::from(u64::MAX)).contains(&value) => {
+                    return Err(Error::at(line, format!("a constant of type i{bits} that 64 bits without a sign do not hold")));
+                }
                 _ => Const::Int(value as u64),
             },
             Tok::Fp(value) => Const::Float(value),
@@ -369,6 +399,9 @@ impl Parser {
                 "null" => Const::Null,
                 "zeroinitializer" => Const::Zero,
                 "undef" | "poison" => Const::Undef,
+                "+inf" | "-inf" | "+qnan" | "-qnan" | "+nan" | "-nan" | "+snan" | "-snan" if matches!(ty, Type::Float | Type::Double) => {
+                    self.no_number(ty, &word, line)?
+                }
                 // The newer printer's form of a number it cannot write in decimal: the bits
                 // of the value in its own type, eight digits for a single and sixteen for a
                 // double.
@@ -408,8 +441,10 @@ impl Parser {
                     self.expect(',')?;
                     let (right, b) = self.typed_const()?;
                     self.expect(')')?;
-                    if left != Type::Int(32) || right != Type::Int(32) || *ty != Type::Int(32) {
-                        return Err(Error::at(line, format!("a constant `{word}` that is not of 32 bits")));
+                    // Of 32 bits, or of a pointer's, which are the same unless the layout says 64.
+                    let bits = 8 * self.module.layout.ptr_bytes as u32;
+                    if left != *ty || right != *ty || !(*ty == Type::Int(32) || *ty == Type::Int(bits)) {
+                        return Err(Error::at(line, format!("a constant `{word}` that is not of 32 bits or of a pointer's")));
                     }
                     Const::Arith { sub: word == "sub", a: Box::new(a), b: Box::new(b) }
                 }
@@ -419,9 +454,12 @@ impl Parser {
                     self.expect_word("to")?;
                     let to = self.ty()?;
                     self.expect(')')?;
-                    let word_sized = |ty: &Type| matches!(ty, Type::Ptr | Type::Int(32));
+                    // Between a pointer and an integer of its size, which is 32 bits unless the
+                    // layout before this line says 64.
+                    let bits = 8 * self.module.layout.ptr_bytes as u32;
+                    let word_sized = |ty: &Type| *ty == Type::Ptr || *ty == Type::Int(bits);
                     if !word_sized(&from) || !word_sized(&to) {
-                        return Err(Error::at(line, format!("a constant `{word}` between types that are not of 32 bits")));
+                        return Err(Error::at(line, format!("a constant `{word}` between types that are not of {bits} bits")));
                     }
                     Const::Cast(Box::new(inner))
                 }
@@ -452,12 +490,6 @@ impl Parser {
             self.next();
             return Ok(Value::Local(id));
         }
-        if matches!(self.peek(), Tok::Punct('[' | '{' | '<')) || matches!(self.peek(), Tok::CStr(_)) {
-            return self.err("an aggregate as an instruction's operand");
-        }
-        if self.is_word("zeroinitializer") && !matches!(ty, Type::Int(_) | Type::Ptr | Type::Float | Type::Double) {
-            return self.err("an aggregate as an instruction's operand");
-        }
         Ok(Value::Const(self.constant(ty)?))
     }
 
@@ -475,6 +507,16 @@ impl Parser {
             self.at -= 1;
             self.unexpected("a block's name")
         }
+    }
+
+    /// The indices of an `extractvalue` or an `insertvalue`, each after a comma.
+    fn path(&mut self) -> Res<Vec<u32>> {
+        let mut path = Vec::new();
+        while self.is_punct(',') && matches!(self.toks[self.at + 1].0, Tok::Int(_)) {
+            self.next();
+            path.push(self.int()? as u32);
+        }
+        if path.is_empty() { self.unexpected("an index") } else { Ok(path) }
     }
 
     /// `, align N`, when it is next.
@@ -763,13 +805,29 @@ impl Parser {
                     self.flags(&["ccc", "fastcc", "coldcc"]);
                     let ret_attrs = self.attrs()?;
                     let ret = self.ty()?;
+                    // The type of the function, which a call of one with a variable number of
+                    // arguments states.
+                    let mut variadic = false;
                     if self.eat('(') {
-                        self.skip_group('(', ')')?;
+                        let mut depth = 1;
+                        while depth > 0 {
+                            match self.next() {
+                                Tok::Punct('(') => depth += 1,
+                                Tok::Punct(')') => depth -= 1,
+                                Tok::Ellipsis => variadic = true,
+                                Tok::Eof => return self.err("`(` with no `)`"),
+                                _ => {}
+                            }
+                        }
                     }
                     let callee = match self.next() {
                         Tok::Global(name) => Value::Const(Const::Global(name)),
                         Tok::Local(name) => Value::Local(self.names.local(&name)),
-                        Tok::Ident(word) if word == "asm" => return Err(Error::at(line, "inline assembly")),
+                        Tok::Ident(word) if word == "asm" => {
+                            let kind = self.assembly(line, ret)?;
+                            self.trailer(self.last_line())?;
+                            return Ok(Inst { dst, kind, line });
+                        }
                         tok => return Err(Error::at(line, format!("a call of {}", Self::describe(&tok)))),
                     };
                     self.expect('(')?;
@@ -799,13 +857,55 @@ impl Parser {
                             }
                         }
                     }
-                    InstKind::Call { ret, ret_attrs, callee, args }
+                    InstKind::Call { ret, ret_attrs, callee, args, variadic }
+                }
+                "extractvalue" => {
+                    let (ty, agg) = self.typed_value()?;
+                    InstKind::Extract { ty, agg, path: self.path()? }
+                }
+                "insertvalue" => {
+                    let (ty, agg) = self.typed_value()?;
+                    self.expect(',')?;
+                    let (part, value) = self.typed_value()?;
+                    InstKind::Insert { ty, agg, part, value, path: self.path()? }
                 }
                 _ => return Err(Error::at(line, format!("the instruction `{op}`"))),
             }
         };
         self.trailer(self.last_line())?;
         Ok(Inst { dst, kind, line })
+    }
+
+    /// An inline assembly after its `asm`: the words that say how it is run, the text, the
+    /// constraints and the operands.
+    fn assembly(&mut self, line: u32, ret: Type) -> Res<InstKind> {
+        while let Some(word) = self.word() {
+            match word {
+                "sideeffect" | "alignstack" | "unwind" => {
+                    self.next();
+                }
+                _ => return Err(Error::at(line, format!("inline assembly with `{word}`"))),
+            }
+        }
+        let (Tok::Str(text), Tok::Punct(','), Tok::Str(constraints)) = (self.next(), self.next(), self.next()) else {
+            return Err(Error::at(line, "inline assembly with no text or no constraints"));
+        };
+        self.expect('(')?;
+        let mut args = Vec::new();
+        if !self.eat(')') {
+            loop {
+                let ty = self.ty()?;
+                self.attrs()?;
+                let value = self.value(&ty)?;
+                args.push((ty, value));
+                if !self.eat(',') {
+                    self.expect(')')?;
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&text).into_owned();
+        Ok(InstKind::Asm { ret, text, constraints: String::from_utf8_lossy(&constraints).into_owned(), args })
     }
 
     fn function(&mut self) -> Res<()> {
@@ -991,8 +1091,9 @@ impl Parser {
     }
 
     fn layout(&mut self, text: &str) -> Res<()> {
-        let mut layout = Layout { big_endian: false, i64_align: 4, f64_align: 8 };
-        let mut pointer = None;
+        let mut layout = Layout { big_endian: false, i64_align: 4, f64_align: 8, ptr_bytes: 8 };
+        // A layout that says nothing of pointers has them of 64 bits.
+        let mut pointer = Some(64);
         for part in text.split('-') {
             let mut fields = part.split(':');
             let head = fields.next().unwrap_or("");
@@ -1006,11 +1107,15 @@ impl Parser {
                 _ => {}
             }
         }
-        if pointer != Some(32) {
-            return self.err("a data layout whose pointers are not of 32 bits");
+        // Whether the pointers are the processor's is for the one who knows the processor.
+        match pointer {
+            Some(32) => layout.ptr_bytes = 4,
+            Some(64) => layout.ptr_bytes = 8,
+            _ => return self.err("a data layout whose pointers are not of 32 bits or of 64"),
         }
         self.module.layout = layout;
         self.module.layout_given = true;
+        self.module.layout_line = self.last_line();
         Ok(())
     }
 
@@ -1058,8 +1163,9 @@ impl Parser {
 /// Reads a module. What the reader does not take is refused with its line.
 pub fn parse(source: &str) -> Result<Module, Error> {
     let module = Module {
-        layout: Layout { big_endian: false, i64_align: 4, f64_align: 4 },
+        layout: Layout { big_endian: false, i64_align: 4, f64_align: 4, ptr_bytes: 4 },
         layout_given: false,
+        layout_line: 0,
         types: HashMap::new(),
         globals: Vec::new(),
         functions: Vec::new(),

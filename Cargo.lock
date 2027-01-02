@@ -2204,6 +2204,7 @@ name = "ra-asm-backend"
 version = "0.2.0"
 dependencies = [
  "ra-asm-as",
+ "ra-asm-ppc",
  "ra-asm-sh",
 ]
 
@@ -2564,6 +2565,8 @@ dependencies = [
  "mimalloc",
  "ra-asm-analysis",
  "ra-asm-arch",
+ "ra-asm-as",
+ "ra-asm-backend",
  "ra-asm-emit",
  "ra-asm-format",
  "ra-asm-host",

@@ -92,6 +92,14 @@ pub(crate) fn lex(source: &str) -> Result<Vec<(Tok, u32)>, Error> {
             at += bytes[at..].iter().take_while(|&&c| c != b'\n').count();
             continue;
         }
+        // The printer's words beside a number, as `/* (nan inf) */`.
+        if bytes[at..].starts_with(b"/*") {
+            let Some(length) = source[at + 2..].find("*/") else { return Err(Error::at(line, "a comment with no end")) };
+            let end = at + 2 + length + 2;
+            line += bytes[at..end].iter().filter(|&&c| c == b'\n').count() as u32;
+            at = end;
+            continue;
+        }
         line_start = false;
         match c {
             b'%' | b'@' | b'!' if bytes.get(at + 1).is_some_and(|&c| is_ident(c) || c == b'"') => {
@@ -153,8 +161,8 @@ pub(crate) fn lex(source: &str) -> Result<Vec<(Tok, u32)>, Error> {
                 out.push((tok, line));
                 at = end;
             }
-            _ if is_ident(c) => {
-                let end = at + bytes[at..].iter().take_while(|&&c| is_ident(c)).count();
+            _ if is_ident(c) || (c == b'+' && bytes.get(at + 1).is_some_and(u8::is_ascii_alphabetic)) => {
+                let end = at + 1 + bytes[at + 1..].iter().take_while(|&&c| is_ident(c)).count();
                 let text = source[at..end].to_owned();
                 if bytes.get(end) == Some(&b':') {
                     out.push((Tok::Label(text), line));

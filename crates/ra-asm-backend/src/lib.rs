@@ -4,7 +4,9 @@
 //! stock `clang` and `opt` as far as optimized IR, for any 32-bit target of the processor's
 //! byte order, and [`compile`] takes the textual IR from there to assembly in the syntax of
 //! `ra-asm-as`. The processors are [`SuperH::Sh4`] (the Dreamcast's: little-endian, with its
-//! floating-point unit) and [`SuperH::Sh2`] (the Saturn's: big-endian, integers only).
+//! floating-point unit) and [`SuperH::Sh2`] (the Saturn's: big-endian, integers only). A third,
+//! [`PowerPc64`], is of 64 bits and has a section of its own below; the rest of this page is
+//! of the 32-bit ones.
 //!
 //! # The parts
 //!
@@ -36,8 +38,8 @@
 //!   are dropped.
 //! - Constants: numbers, `null`, `undef` and `poison` (made zero), `zeroinitializer`, strings,
 //!   arrays and structs, the address of a global, and `getelementptr`, `ptrtoint`, `inttoptr`
-//!   and `bitcast` of one. An `add` or `sub` of two 32-bit constants is taken as an operand of
-//!   an instruction and not in an initializer.
+//!   and `bitcast` of one. An `add` or `sub` of two constants of 32 bits (or of a pointer's) is
+//!   taken as an operand of an instruction and not in an initializer.
 //! - Globals and functions: defined or declared, `internal` and `private` ones without a
 //!   `.global`. `weak` and `linkonce` definitions are plain global ones. The calling
 //!   conventions `ccc`, `fastcc` and `coldcc` are all the C one. `signext` and `zeroext` are
@@ -141,6 +143,48 @@
 //!   floating-point unit's, and otherwise only what the SH-4 code uses.
 //! - The `f0x` spelling of floating-point constants in the newest LLVM (the bits of the value
 //!   in its own type), which the reader takes beside the older spellings.
+//!
+//! # The 64-bit PowerPC
+//!
+//! [`PowerPc64`] is a processor LLVM does have a back end for: the target is here so that C
+//! this project writes for a console of that processor needs nothing of LLVM past the IR. It
+//! takes the IR of `clang --target=powerpc64-unknown-linux-gnu`, and what differs from the
+//! above follows from its [`Caps`]:
+//!
+//! - The word is 64 bits ([`Caps::word`]): an `i64` and a pointer are one register, and the
+//!   integer of two registers is the `i128`, which has `add`, `sub`, `mul`, the logic, the
+//!   compares and the shifts by a constant, and no more. The data layout's pointers must be of
+//!   64 bits.
+//! - The processor divides, reads memory at any alignment, and aligns its stack to 16: no
+//!   helper of the runtime is called, and an `alloca` may be aligned to 16.
+//! - Beside the intrinsics above: `llvm.ctlz`, `llvm.ctpop`, `llvm.cttz` of 32 and 64 bits,
+//!   `llvm.fma` (and `llvm.fmuladd` as one instruction), `llvm.trap`, `llvm.eh.dwarf.cfa`,
+//!   `llvm.fshl` and `llvm.fshr` of 8 to 64 bits by any count, `llvm.ucmp` and `llvm.scmp`,
+//!   `llvm.{uadd,usub,sadd,ssub}.sat`, and `llvm.{uadd,usub,umul,sadd,ssub,smul}.with.overflow`
+//!   of integers of one register (a product: of half of one, or of a whole one).
+//! - `llvm.bitreverse` of integers of one register, and `llvm.is.fpclass`.
+//! - Structs and arrays of up to 64 parts as values: `extractvalue`, `insertvalue`, `load`,
+//!   `store`, `phi`, `select`, `freeze`, and an argument, each part of which is an argument of
+//!   its own. A function's result is never one.
+//! - Inline assembly (`call ... asm`), its results a struct where there are several: the text
+//!   is handed to the assembler with the operands written in. The constraints are `r`, `b`,
+//!   `f`, `i`, a register by name, `=` and `=&` before one of those, a number that ties an
+//!   operand to a result, and `~{...}` for what is destroyed.
+//!
+//! The calling convention is the first ABI's: a function's name is its descriptor in `.opd`,
+//! `r2` is the table of contents, through which every address of a global is read, arguments
+//! are doublewords of one list whose first eight are `r3` to `r10`, with `f1` to `f13` for the
+//! floating-point ones, a result is in `r3` or `f1`, and `r14` to `r31` and `f14` to `f31` are
+//! kept by the callee. The frame is described in the target's own module. `r0`, `f0` and the
+//! condition register's first field are the target's scratch; nothing is kept in the fields of
+//! the condition register a callee must keep.
+//!
+//! The encodings are the repository's own: the tests assemble the text with `ra-asm-as` and
+//! run it on `ra-asm-ppc`'s interpreter. These are from memory of the ABI's public document,
+//! and nothing here checks them against another compiler's code: that a single in the list is
+//! the second half of its doubleword, that a callee of any number of arguments finds its
+//! floating-point ones in the list and the general registers, and the order in which a call
+//! through a descriptor loads the table of contents and the environment.
 
 #![allow(clippy::doc_markdown, reason = "SuperH is the name of the processors, not of an item")]
 
@@ -150,6 +194,7 @@ mod legalize;
 mod lex;
 pub mod lir;
 mod ll;
+mod ppc64;
 pub mod regalloc;
 mod sh;
 mod target;
@@ -158,6 +203,7 @@ use std::fmt;
 
 pub use legalize::lower;
 pub use ll::parse;
+pub use ppc64::PowerPc64;
 pub use sh::SuperH;
 pub use target::{Caps, Target};
 
@@ -197,6 +243,8 @@ pub fn compile(source: &str, target: &dyn Target) -> Result<String, Error> {
     let caps = target.caps();
     if !module.layout_given {
         module.layout = target.layout();
+    } else if 8 * module.layout.ptr_bytes != u64::from(caps.word) {
+        return Err(Error::at(module.layout_line, format!("a data layout whose pointers are not of {} bits", caps.word)));
     } else if module.layout.big_endian != caps.big_endian {
         return Err(Error::at(0, "the module's data layout is of the other byte order than the processor's"));
     }
