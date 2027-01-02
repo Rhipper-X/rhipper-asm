@@ -21,8 +21,13 @@ use super::draw::{self, FLOATS, Four, HALVES, Pass, SMALL, Sampler, Vertex};
 use super::memory::Memory;
 use super::place::{self, Plan};
 use super::shade;
-use crate::vulkan::raster::{self, Frame, Image, Mix, Module, Painter, Pipeline, Shader, Target};
+use crate::vulkan::raster::{self, Frame, Image, Made, Mix, Module, Painter, Pipeline, Sets, Shader, Target};
 use crate::vulkan::{Buffer, Device, Use};
+
+/// The file, in the folder shaders are kept in, of what the graphics processor made of them.
+const KEPT: &str = "made.bin";
+/// How many shapes wait to be drawn at the most before the graphics processor is given them.
+const WAITING: u32 = 4096;
 
 /// The bytes of vertices, numbers and texels that can wait to be drawn with, and of a picture
 /// that can be read back.
@@ -110,10 +115,41 @@ struct Look {
     write: [bool; 4],
 }
 
+/// What tells one thing said of what a shader reads from another: the shader, how many bytes
+/// its pixel's numbers and its vertex's are, and its textures with how each is read.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Said {
+    program: (u64, u64),
+    sizes: [usize; 2],
+    read: [(vk::ImageView, vk::Sampler); 16],
+}
+
+/// Which of a shape's vertices its triangles are made of, three each.
+#[derive(Clone, Copy)]
+pub(super) enum Corners<'a> {
+    /// The numbers of the vertices, among those given.
+    Named(&'a [u32]),
+    /// Those of a shape of a kind with so many vertices, given in the order the shape has them.
+    Run(u32, u32),
+}
+
 /// The renderer. What waits on the graphics processor is first, to be let go of first.
 pub struct Gpu {
+    /// The commands being written, and those the graphics processor was given last.
     painter: Painter,
+    other: Painter,
+    /// How many shapes the commands not yet given draw.
+    waiting: u32,
+    sets: Sets,
+    said: HashMap<Said, vk::DescriptorSet>,
+    /// What the graphics processor makes of shaders, kept in the folder between runs, and
+    /// whether this run added to it.
+    kept: Made,
+    added: bool,
     pipelines: HashMap<Look, Pipeline>,
+    /// For each kind of shape, the corners of one whose vertices are in order, for so many
+    /// vertices: a shape of fewer has the first of the same corners.
+    runs: HashMap<u32, (Buffer, u32)>,
     /// The shaders of one kind each, by the names of the files they are kept in, and those
     /// put together, by the shapes of the pixel's program and the vertex's.
     modules: HashMap<String, Result<Arc<Module>, String>>,
@@ -130,6 +166,8 @@ pub struct Gpu {
     /// The picture being drawn to, if commands to draw to one were started.
     open: Option<usize>,
     scratch: Vec<u8>,
+    /// The bytes of a shape's numbers, the pixel's and the vertex's, kept from shape to shape.
+    numbers: [Vec<u8>; 2],
     /// Where shaders are kept between runs.
     folder: Option<PathBuf>,
     /// How many shaders were made in this run, and how many were found made.
@@ -211,14 +249,20 @@ fn length(texture: &Sampler) -> u32 {
     if texture.rows && texture.pitch != 0 { texture.pitch.saturating_mul(height) } else { (width * height).saturating_mul(each) }
 }
 
+/// A number that tells bytes from others. Four words are taken at a time, each into a number
+/// of its own, so that one does not wait for the one before it.
 fn hash(bytes: &[u8]) -> u64 {
-    let mut hash = 0x9e37_79b9_7f4a_7c15u64;
-    let (words, rest) = bytes.as_chunks::<8>();
-    for word in words {
-        hash = (hash ^ u64::from_le_bytes(*word)).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+    const BY: u64 = 0x0000_0100_0000_01b3;
+    let mut four = [0x9e37_79b9_7f4a_7c15u64, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for block in blocks {
+        for (one, word) in four.iter_mut().zip(block.as_chunks::<8>().0) {
+            *one = (*one ^ u64::from_le_bytes(*word)).wrapping_mul(BY).rotate_left(29);
+        }
     }
+    let mut hash = four.iter().fold(bytes.len() as u64, |all, one| (all ^ one).wrapping_mul(BY).rotate_left(29));
     for byte in rest {
-        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(BY).rotate_left(29);
     }
     hash
 }
@@ -234,6 +278,9 @@ impl Gpu {
         if let Some(folder) = &folder {
             std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
         }
+        let before = folder.as_ref().and_then(|folder| std::fs::read(folder.join(KEPT)).ok()).unwrap_or_default();
+        let kept = Made::new(&device, &before)?;
+        let sets = Sets::new(&device)?;
         // A texture that is not there reads as black that lets nothing through.
         painter.begin()?;
         painter.ready(&blank);
@@ -242,6 +289,14 @@ impl Gpu {
         painter.barrier();
         Ok(Self {
             painter,
+            other: Painter::new(&device)?,
+            waiting: 0,
+            sets,
+            said: HashMap::new(),
+            kept,
+            added: false,
+            runs: HashMap::new(),
+            numbers: [Vec::new(), Vec::new()],
             pipelines: HashMap::new(),
             modules: HashMap::new(),
             programs: HashMap::new(),
@@ -276,13 +331,39 @@ impl Gpu {
         }
     }
 
-    /// Has the graphics processor do all that was asked of it, and starts over.
+    /// Has the graphics processor do all that was asked of it, waits until it has, and starts
+    /// over: what it copied can be read, and nothing it was given is in use any more.
     fn flush(&mut self) -> Result<(), String> {
-        self.close();
-        self.painter.give()?;
-        self.painter.begin()?;
+        self.pass()?;
+        self.other.wait()?;
         self.used = 0;
         Ok(())
+    }
+
+    /// Gives the graphics processor what was asked of it so far, and goes on asking while it
+    /// does that. There are two lists of commands for this: the one written next is the one
+    /// given the time before, which is all that is waited for. The bytes put for the graphics
+    /// processor stay where they are, and more are put after them.
+    fn pass(&mut self) -> Result<(), String> {
+        self.close();
+        self.painter.give()?;
+        std::mem::swap(&mut self.painter, &mut self.other);
+        self.painter.begin()?;
+        self.waiting = 0;
+        Ok(())
+    }
+
+    /// A picture is complete: the graphics processor starts on it now, and not when the next
+    /// one needs something of it and has to wait for all of this one.
+    pub(super) fn asked(&mut self) -> Result<(), String> {
+        self.pass()
+    }
+
+    /// Lets go of all that was said of what shaders read: a texture or a picture some of it
+    /// names is about to go. The graphics processor is to be done with all it was given.
+    fn forget(&mut self) -> Result<(), String> {
+        self.said.clear();
+        self.sets.forget()
     }
 
     /// Makes sure so many bytes can be put.
@@ -328,22 +409,47 @@ impl Gpu {
     pub(super) fn settle(&mut self, memory: &mut Memory, at: u32, length: u32) -> Result<(), String> {
         while let Some(which) = self.surfaces.iter().position(|surface| surface.state == State::Newer && surface.is_over(at, length)) {
             self.close();
-            let surface = &self.surfaces[which];
+            self.painter.download(&self.surfaces[which].image, &self.back, 0);
+            self.flush()?;
+            let surface = &mut self.surfaces[which];
             let row = (surface.size[0] * draw::pixel_size(surface.form)) as usize;
-            let bytes = row * surface.size[1] as usize;
-            self.painter.download(&surface.image, &self.back, 0);
-            self.painter.give()?;
-            self.painter.wait()?;
-            let mut pixels = self.back.bytes(0, bytes).to_vec();
+            let mut pixels = std::mem::take(&mut self.scratch);
+            pixels.clear();
+            pixels.extend_from_slice(self.back.bytes(0, row * surface.size[1] as usize));
             turned(&mut pixels, surface.form);
             for (y, row) in pixels.chunks_exact(row).enumerate() {
                 let _ = memory.write(surface.at + y as u32 * surface.pitch, row);
             }
-            self.surfaces[which].state = State::Same;
-            self.painter.begin()?;
-            self.used = 0;
+            surface.state = State::Same;
+            self.scratch = pixels;
         }
         Ok(())
+    }
+
+    /// Gives the display a picture as the graphics processor has it: the pixels of its first
+    /// rows and columns, red, green and blue in the three low bytes of each. The memory is left
+    /// as it is. Gives whether it did, which it does when the graphics processor has the newer
+    /// pixels of all of the picture, four bytes each, and of nothing else that is there.
+    pub(super) fn shown(&mut self, at: u32, pitch: u32, size: [u32; 2], pixels: &mut [u32]) -> Result<bool, String> {
+        let length = pitch.saturating_mul(size[1]);
+        let mut newer =
+            self.surfaces.iter().enumerate().filter(|(_, surface)| surface.state == State::Newer && surface.is_over(at, length));
+        let (Some((which, surface)), None) = (newer.next(), newer.next()) else { return Ok(false) };
+        let whole = surface.at == at && surface.pitch == pitch && surface.size[0] >= size[0] && surface.size[1] >= size[1];
+        if !whole || format(surface.form) != vk::Format::B8G8R8A8_UNORM || size[0] == 0 {
+            return Ok(false);
+        }
+        self.close();
+        self.painter.download(&self.surfaces[which].image, &self.back, 0);
+        self.flush()?;
+        let row = self.surfaces[which].size[0] as usize * 4;
+        let read = self.back.bytes(0, row * size[1] as usize);
+        for (to, from) in pixels.chunks_exact_mut(size[0] as usize).zip(read.chunks_exact(row)) {
+            for (pixel, bytes) in to.iter_mut().zip(from.as_chunks::<4>().0) {
+                *pixel = u32::from_le_bytes(*bytes) & 0xff_ffff;
+            }
+        }
+        Ok(true)
     }
 
     /// The memory was written to here by something else than the graphics processor.
@@ -386,7 +492,7 @@ impl Gpu {
         }
         if many || self.surfaces.iter().any(|surface| surface.is_over(at, length)) {
             self.flush()?;
-            self.painter.wait()?;
+            self.forget()?;
             self.surfaces.retain(|surface| !many && !surface.is_over(at, length));
         }
         if !self.targets.contains_key(&form) {
@@ -491,7 +597,7 @@ impl Gpu {
     /// The shaders for a pixel's program and for the vertex's that goes with it, or for vertices
     /// the host has placed.
     fn program(&mut self, pass: &Pass, vertex: Option<&Plan>) -> Result<((u64, u64), Arc<Shader>), String> {
-        let key = (shade::shape(&pass.steps, pass.half), vertex.map_or(0, |plan| plan.shape));
+        let key = (pass.shape, vertex.map_or(0, |plan| plan.shape));
         if let Some(known) = self.programs.get(&key) {
             return Ok((key, known.clone()));
         }
@@ -541,14 +647,18 @@ impl Gpu {
         pass: &Pass,
         size: [u32; 2],
         points: Points<'_>,
-        corners: &[u32],
+        corners: Corners<'_>,
         turn: u64,
     ) -> Result<(), String> {
         if !pass.more.is_empty() {
             return Err("several pictures drawn to at once".to_owned());
         }
         let Some(part) = Self::part(pass.clip, size) else { return Ok(()) };
-        if corners.is_empty() {
+        let count = match corners {
+            Corners::Named(named) => named.len() as u32,
+            Corners::Run(primitive, vertices) => draw::cornered(primitive, vertices).ok_or("a shape of a kind that is not known")?,
+        };
+        if count == 0 {
             return Ok(());
         }
         let plan = match &points {
@@ -559,26 +669,42 @@ impl Gpu {
         let (key, program) = self.program(pass, plan)?;
         self.spent[0] += clock.elapsed();
         let clock = std::time::Instant::now();
-        if !self.painter.has_room() {
-            self.flush()?;
+        if self.waiting >= WAITING {
+            self.pass()?;
         }
         if self.textures.len() >= TEXTURES {
             self.flush()?;
-            self.painter.wait()?;
+            self.forget()?;
             self.textures.clear();
         }
         let target = self.surface(memory, pass.at, pass.pitch, pass.form, size)?;
         let size = self.surfaces[target].size;
+        // The corners of a shape whose vertices are in order are kept for every such shape: for
+        // one of more vertices than any before, they are made anew for twice as many.
+        if let Corners::Run(primitive, vertices) = corners
+            && self.runs.get(&primitive).is_none_or(|(_, most)| *most < vertices)
+        {
+            let most = vertices.next_power_of_two().max(1 << 12) * 2;
+            let all = draw::corners(primitive, &(0..most).collect::<Vec<u32>>(), None).ok_or("a shape of a kind that is not known")?;
+            let mut buffer = Buffer::new(&self.device, all.len() * 4, Use::Upload)?;
+            buffer.write(0, bytes_of(&all));
+            // The ones kept before may still be drawn with.
+            self.flush()?;
+            self.runs.insert(primitive, (buffer, most));
+        }
         self.spent[1] += clock.elapsed();
         let clock = std::time::Instant::now();
         // What the shader reads: the test of alpha, each texture's size and order, its numbers.
         let bounded = pass.form != HALVES && pass.form != FLOATS;
         let test =
             [pass.alpha.map_or(7.0, |(how, _)| (how & 7) as f32), pass.alpha.map_or(0.0, |(_, against)| against), f32::from(bounded), 0.0];
-        let mut numbers: Vec<u8> = test.iter().flat_map(|part| part.to_le_bytes()).collect();
+        let [mut numbers, mut place] = std::mem::take(&mut self.numbers);
+        numbers.clear();
+        place.clear();
+        numbers.extend(test.iter().flat_map(|part| part.to_le_bytes()));
         let mut units = [([1f32, 1.0, 0.0, 0.0], [-1e30f32, -1e30, 1e30, 1e30], 0xaae4u32); 16];
-        let mut read = Vec::new();
-        for &unit in &program.textures {
+        let mut read = [(vk::ImageView::null(), vk::Sampler::null()); 16];
+        for (nth, &unit) in program.textures.iter().enumerate() {
             let texture = &pass.samplers[unit as usize];
             let (width, height) = (texture.width as f32, texture.height as f32);
             let mut view = self.blank.view;
@@ -626,7 +752,7 @@ impl Gpu {
                 };
                 self.samplers.insert(how, raster::Sampler::new(&self.device, [mode(how.0), mode(how.1)], how.2)?);
             }
-            read.push((view, self.samplers[&how].raw));
+            *read.get_mut(nth).ok_or("a shader that reads more textures than there are")? = (view, self.samplers[&how].raw);
         }
         self.spent[2] += clock.elapsed();
         let clock = std::time::Instant::now();
@@ -641,7 +767,7 @@ impl Gpu {
         // The chip's own scale and offset make a place in the picture, which is put back as the
         // graphics processor wants it: from one edge to the other is two.
         let (across, down) = (2.0 / size[0] as f32, 2.0 / size[1] as f32);
-        let (placed, place, inputs): (Vec<u8>, Vec<u8>, u32);
+        let (placed, inputs): (Vec<u8>, u32);
         let points: &[u8] = match points {
             Points::Placed(vertices) => {
                 let mut all: Vec<u8> = Vec::with_capacity(vertices.len() * 16 * (2 + shade::GIVEN.len()));
@@ -656,28 +782,21 @@ impl Gpu {
                         push(vertex[draw::given(input)]);
                     }
                 }
-                (placed, place, inputs) = (all, Vec::new(), 2 + shade::GIVEN.len() as u32);
+                (placed, inputs) = (all, 2 + shade::GIVEN.len() as u32);
                 &placed
             }
             Points::Given { plan, inputs: given, numbers, branches } => {
                 let scale = [pass.scale[0] * across, pass.scale[1] * down, pass.scale[2], 0.0];
                 let offset = [pass.offset[0] * across, pass.offset[1] * down, pass.offset[2], 0.0];
-                let mut all: Vec<u8> = scale.iter().chain(&offset).flat_map(|part| part.to_le_bytes()).collect();
-                all.extend([branches, 0, 0, 0].iter().flat_map(|part| part.to_le_bytes()));
+                place.extend(scale.iter().chain(&offset).flat_map(|part| part.to_le_bytes()));
+                place.extend([branches, 0, 0, 0].iter().flat_map(|part| part.to_le_bytes()));
                 for n in 0..plan.numbers {
-                    all.extend(numbers.get(n).copied().unwrap_or_default().iter().flat_map(|part| part.to_le_bytes()));
+                    place.extend(numbers.get(n).copied().unwrap_or_default().iter().flat_map(|part| part.to_le_bytes()));
                 }
-                (placed, place, inputs) = (Vec::new(), all, plan.inputs.len() as u32);
-                let _ = &placed;
+                inputs = plan.inputs.len() as u32;
                 given
             }
         };
-        // SAFETY: numbers of four bytes each are that many bytes, in the host's order, which is
-        // the graphics processor's.
-        let indices: &[u8] = unsafe { std::slice::from_raw_parts(corners.as_ptr().cast(), std::mem::size_of_val(corners)) };
-        self.room(numbers.len() + place.len() + points.len() + indices.len() + 4 * ALIGN)?;
-        let (numbers_at, points_at, indices_at) = (self.put(&numbers), self.put(points), self.put(indices));
-        let place_at = (!place.is_empty()).then(|| self.put(&place));
         self.spent[3] += clock.elapsed();
         let clock = std::time::Instant::now();
         let look = Look { program: key, form: pass.form, mix: pass.blend.then_some((pass.factors, pass.equation)), write: pass.write };
@@ -685,24 +804,72 @@ impl Gpu {
             let mix = look.mix.map(|(factors, ways)| Mix { factors: factors.map(factor), ways: ways.map(way) });
             // The host's graphics processor compiles the shaders for a look when it is first drawn.
             let told = crate::notice::making();
-            let made = Pipeline::new(&program, &self.targets[&pass.form], inputs, mix, pass.write);
+            let made = Pipeline::new(&program, &self.targets[&pass.form], &self.kept, inputs, mix, pass.write);
             told.over(made.is_ok());
             self.pipelines.insert(look, made?);
+            self.added = true;
         }
+        // What the shader reads is said once for the shader and its textures, and kept. All of
+        // it is let go of when there is room for no more, once nothing waits to be drawn with it.
+        let said = Said { program: key, sizes: [numbers.len(), place.len()], read };
+        let set = match self.said.get(&said) {
+            Some(set) => *set,
+            None => {
+                if !self.sets.has_room() {
+                    self.flush()?;
+                    self.forget()?;
+                }
+                let placing = (!place.is_empty()).then_some((&self.staging, place.len()));
+                let set = self.sets.say(&program, (&self.staging, numbers.len()), placing, &read[..program.textures.len()])?;
+                self.said.insert(said, set);
+                set
+            }
+        };
+        self.spent[4] += clock.elapsed();
+        let clock = std::time::Instant::now();
+        // Nothing of the shape is put before there is room for all of it: making room has the
+        // graphics processor do what waits, and start over where the bytes are put.
+        let named = match corners {
+            Corners::Named(named) => bytes_of(named),
+            Corners::Run(..) => &[],
+        };
+        self.room(numbers.len() + place.len() + points.len() + named.len() + 4 * ALIGN)?;
+        let (numbers_at, points_at) = (self.put(&numbers), self.put(points));
+        let place_at = (!place.is_empty()).then(|| self.put(&place));
+        let first = (!named.is_empty()).then(|| (self.put(named) / 4) as u32);
+        self.spent[3] += clock.elapsed();
+        let clock = std::time::Instant::now();
         self.start(target);
-        let placing = place_at.map(|at| (&self.staging, at, place.len()));
-        let set = self.painter.bind(&program, (&self.staging, numbers_at, numbers.len()), placing, &read)?;
-        let count = corners.len() as u32;
-        self.painter.draw(&self.pipelines[&look], &program, set, &self.staging, points_at, indices_at, count, part, pass.constant);
+        let parts = [numbers_at as u32, place_at.unwrap_or(0) as u32];
+        let parts = &parts[..1 + usize::from(place_at.is_some())];
+        let indices = match (corners, first) {
+            (Corners::Run(primitive, _), _) => (&self.runs[&primitive].0, 0, count),
+            (Corners::Named(_), first) => (&self.staging, first.unwrap_or(0), count),
+        };
+        self.painter.draw(&self.pipelines[&look], &program, set, parts, (&self.staging, points_at), indices, part, pass.constant);
         self.surfaces[target].state = State::Newer;
+        self.waiting += 1;
+        self.numbers = [numbers, place];
         self.spent[4] += clock.elapsed();
         Ok(())
     }
 }
 
+/// Numbers of four bytes each as their bytes, in the host's order, which is the graphics
+/// processor's.
+fn bytes_of(numbers: &[u32]) -> &[u8] {
+    // SAFETY: numbers of four bytes each are that many bytes, and any byte is one.
+    unsafe { std::slice::from_raw_parts(numbers.as_ptr().cast(), std::mem::size_of_val(numbers)) }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // Nothing is let go of while the graphics processor may still use it.
-        let _ = self.painter.wait();
+        let _ = (self.painter.wait(), self.other.wait());
+        // What it made of shaders in this run is kept for the next, which otherwise makes the
+        // same again at the first shape drawn with each.
+        if let (true, Some(folder), Ok(bytes)) = (self.added, &self.folder, self.kept.bytes()) {
+            let _ = std::fs::write(folder.join(KEPT), bytes);
+        }
     }
 }

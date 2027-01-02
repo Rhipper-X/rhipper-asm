@@ -90,6 +90,8 @@ pub struct Rsx {
     pub flips: u64,
     /// How many commands were read.
     pub commands: u64,
+    /// What the values of the commands read together are kept in, from one lot to the next.
+    values: Vec<u32>,
     /// How many times each command was read, when that is counted.
     pub census: Option<std::collections::BTreeMap<u32, u64>>,
     /// The pictures whose commands are listed as they are read: from this many shown, to this.
@@ -266,6 +268,7 @@ impl Kernel {
 
     /// A picture a program has finished and asks to have shown.
     fn rsx_ask(&mut self, buffer: u32) {
+        self.draw_asked();
         self.rsx.asked = Some(buffer);
         self.rsx.drawn = self.rsx.draw.every <= 1 || self.rsx.asks % self.rsx.draw.every == 0;
         self.rsx.asks += 1;
@@ -402,12 +405,13 @@ impl Kernel {
                 }
             } else {
                 let (count, first, each) = ((word >> 18) & 0x7ff, (word & 0xfffc) >> 2, u32::from(word & 0x4000_0000 == 0));
-                let mut values = Vec::with_capacity(count as usize);
+                let mut values = std::mem::take(&mut self.rsx.values);
+                values.clear();
                 for n in 0..count {
                     let Some(value) = at(get + 4 + n * 4).and_then(|at| self.memory.u32(at)) else { return };
                     values.push(value);
                 }
-                for (n, value) in values.into_iter().enumerate() {
+                for (n, value) in values.iter().copied().enumerate() {
                     let command = first + each * n as u32;
                     if let Some(register) = self.rsx.context.as_mut().and_then(|context| context.registers.get_mut(command as usize)) {
                         *register = value;
@@ -421,6 +425,7 @@ impl Kernel {
                     }
                     self.rsx_command(command << 2, value);
                 }
+                self.rsx.values = values;
                 get + 4 + count * 4
             };
             self.memory.set_u32(control + GET, next);

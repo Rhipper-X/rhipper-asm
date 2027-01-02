@@ -13,6 +13,11 @@ pub trait Whole {
 
     fn picture(&self) -> Frame;
 
+    /// Says whether the picture of the frames from here on is looked at. A console may leave
+    /// unmade the picture of a frame that is not, where making it costs: each is looked at
+    /// until this says otherwise.
+    fn look(&mut self, _looked: bool) {}
+
     /// The sound since the last time it was asked for, and how many samples of it a second has.
     fn sound(&mut self) -> (Vec<[i16; 2]>, u32);
 
@@ -73,6 +78,8 @@ pub fn quiet(console: &mut dyn Whole, options: &Quiet<'_>) -> Result<u64, String
         while let Some((_, port, state)) = pads.next_if(|(at, ..)| *at <= done) {
             console.hold(*port, *state);
         }
+        // Without a folder for them, only the last picture is anybody's to look at.
+        console.look(options.pictures.is_some() || done + 1 >= options.frames);
         let on = console.frame();
         let (sound, of) = console.sound();
         if options.sound.is_some() {
