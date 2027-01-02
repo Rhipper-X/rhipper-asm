@@ -68,6 +68,18 @@ impl Surface {
             return None;
         }
         let (each, from) = (draw::pixel_size(self.form), texture.at - self.at);
+        // A texture whose texels are not as large as the picture's pixels is of the same bytes
+        // read another way, which only the memory gives.
+        let texel = match texture.form {
+            0x84 => 2,
+            0x85 => 4,
+            0x9a => 8,
+            0x9b => 16,
+            _ => 0,
+        };
+        if texel != each {
+            return None;
+        }
         let (across, down) = (from % self.pitch, from / self.pitch);
         let fits = across % each == 0 && across / each + texture.width <= self.size[0] && down + texture.height <= self.size[1];
         (fits && (texture.height == 1 || texture.pitch == self.pitch)).then_some([across / each, down])
@@ -135,6 +147,9 @@ pub(super) enum Corners<'a> {
 
 /// The renderer. What waits on the graphics processor is first, to be let go of first.
 pub struct Gpu {
+    /// The window the display's picture is shown in, once there is one, or why it is not.
+    #[cfg(windows)]
+    screen: Option<Result<crate::vulkan::present::Screen, String>>,
     /// The commands being written, and those the graphics processor was given last.
     painter: Painter,
     other: Painter,
@@ -270,7 +285,7 @@ fn hash(bytes: &[u8]) -> u64 {
 impl Gpu {
     /// Opens the host's graphics processor. Shaders are kept in `folder` between runs.
     pub fn new(folder: Option<PathBuf>) -> Result<Self, String> {
-        let device = Device::open()?;
+        let device = Device::open_to_show()?;
         let mut painter = Painter::new(&device)?;
         let blank = Image::new(&device, vk::Format::R8G8B8A8_UNORM, [1, 1], false)?;
         let mut staging = Buffer::new(&device, ROOM, Use::Upload)?;
@@ -288,6 +303,8 @@ impl Gpu {
         painter.upload(&staging, 0, &blank);
         painter.barrier();
         Ok(Self {
+            #[cfg(windows)]
+            screen: None,
             painter,
             other: Painter::new(&device)?,
             waiting: 0,
@@ -450,6 +467,67 @@ impl Gpu {
             }
         }
         Ok(true)
+    }
+
+    /// Shows the display's picture in a window of the host's, from where the graphics processor
+    /// keeps it: where the picture is in the memory, its row length and its size, or none while
+    /// the display has none, which is shown black. The picture is as large as fits the window in
+    /// the shape a console's has, each pixel the nearest of its own, and no pixel of it comes
+    /// to the host. When this gives why it cannot, the window is another's to show in.
+    #[cfg(windows)]
+    pub(super) fn show(&mut self, memory: &mut Memory, window: isize, picture: Option<(u32, u32, [u32; 2])>) -> Result<(), String> {
+        // A window that cannot be shown in is asked about once.
+        let device = &self.device;
+        if let Err(why) = self.screen.get_or_insert_with(|| crate::vulkan::present::Screen::new(device, window)) {
+            return Err(why.clone());
+        }
+        let which = match picture {
+            Some((at, pitch, size)) => Some((self.displayed(memory, at, pitch, size)?, size)),
+            None => None,
+        };
+        let Some(Ok(screen)) = &mut self.screen else { return Ok(()) };
+        let Some(taken) = screen.take()? else { return Ok(()) };
+        self.close();
+        let picture = which.map(|(which, size)| {
+            let area = (taken.size[0] as i32, taken.size[1] as i32);
+            let (left, top, width, height) = crate::window::fit(area, (size[0], size[1]));
+            (&self.surfaces[which].image, size, [left, top, left + width, top + height])
+        });
+        self.painter.show(picture, taken.image);
+        self.painter.give_between(&[taken.free], &[taken.written])?;
+        std::mem::swap(&mut self.painter, &mut self.other);
+        self.painter.begin()?;
+        self.waiting = 0;
+        match &mut self.screen {
+            Some(Ok(screen)) => screen.put(&taken),
+            _ => Ok(()),
+        }
+    }
+
+    /// Lets go of the window shown in, which is about to close.
+    #[cfg(windows)]
+    pub(super) fn leave(&mut self) {
+        self.screen = None;
+    }
+
+    /// The display's picture as one the graphics processor keeps: the one it drew, or one made
+    /// of what the memory has where something else wrote the newer pixels.
+    #[cfg(windows)]
+    fn displayed(&mut self, memory: &mut Memory, at: u32, pitch: u32, size: [u32; 2]) -> Result<usize, String> {
+        let length = pitch.saturating_mul(size[1]);
+        let mut newer =
+            self.surfaces.iter().enumerate().filter(|(_, surface)| surface.state == State::Newer && surface.is_over(at, length));
+        if let (Some((which, surface)), None) = (newer.next(), newer.next())
+            && surface.at == at
+            && surface.pitch == pitch
+            && surface.size[0] >= size[0]
+            && surface.size[1] >= size[1]
+            && format(surface.form) == vk::Format::B8G8R8A8_UNORM
+        {
+            return Ok(which);
+        }
+        self.settle(memory, at, length)?;
+        self.surface(memory, at, pitch, draw::BYTES, size)
     }
 
     /// The memory was written to here by something else than the graphics processor.

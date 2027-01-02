@@ -683,6 +683,23 @@ shows by the month and the hour has the day's, and at the first of 2007, midnigh
 a counted number of frames, which is the same run every time. `RAS_PS3_CLOCK` (seconds from
 1970) starts it anywhere in either.
 
+The window's picture never comes to the host. The graphics chip's drawing is done by the host's
+graphics processor (`ps3/gpu.rs`), which keeps each picture drawn to, and the window has pictures of
+that processor's own (`vulkan/present.rs`, a swapchain on the window): each frame the picture the
+display shows is copied there to the window's next one, as large as fits in a console's shape with
+black beside it, each pixel the nearest of its own, as the system's stretch drew it before. The run
+keeps its time by the sound it plays, so a picture goes to the screen when it is there and the run
+does not wait for the screen's refresh too. A window that changes its size, `F11` included, has its
+pictures made anew; the overlay is a window of its own over this one and is untouched. A console
+says it shows so through `play::Whole::show`; one that does not, and this one where the host's
+graphics processor does not draw or does not show in windows, gives a picture that the window
+draws as before. A picture's pixels are brought to the host only when something needs them: a run
+without a window for its last picture or for each in `--frame-dir`, `RAS_PS3_PICTURE`, and the
+console's memory where a program or the chip reads what was drawn. The menu asks the chip each
+frame to copy a row of numbers it drew to another place, and reads that place with the main
+processor: nothing tells the chip of that read, so such a copy is made in the memory at once, and
+the row is the one thing brought back each frame.
+
 The firmware's code runs compiled for the host. `lift64::counted` lifts one function of it at a
 time over the record the interpreter works on (`ps3/ppu.rs`, whose `LAYOUT` says where each
 register is) and the table of the pages of memory, and what an instruction does is what the

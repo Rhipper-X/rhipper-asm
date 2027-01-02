@@ -64,6 +64,18 @@ impl Whole for Console {
         self.shown.clone()
     }
 
+    /// The host's graphics processor has the display's picture where it drew it, and shows it
+    /// from there.
+    #[cfg(windows)]
+    fn show(&mut self, window: isize) -> bool {
+        self.kernel.rsx_window(window)
+    }
+
+    #[cfg(windows)]
+    fn leave(&mut self) {
+        self.kernel.rsx_leave();
+    }
+
     /// The first two of the output's eight channels, which are the left and the right.
     fn sound(&mut self) -> (Vec<[i16; 2]>, u32) {
         let mut heard = Vec::new();

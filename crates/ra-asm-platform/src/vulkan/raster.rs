@@ -737,9 +737,55 @@ impl Painter {
         self.set = is;
     }
 
+    /// Writes one of a window's pictures: black, with the first `from` columns and rows of a
+    /// picture over the part `to` of it, which is its left, top, right and bottom, each pixel
+    /// the nearest of the picture's; or all black with no picture. The window's picture is then
+    /// one to be put on the screen.
+    #[cfg(windows)]
+    pub(crate) fn show(&mut self, picture: Option<(&Image, [u32; 2], [i32; 4])>, window: vk::Image) {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let turn = |from: Layout, to: Layout, before: Access, after: Access| {
+            [vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_access_mask(before)
+                .dst_access_mask(after)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(window)
+                .subresource_range(whole())]
+        };
+        let corner = |x: i32, y: i32, z: i32| vk::Offset3D { x, y, z };
+        // SAFETY: the command buffer is being written outside of any drawing; the window's
+        // picture is one taken to be written, and the parts named are in the pictures.
+        unsafe {
+            let raw = &self.device.raw;
+            let first = turn(Layout::UNDEFINED, Layout::TRANSFER_DST_OPTIMAL, Access::empty(), Access::TRANSFER_WRITE);
+            raw.cmd_pipeline_barrier(self.raw, Stage::TRANSFER, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &first);
+            let black = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] };
+            raw.cmd_clear_color_image(self.raw, window, Layout::TRANSFER_DST_OPTIMAL, &black, &[whole()]);
+            if let Some((image, from, to)) = picture {
+                let region = [vk::ImageBlit::default()
+                    .src_subresource(layer())
+                    .src_offsets([corner(0, 0, 0), corner(from[0] as i32, from[1] as i32, 1)])
+                    .dst_subresource(layer())
+                    .dst_offsets([corner(to[0], to[1], 0), corner(to[2], to[3], 1)])];
+                raw.cmd_blit_image(self.raw, image.raw, GENERAL, window, Layout::TRANSFER_DST_OPTIMAL, &region, vk::Filter::NEAREST);
+            }
+            let last = turn(Layout::TRANSFER_DST_OPTIMAL, Layout::PRESENT_SRC_KHR, Access::TRANSFER_WRITE, Access::empty());
+            raw.cmd_pipeline_barrier(self.raw, Stage::TRANSFER, Stage::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &last);
+        }
+    }
+
     /// Gives the commands to the graphics processor; the host may read what they copied once
     /// [`Self::wait`] returns.
     pub(crate) fn give(&mut self) -> Result<(), String> {
+        self.give_between(&[], &[])
+    }
+
+    /// As [`Self::give`], with what the commands wait for before they copy and what they say
+    /// when they are done: those of a window's picture they write.
+    pub(crate) fn give_between(&mut self, after: &[vk::Semaphore], before: &[vk::Semaphore]) -> Result<(), String> {
         let seen =
             [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
         let buffers = [self.raw];
@@ -757,7 +803,12 @@ impl Painter {
                 &[],
             );
             raw.end_command_buffer(self.raw).map_err(failed("the commands do not end"))?;
-            let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
+            let stages = vec![vk::PipelineStageFlags::TRANSFER; after.len()];
+            let submit = [vk::SubmitInfo::default()
+                .command_buffers(&buffers)
+                .wait_semaphores(after)
+                .wait_dst_stage_mask(&stages)
+                .signal_semaphores(before)];
             raw.queue_submit(self.device.queue, &submit, self.fence).map_err(failed("the commands are not taken"))?;
         }
         self.given = true;

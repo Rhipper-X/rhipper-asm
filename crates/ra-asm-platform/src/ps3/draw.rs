@@ -1306,6 +1306,11 @@ impl Kernel {
         let (in_width, in_height) = (in_size & 0xffff, in_size >> 16);
         // Where to start is in sixteenths of a pixel, and the steps in parts of two to the twentieth.
         let (first_x, first_y) = (u64::from(start & 0xffff) << 16, u64::from(start >> 16) << 16);
+        // The copy is made in the memory, and what the graphics processor drew of the picture
+        // copied from is brought there first. A program asks for such a copy to read with its
+        // own processor what the chip drew, and nothing tells the chip when it does: so the
+        // bytes are to be in the memory now. A copy between two of the graphics processor's
+        // pictures moves the same bytes, and leaves the program reading the ones from before.
         self.draw_settle(from, in_pitch.saturating_mul(in_height));
         self.draw_by_hand(to, out_pitch.saturating_mul((out_at >> 16) + (out_size >> 16)));
         let mut pixel = [0u8; 4];
@@ -2008,5 +2013,35 @@ impl Kernel {
         }
         self.switch(before);
         Some(frame)
+    }
+
+    /// Shows the picture the display shows now in a window of the host's, black while a program
+    /// has shown none, without the host having its pixels. Gives whether it did: the host's
+    /// graphics processor is the one that can, where it draws and shows in windows.
+    #[cfg(windows)]
+    pub fn rsx_window(&mut self, window: isize) -> bool {
+        if self.rsx.draw.gpu.is_none() {
+            return false;
+        }
+        let shown = self.rsx.context.as_ref().and_then(|context| {
+            let buffer = *context.buffers.get(self.rsx.showing? as usize)?;
+            (buffer.width != 0 && buffer.width <= 4096 && buffer.height != 0 && buffer.height <= 4096).then_some((context.process, buffer))
+        });
+        let before = self.process;
+        let picture = shown.and_then(|(process, buffer)| {
+            self.switch(process);
+            Some((self.rsx_place(false, buffer.offset)?, buffer.pitch, [buffer.width, buffer.height]))
+        });
+        let done = self.draw_there(|gpu, memory| gpu.show(memory, window, picture));
+        self.switch(before);
+        done
+    }
+
+    /// The window shown in is about to close.
+    #[cfg(windows)]
+    pub fn rsx_leave(&mut self) {
+        if let Some(gpu) = &mut self.rsx.draw.gpu {
+            gpu.leave();
+        }
     }
 }

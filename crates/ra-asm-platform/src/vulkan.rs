@@ -3,6 +3,8 @@
 //! what it takes to have it draw triangles. Nothing is linked to: a host without a Vulkan loader
 //! is told so when a renderer is asked for.
 
+#[cfg(windows)]
+pub(crate) mod present;
 pub(crate) mod raster;
 
 use std::ffi::CStr;
@@ -10,18 +12,26 @@ use std::sync::Arc;
 
 use ash::vk;
 
+#[cfg_attr(not(windows), allow(dead_code, reason = "a window is shown to on Windows alone so far"))]
 pub(crate) struct Device {
     /// Kept for as long as what it loaded is used.
-    _entry: ash::Entry,
+    entry: ash::Entry,
     instance: ash::Instance,
+    physical: vk::PhysicalDevice,
     pub(crate) raw: ash::Device,
     pub(crate) queue: vk::Queue,
     family: u32,
     /// Whether the queue draws as well as computes.
     draws: bool,
+    /// Whether it was opened with what showing in a window takes.
+    shows: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) name: String,
 }
+
+/// What an instance and a device are opened with to show in a window of the host's.
+#[cfg(windows)]
+const TO_SHOW: ([&CStr; 2], &CStr) = ([ash::khr::surface::NAME, ash::khr::win32_surface::NAME], ash::khr::swapchain::NAME);
 
 /// What a call that failed was for.
 fn failed(what: &str) -> impl Fn(vk::Result) -> String + '_ {
@@ -31,24 +41,49 @@ fn failed(what: &str) -> impl Fn(vk::Result) -> String + '_ {
 impl Device {
     /// Opens the graphics processor that suits best: a card of its own before one in the processor.
     pub(crate) fn open() -> Result<Arc<Self>, String> {
+        Self::open_for(false)
+    }
+
+    /// As [`Self::open`], with what showing in a window takes where the host has it: a
+    /// [`present::Screen`] says when it has not.
+    pub(crate) fn open_to_show() -> Result<Arc<Self>, String> {
+        Self::open_for(true)
+    }
+
+    fn open_for(shown: bool) -> Result<Arc<Self>, String> {
         // SAFETY: the loader is the system's own library.
         let entry = unsafe { ash::Entry::load() }.map_err(|why| format!("no Vulkan here: {why}"))?;
         let app = vk::ApplicationInfo::default().application_name(c"rhipper-asm").api_version(vk::API_VERSION_1_1);
-        // SAFETY: the description is whole, and names no layer or extension.
-        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
-            .map_err(failed("Vulkan does not start"))?;
+        #[cfg(windows)]
+        let (of_instance, of_device) = TO_SHOW;
+        #[cfg(not(windows))]
+        let (of_instance, of_device): ([&CStr; 0], &CStr) = ([], c"");
+        let has = |all: &[vk::ExtensionProperties], name: &CStr| all.iter().any(|one| one.extension_name_as_c_str() == Ok(name));
+        // SAFETY: the loader is there.
+        let offered = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        let mut shows = shown && !of_instance.is_empty() && of_instance.iter().all(|name| has(&offered, name));
+        let names: Vec<_> = of_instance.iter().filter(|_| shows).map(|name| name.as_ptr()).collect();
+        // SAFETY: the description is whole, and names no layer and only extensions the loader has.
+        let instance = unsafe {
+            entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names), None)
+        }
+        .map_err(failed("Vulkan does not start"))?;
         match Self::pick(&instance) {
             Ok((physical, family, draws, name)) => {
                 let priorities = [1.0];
                 let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-                let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+                // SAFETY: the physical device is the instance's own.
+                let offered = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+                shows = shows && draws && has(&offered, of_device);
+                let names: Vec<_> = shows.then(|| of_device.as_ptr()).into_iter().collect();
+                let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names);
                 // SAFETY: the family is the physical device's own.
                 match unsafe { instance.create_device(physical, &info, None) } {
                     Ok(raw) => {
                         // SAFETY: as above; the device has the one queue asked for.
                         let (queue, memory) =
                             unsafe { (raw.get_device_queue(family, 0), instance.get_physical_device_memory_properties(physical)) };
-                        Ok(Arc::new(Self { _entry: entry, instance, raw, queue, family, draws, memory, name }))
+                        Ok(Arc::new(Self { entry, instance, physical, raw, queue, family, draws, shows, memory, name }))
                     }
                     Err(why) => {
                         // SAFETY: nothing was made of it.
