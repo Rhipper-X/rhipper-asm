@@ -3,7 +3,7 @@
 
 use super::ahead::{Made, ahead};
 use super::draw::{self, Operand, Pass, Sampler, Step, Vertex};
-use super::gpu::{Gpu, Points};
+use super::gpu::{Corners, Gpu, Points};
 use super::memory::Memory;
 use super::{place, shade};
 
@@ -125,6 +125,17 @@ fn a_shape_starts_anew_at_the_number_that_says_so() {
     assert_eq!(draw::corners(5, &[0, 1, 2, 3], None), Some(vec![0, 1, 2]));
     assert_eq!(draw::corners(7, &[4, 5, 6, 7], None), Some(vec![0, 1, 2, 0, 2, 3]));
     assert_eq!(draw::corners(99, &[0, 1, 2], None), None);
+    // A shape of fewer vertices has the first corners of one of more, and as many as are counted.
+    let most: Vec<u32> = (0..23).collect();
+    for kind in 5..=10 {
+        let all = draw::corners(kind, &most, None).expect("a kind that is known");
+        for count in 0..most.len() {
+            let fewer = draw::corners(kind, &most[..count], None).expect("a kind that is known");
+            assert_eq!(draw::cornered(kind, count as u32), Some(fewer.len() as u32), "kind {kind}, {count} vertices");
+            assert_eq!(fewer, all[..fewer.len()], "kind {kind}, {count} vertices");
+        }
+    }
+    assert_eq!(draw::cornered(99, 3), None);
 }
 
 /// A program as a file of the console's has it: what it is, then about it, then its words.
@@ -179,6 +190,7 @@ const TEXTURE: u32 = 0x3000_8000;
 /// the chip's scale and offset that put a place of one either way at its edges.
 fn pass(steps: Vec<Step>) -> Pass {
     let used = steps.iter().filter(|step| step.from.iter().any(|operand| operand.kind == 1)).fold(0, |all, step| all | 1 << step.input);
+    let shape = shade::shape(&steps, false);
     Pass {
         at: PICTURE,
         pitch: 64,
@@ -188,7 +200,8 @@ fn pass(steps: Vec<Step>) -> Pass {
         clip: [0, 0, 16, 16],
         offset: [8.0, 8.0, 0.5, 0.0],
         scale: [8.0, 8.0, 0.5, 0.0],
-        steps,
+        steps: steps.into(),
+        shape,
         used,
         half: false,
         samplers: [Sampler::default(); 16],
@@ -260,7 +273,12 @@ fn the_graphics_processor_draws_placed_vertices_as_the_host_does() {
             vertex
         })
         .collect();
-    differences(&pass, memory(), |gpu, memory| gpu.draw(memory, &pass, [16, 16], Points::Placed(&vertices), &CORNERS, 1), &vertices);
+    differences(
+        &pass,
+        memory(),
+        |gpu, memory| gpu.draw(memory, &pass, [16, 16], Points::Placed(&vertices), Corners::Named(&CORNERS), 1),
+        &vertices,
+    );
 }
 
 #[test]
@@ -290,9 +308,7 @@ fn the_graphics_processor_places_vertices_and_reads_textures_as_the_host_does() 
         smooth: false,
         remap: 0xaae4,
     };
-    let mut by_host = memory();
     let texels: Vec<u8> = (0..64u32).map(|n| (n * 37 % 128) as u8).collect();
-    assert!(by_host.write(TEXTURE, &texels));
     let (mut inputs, mut vertices) = (Vec::new(), Vec::new());
     for [x, y] in PLACES {
         let mut input = [[0.0, 0.0, 0.0, 1.0]; 16];
@@ -300,6 +316,12 @@ fn the_graphics_processor_places_vertices_and_reads_textures_as_the_host_does() 
         inputs.extend(input[0].iter().flat_map(|part| part.to_le_bytes()));
         vertices.push(draw::transform(&words, 0, &numbers, 0, &input));
     }
-    let points = Points::Given { plan: &plan, inputs: &inputs, numbers: &numbers, branches: 0 };
-    differences(&pass, by_host, |gpu, memory| gpu.draw(memory, &pass, [16, 16], points, &CORNERS, 1), &vertices);
+    // Once with the corners named, and once as the four vertices of a shape of four corners,
+    // which the graphics processor has the corners of itself.
+    for corners in [Corners::Named(&CORNERS), Corners::Run(8, 4)] {
+        let mut by_host = memory();
+        assert!(by_host.write(TEXTURE, &texels));
+        let points = Points::Given { plan: &plan, inputs: &inputs, numbers: &numbers, branches: 0 };
+        differences(&pass, by_host, |gpu, memory| gpu.draw(memory, &pass, [16, 16], points, corners, 1), &vertices);
+    }
 }

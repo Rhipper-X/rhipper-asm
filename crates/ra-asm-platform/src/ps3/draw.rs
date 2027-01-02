@@ -3,13 +3,15 @@
 //! its memory; this runs both programs as they are and writes the pixels there. What a program
 //! asks for that is not drawn is kept by name, to be said at the end of a run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
-use super::gpu::{Gpu, Points};
+use super::gpu::{Corners, Gpu, Points};
 use super::kernel::Kernel;
 use super::memory::Memory;
 use super::place::{self, Plan};
 use super::rsx::LOCAL;
+use super::shade;
 use crate::host::Frame;
 
 pub(super) type Four = [f32; 4];
@@ -51,6 +53,67 @@ pub struct Draw {
     /// The host's time that went to placing vertices, to drawing, and to bringing the memory up
     /// to date with the graphics processor.
     pub spent: [std::time::Duration; 3],
+    /// The program that places vertices as it was last read from where it starts, until a word
+    /// of it is loaded that is not the one it had.
+    plan: Option<(usize, Rc<Plan>)>,
+    /// The pixels' programs read before, by where in the memory each is.
+    read: HashMap<u32, Read>,
+    /// What the vertices of a shape are given to the graphics processor in, what their arrays
+    /// are read into, and the numbers of those its triangles are made of, kept from shape to
+    /// shape.
+    given: Vec<u8>,
+    arrays: Vec<u8>,
+    named: Vec<u32>,
+}
+
+/// A pixel's program as it was read: the bytes the memory had for it, its instructions, what
+/// could not be read of it, and its shape for each way its colours are kept.
+#[derive(Debug)]
+struct Read {
+    bytes: Vec<u8>,
+    steps: Rc<[Step]>,
+    unread: Option<String>,
+    shapes: [Option<u64>; 2],
+}
+
+/// The most programs read that are kept before all are let go of.
+const KEPT: usize = 256;
+
+impl Read {
+    /// Takes the numbers among the instructions from other bytes for the program, when that
+    /// is all they differ in: an instruction that reads such numbers has them after it. Gives
+    /// whether it did, and then has those bytes in place of its own.
+    fn renumbered(&mut self, bytes: &mut Vec<u8>) -> bool {
+        let (mut at, mut other) = (0, Vec::new());
+        for (nth, step) in self.steps.iter().enumerate() {
+            if bytes[at..at + 16] != self.bytes[at..at + 16] {
+                return false;
+            }
+            at += 16;
+            if let Some(first) = step.from.iter().position(|operand| operand.kind == 2) {
+                if bytes[at..at + 16] != self.bytes[at..at + 16] {
+                    other.push((nth, first, at));
+                }
+                at += 16;
+            }
+        }
+        if bytes[at..] != self.bytes[at..] {
+            return false;
+        }
+        // The instructions are changed where they are unless a shape still holds them.
+        if Rc::get_mut(&mut self.steps).is_none() {
+            self.steps = self.steps.iter().copied().collect();
+        }
+        let steps = Rc::get_mut(&mut self.steps).expect("the instructions are held here alone");
+        for (nth, first, at) in other {
+            let (words, _) = bytes[at..at + 16].as_chunks::<4>();
+            let number = [0, 1, 2, 3].map(|part| float(u32::from_be_bytes(words[part]).rotate_left(16)));
+            // The numbers are kept with the operand that reads them and with those after it.
+            steps[nth].from[first..].iter_mut().for_each(|operand| operand.constant = number);
+        }
+        std::mem::swap(&mut self.bytes, bytes);
+        true
+    }
 }
 
 impl Draw {
@@ -82,6 +145,11 @@ impl Default for Draw {
             gpu: None,
             turn: 0,
             spent: [std::time::Duration::ZERO; 3],
+            plan: None,
+            read: HashMap::new(),
+            given: Vec::new(),
+            arrays: Vec::new(),
+            named: Vec::new(),
         }
     }
 }
@@ -111,7 +179,7 @@ pub(super) struct Sampler {
 }
 
 /// One thing a pixel's instruction reads.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Operand {
     pub(super) kind: u32,
     pub(super) index: usize,
@@ -123,7 +191,7 @@ pub(super) struct Operand {
 }
 
 /// One instruction of a pixel's program.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Step {
     pub(super) op: u32,
     pub(super) to: usize,
@@ -159,7 +227,9 @@ pub(super) struct Pass {
     pub(super) clip: [i32; 4],
     pub(super) offset: Four,
     pub(super) scale: Four,
-    pub(super) steps: Vec<Step>,
+    pub(super) steps: Rc<[Step]>,
+    /// What [`shade::shape`] gives for the program and the way its colours are kept.
+    pub(super) shape: u64,
     pub(super) used: u32,
     pub(super) half: bool,
     pub(super) samplers: [Sampler; 16],
@@ -204,6 +274,32 @@ impl Array {
         value
     }
 
+    /// The entries of the vertices one after the other, `stride` bytes apart in `read`, each as
+    /// four numbers of four bytes in the host's order: for each vertex they are put `at` bytes
+    /// into its `each` bytes of `out`.
+    fn decode_all(&self, read: &[u8], stride: usize, out: &mut [u8], each: usize, at: usize, unknown: &mut Option<u32>) {
+        let size = self.bytes();
+        let vertices = out.chunks_exact_mut(each).enumerate();
+        // Numbers of four bytes, which most are, are the same bits in the other order.
+        if self.form == 2 {
+            let rest = [0f32, 0.0, 0.0, 1.0].map(f32::to_le_bytes);
+            for (n, vertex) in vertices {
+                let (from, to) = (&read[n * stride..n * stride + size], &mut vertex[at..at + 16]);
+                let (given, _) = from.as_chunks::<4>();
+                for (part, to) in to.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *to = given.get(part).map_or(rest[part], |bytes| [bytes[3], bytes[2], bytes[1], bytes[0]]);
+                }
+            }
+            return;
+        }
+        for (n, vertex) in vertices {
+            let value = self.decode(&read[n * stride..n * stride + size], unknown);
+            for (to, part) in vertex[at..at + 16].as_chunks_mut::<4>().0.iter_mut().zip(value) {
+                *to = part.to_le_bytes();
+            }
+        }
+    }
+
     /// The entry of a number. One that is not all there reads as nothing.
     fn read(&self, memory: &Memory, index: u32, unknown: &mut Option<u32>) -> Four {
         let mut bytes = [0u8; 16];
@@ -234,6 +330,18 @@ pub(super) fn corners(primitive: u32, indices: &[u32], over: Option<u32>) -> Opt
         from += count as usize + 1;
     }
     Some(all)
+}
+
+/// How many corners [`corners`] gives for a shape of so many vertices that never starts anew:
+/// they are the first of those it gives for a shape of more.
+pub(super) fn cornered(primitive: u32, count: u32) -> Option<u32> {
+    Some(match primitive {
+        5 => count - count % 3,
+        6 | 7 | 10 => count.saturating_sub(2) * 3,
+        8 => count / 4 * 6,
+        9 => count.saturating_sub(2) / 2 * 6,
+        _ => return None,
+    })
 }
 
 fn float(word: u32) -> f32 {
@@ -422,13 +530,8 @@ pub(super) fn transform(program: &[u32], start: usize, constants: &[Four], branc
 /// The most instructions a pixel's program is read for.
 const LONGEST: usize = 4096;
 
-/// Reads a pixel's program from the chip's memory. Gives its instructions and what it could not
-/// read, by name.
-fn steps(memory: &Memory, at: u32) -> (Vec<Step>, Option<String>) {
-    steps_of(|from| memory.u32(at.wrapping_add(from)).map(|word| word.rotate_left(16)))
-}
-
 /// Reads a pixel's program from its words, each asked for by how far it is from the first.
+/// Gives its instructions and what it could not read, by name.
 pub(super) fn steps_of(word: impl Fn(u32) -> Option<u32>) -> (Vec<Step>, Option<String>) {
     let mut all: Vec<Step> = Vec::new();
     let mut at = 0u32;
@@ -1092,8 +1195,11 @@ impl Kernel {
             0x0b80..=0x0bfc => {
                 let draw = &mut self.rsx.draw;
                 let part = (command as usize >> 2) & 3;
-                if let Some(word) = draw.program.get_mut(draw.load * 4 + part) {
+                if let Some(word) = draw.program.get_mut(draw.load * 4 + part)
+                    && *word != value
+                {
                     *word = value;
+                    draw.plan = None;
                 }
                 if part == 3 {
                     draw.load += 1;
@@ -1262,6 +1368,11 @@ impl Kernel {
         self.rsx.draw.spent[2] += started.elapsed();
     }
 
+    /// A picture is asked to be shown: the graphics processor is given what was drawn of it.
+    pub(super) fn draw_asked(&mut self) {
+        self.draw_there(|gpu, _| gpu.asked());
+    }
+
     /// A part of the memory is about to be written here and not by the graphics processor.
     fn draw_by_hand(&mut self, at: u32, length: u32) {
         self.draw_there(|gpu, memory| {
@@ -1360,23 +1471,40 @@ impl Kernel {
     /// What the graphics processor needs to place a shape's vertices itself: the program read,
     /// the numbers of every vertex from the least of these to the most as the program reads
     /// them, and the least. Nothing when the host places them.
-    fn draw_given(&mut self, indices: &[u32], over: Option<u32>) -> Option<(Plan, Vec<u8>, u32)> {
+    /// `run` is the first of the numbers when each is one more than the one before and none
+    /// starts the shape anew.
+    fn draw_given(&mut self, indices: &[u32], over: Option<u32>, run: Option<u32>) -> Option<(Rc<Plan>, Vec<u8>, u32)> {
         self.rsx.draw.gpu.as_ref()?;
         let started = std::time::Instant::now();
-        let named = || indices.iter().copied().filter(|index| Some(*index) != over);
-        let (least, most) = (named().min()?, named().max()?);
+        let (least, most) = match run {
+            Some(first) => (first, first + (indices.len() as u32 - 1)),
+            None => {
+                let named = || indices.iter().copied().filter(|index| Some(*index) != over);
+                (named().min()?, named().max()?)
+            }
+        };
         if most - least >= 1 << 20 {
             return None;
         }
-        let plan = place::read(&self.rsx.draw.program, self.rsx_register(0x1ea0) as usize);
+        // The program is read anew only when it starts elsewhere or a word of it has changed.
+        let start = self.rsx_register(0x1ea0) as usize;
+        let plan = match &self.rsx.draw.plan {
+            Some((from, plan)) if *from == start => plan.clone(),
+            _ => {
+                let plan = Rc::new(place::read(&self.rsx.draw.program, start));
+                self.rsx.draw.plan = Some((start, plan.clone()));
+                plan
+            }
+        };
         let arrays = self.draw_arrays();
         let mut unknown = None;
         let (count, each) = ((most - least + 1) as usize, plan.inputs.len() * 16);
-
-        let mut inputs = vec![0u8; count * each];
-        let mut read = Vec::new();
+        let mut inputs = std::mem::take(&mut self.rsx.draw.given);
+        inputs.clear();
+        inputs.resize(count * each, 0);
+        let mut read = std::mem::take(&mut self.rsx.draw.arrays);
         for (nth, &input) in plan.inputs.iter().enumerate() {
-            let mut put = |n: usize, value: Four| {
+            let put = |inputs: &mut [u8], n: usize, value: Four| {
                 for (part, value) in value.iter().enumerate() {
                     let at = n * each + nth * 16 + part * 4;
                     inputs[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -1384,7 +1512,7 @@ impl Kernel {
             };
             let Some(array) = &arrays[input] else {
                 let value = self.rsx.draw.defaults[input];
-                (0..count).for_each(|n| put(n, value));
+                (0..count).for_each(|n| put(&mut inputs, n, value));
                 continue;
             };
             // The whole of what the array has for these vertices is read at once where it is
@@ -1393,11 +1521,12 @@ impl Kernel {
             read.clear();
             read.resize(stride * (count - 1) + size, 0);
             if self.memory.read(array.at.wrapping_add(array.stride.wrapping_mul(least)), &mut read) {
-                (0..count).for_each(|n| put(n, array.decode(&read[n * stride..n * stride + size], &mut unknown)));
+                array.decode_all(&read, stride, &mut inputs, each, nth * 16, &mut unknown);
             } else {
-                (0..count).for_each(|n| put(n, array.read(&self.memory, least + n as u32, &mut unknown)));
+                (0..count).for_each(|n| put(&mut inputs, n, array.read(&self.memory, least + n as u32, &mut unknown)));
             }
         }
+        self.rsx.draw.arrays = read;
         if let Some(form) = unknown {
             self.rsx_missing(format!("a vertex's numbers of form {form}"));
         }
@@ -1405,20 +1534,58 @@ impl Kernel {
         Some((plan, inputs, least))
     }
 
+    /// The pixel's program at a place in the memory: its instructions, what could not be read
+    /// of it, and its shape. It is read anew only when the memory has other instructions for
+    /// it than the last time: a program is often given new numbers among its instructions from
+    /// one shape to the next, and then only those are read.
+    fn draw_read(&mut self, place: u32, half: bool) -> (Rc<[Step]>, Option<String>, u64) {
+        let draw = &mut self.rsx.draw;
+        let mut bytes = std::mem::take(&mut draw.arrays);
+        let same = draw.read.get_mut(&place).is_some_and(|kept| {
+            bytes.clear();
+            bytes.resize(kept.bytes.len(), 0);
+            self.memory.read(place, &mut bytes) && (bytes == kept.bytes || kept.renumbered(&mut bytes))
+        });
+        if !same {
+            let far = std::cell::Cell::new(0);
+            let (steps, unread) = steps_of(|from| {
+                far.set(far.get().max(from + 4));
+                self.memory.u32(place.wrapping_add(from)).map(|word| word.rotate_left(16))
+            });
+            bytes.clear();
+            bytes.resize(far.get() as usize, 0);
+            if draw.read.len() >= KEPT {
+                draw.read.clear();
+            }
+            // A program that is not all there is not kept: it is read again the next time.
+            if !self.memory.read(place, &mut bytes) {
+                draw.read.remove(&place);
+                draw.arrays = bytes;
+                let shape = shade::shape(&steps, half);
+                return (steps.into(), unread, shape);
+            }
+            draw.read.insert(place, Read { bytes: bytes.clone(), steps: steps.into(), unread, shapes: [None; 2] });
+        }
+        draw.arrays = bytes;
+        let kept = draw.read.get_mut(&place).expect("the program was kept or found kept");
+        let shape = *kept.shapes[usize::from(half)].get_or_insert_with(|| shade::shape(&kept.steps, half));
+        (kept.steps.clone(), kept.unread.clone(), shape)
+    }
+
     /// Everything the pixels of what is drawn now need, read from the commands' values.
     fn draw_pass(&mut self) -> Option<Pass> {
         let (at, pitch, form, clip) = self.draw_target()?;
         let more = self.draw_more();
-        let register = |command| self.rsx_register(command);
-        let program = register(0x08e4);
+        let (program, half) = (self.rsx_register(0x08e4), self.rsx_register(0x1d60) & 0x40 == 0);
         let place = self.rsx_place(program & 3 == 2, program & !3)?;
-        let (steps, unread) = steps(&self.memory, place);
+        let (steps, unread, shape) = self.draw_read(place, half);
+        let register = |command| self.rsx_register(command);
         let endless = (steps.len() >= LONGEST).then(|| {
             let words: Vec<String> = (0..12).map(|n| format!("{:08x}", self.memory.u32(place + n * 4).unwrap_or(0))).collect();
             format!("a pixel's program without an end at {program:#x} ({place:#x}): {}", words.join(" "))
         });
         let mut used = 0;
-        for step in &steps {
+        for step in steps.iter() {
             if step.from.iter().any(|operand| operand.kind == 1) {
                 used |= 1 << step.input;
             }
@@ -1465,8 +1632,9 @@ impl Kernel {
             offset: [0x0a20, 0x0a24, 0x0a28, 0x0a2c].map(|command| float(register(command))),
             scale: [0x0a30, 0x0a34, 0x0a38, 0x0a3c].map(|command| float(register(command))),
             steps,
+            shape,
             used,
-            half: register(0x1d60) & 0x40 == 0,
+            half,
             samplers,
             blend: register(0x0310) != 0,
             factors: [source & 0xffff, source >> 16, target & 0xffff, target >> 16],
@@ -1500,39 +1668,63 @@ impl Kernel {
             return;
         }
         let over = (self.rsx_register(0x1dac) != 0).then(|| self.rsx_register(0x1db0));
-        let Some(mut corners) = corners(primitive, &indices, over) else {
+        // Vertices that come one after the other, with none that starts the shape anew, have
+        // the corners of every such shape of their kind: those are not made for each, where
+        // the graphics processor draws.
+        let run = indices.first().copied().filter(|first| {
+            let within = |number: u32| number.checked_sub(*first).is_some_and(|nth| (nth as usize) < indices.len());
+            let all = indices.len() as u64 + u64::from(*first) <= 1 << 32;
+            all && indices.iter().zip(*first..=u32::MAX).all(|(number, one)| *number == one) && !over.is_some_and(within)
+        });
+        let run = run.filter(|_| self.rsx.draw.gpu.is_some());
+        let made = match run {
+            Some(_) => cornered(primitive, indices.len() as u32).map(|count| (None, count as usize / 3)),
+            None => corners(primitive, &indices, over).map(|all| {
+                let count = all.len() / 3;
+                (Some(all), count)
+            }),
+        };
+        let Some((mut listed, count)) = made else {
             self.rsx_missing(format!("a shape of kind {primitive}"));
             return;
         };
         let begun = std::time::Instant::now();
         let Some(pass) = self.draw_pass() else { return };
         let started = self.rsx.draw.slow.map(|_| std::time::Instant::now());
-        let count = corners.len() / 3;
         self.rsx.draw.triangles += count as u64;
         self.rsx.draw.shapes += 1;
         let (extent, turn) = (self.draw_extent(), self.rsx.draw.turn);
         // The graphics processor places the vertices itself when it can: it is given each
         // vertex once, as the arrays have it, and the numbers of those each triangle is made of.
         let mut drawn = false;
-        if let Some((plan, inputs, least)) = self.draw_given(&indices, over)
+        if let Some((plan, inputs, least)) = self.draw_given(&indices, over, run)
             && let Some(mut gpu) = self.rsx.draw.gpu.take()
         {
-            let named: Vec<u32> = corners.iter().map(|at| indices[*at as usize].wrapping_sub(least)).collect();
+            let mut named = std::mem::take(&mut self.rsx.draw.named);
+            named.clear();
+            let corners = match &listed {
+                Some(all) => {
+                    named.extend(all.iter().map(|at| indices[*at as usize].wrapping_sub(least)));
+                    Corners::Named(&named)
+                }
+                None => Corners::Run(primitive, indices.len() as u32),
+            };
             let draw = &self.rsx.draw;
             let points = Points::Given { plan: &plan, inputs: &inputs, numbers: &draw.constants, branches: self.rsx_register(0x1fd8) };
-            let done = gpu.draw(&mut self.memory, &pass, extent, points, &named, turn);
+            let done = gpu.draw(&mut self.memory, &pass, extent, points, corners, turn);
             self.rsx.draw.gpu = Some(gpu);
+            (self.rsx.draw.given, self.rsx.draw.named) = (inputs, named);
             match done {
                 Ok(()) => drawn = true,
                 Err(why) => self.rsx_missing(format!("by the graphics processor: {why}")),
             }
         }
-        corners.truncate(if drawn { 0 } else { corners.len() });
         if !drawn {
+            let corners = listed.take().or_else(|| corners(primitive, &indices, over)).unwrap_or_default();
             let placing = std::time::Instant::now();
             let vertices = self.draw_placed(&indices);
             self.rsx.draw.spent[0] += placing.elapsed();
-            if !self.draw_there(|gpu, memory| gpu.draw(memory, &pass, extent, Points::Placed(&vertices), &corners, turn)) {
+            if !self.draw_there(|gpu, memory| gpu.draw(memory, &pass, extent, Points::Placed(&vertices), Corners::Named(&corners), turn)) {
                 // By the host: what it reads and writes is brought up to date first.
                 if self.rsx.draw.gpu.is_some() {
                     for texture in pass.samplers.iter().filter(|texture| texture.width != 0) {
@@ -1577,10 +1769,22 @@ impl Kernel {
         }
         let before = self.process;
         self.switch(process);
-        if let Some(at) = self.rsx_place(false, buffer.offset) {
+        let mut frame = Frame::new(buffer.width, buffer.height);
+        // A picture the graphics processor has the newer pixels of goes from there to the
+        // display, and the memory is left for whatever reads it to bring up to date.
+        let place = self.rsx_place(false, buffer.offset);
+        if let (Some(at), Some(gpu)) = (place, &mut self.rsx.draw.gpu) {
+            let started = std::time::Instant::now();
+            let shown = gpu.shown(at, buffer.pitch, [buffer.width, buffer.height], &mut frame.pixels);
+            self.rsx.draw.spent[2] += started.elapsed();
+            if shown == Ok(true) {
+                self.switch(before);
+                return Some(frame);
+            }
+        }
+        if let Some(at) = place {
             self.draw_settle(at, buffer.pitch.saturating_mul(buffer.height));
         }
-        let mut frame = Frame::new(buffer.width, buffer.height);
         let mut row = vec![0u8; buffer.width as usize * 4];
         for y in 0..buffer.height {
             let Some(at) = self.rsx_place(false, buffer.offset + y * buffer.pitch) else { break };

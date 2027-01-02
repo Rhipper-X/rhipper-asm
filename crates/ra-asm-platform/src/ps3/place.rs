@@ -21,6 +21,7 @@ const NUMBERS: usize = 512;
 type Words = [u32; 4];
 
 /// A vertex's program, read for what a shader of it needs to know.
+#[derive(Debug)]
 pub(super) struct Plan {
     start: usize,
     /// The instructions that can be reached, by where they are.

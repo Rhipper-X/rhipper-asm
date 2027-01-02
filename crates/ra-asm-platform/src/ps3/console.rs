@@ -14,6 +14,9 @@ pub struct Console {
     /// How many pictures' worth of time it has run.
     frames: u64,
     shown: Frame,
+    /// Whether the pictures are looked at: one that is not is not asked of the chip, which
+    /// then has nothing to bring back from the graphics processor.
+    looked: bool,
     /// Why it can go no further, once it cannot.
     pub stopped: Option<String>,
     /// The code its first process ended with, once it has.
@@ -22,28 +25,36 @@ pub struct Console {
 
 impl Console {
     pub fn new(kernel: Kernel) -> Self {
-        Self { kernel, frames: 0, shown: Frame::new(BLANK.0, BLANK.1), stopped: None, ended: None }
+        Self { kernel, frames: 0, shown: Frame::new(BLANK.0, BLANK.1), looked: true, stopped: None, ended: None }
     }
 }
 
 impl Whole for Console {
     fn frame(&mut self) -> bool {
         self.frames += 1;
-        match self.kernel.run(self.frames * 1_000_000_000 / 60) {
-            Outcome::Time => {}
+        let on = match self.kernel.run(self.frames * 1_000_000_000 / 60) {
+            Outcome::Time => true,
             Outcome::Exit(code) => {
                 self.ended = Some(code);
-                return false;
+                false
             }
             Outcome::Stopped(why) => {
                 self.stopped = Some(why);
-                return false;
+                false
             }
-        }
-        if let Some(picture) = self.kernel.rsx_picture() {
+        };
+        // A console that is looked at keeps the picture of its last whole frame. One that is
+        // not has none of an earlier frame to keep, so where it ends is its picture.
+        if on == self.looked
+            && let Some(picture) = self.kernel.rsx_picture()
+        {
             self.shown = picture;
         }
-        true
+        on
+    }
+
+    fn look(&mut self, looked: bool) {
+        self.looked = looked;
     }
 
     fn picture(&self) -> Frame {

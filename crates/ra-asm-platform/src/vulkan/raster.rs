@@ -202,7 +202,8 @@ impl Drop for Module {
 
 /// A vertex's shader and a pixel's together. The pixel's reads a buffer of numbers at binding 0,
 /// and for the texture of number `n` the texture at `1 + 2n` and how it is read at `2 + 2n`. The
-/// vertex's may read a buffer of numbers at binding 40.
+/// vertex's may read a buffer of numbers at binding 40. Where in its buffer each of the numbers
+/// is, is said with each shape that is drawn, so what a shader reads is said once and kept.
 pub(crate) struct Shader {
     device: Arc<Device>,
     vertex: Arc<Module>,
@@ -228,13 +229,13 @@ impl Shader {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)
         };
-        let mut bindings = vec![binding(0, vk::DescriptorType::UNIFORM_BUFFER)];
+        let mut bindings = vec![binding(0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)];
         for &texture in textures {
             bindings.push(binding(1 + 2 * texture, vk::DescriptorType::SAMPLED_IMAGE));
             bindings.push(binding(2 + 2 * texture, vk::DescriptorType::SAMPLER));
         }
         if placed {
-            bindings.push(binding(PLACE, vk::DescriptorType::UNIFORM_BUFFER).stage_flags(vk::ShaderStageFlags::VERTEX));
+            bindings.push(binding(PLACE, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).stage_flags(vk::ShaderStageFlags::VERTEX));
         }
         let raw = &device.raw;
         // SAFETY: each description is whole; dropping `made` takes back what there is when a
@@ -279,6 +280,39 @@ pub(crate) struct Mix {
     pub(crate) ways: [vk::BlendOp; 2],
 }
 
+/// What the graphics processor made of shaders, as bytes it takes back in a later run in place
+/// of making the same again.
+pub(crate) struct Made {
+    device: Arc<Device>,
+    raw: vk::PipelineCache,
+}
+
+impl Made {
+    /// Starts from the bytes of an earlier run, or from nothing: bytes that are another
+    /// graphics processor's, or no such bytes at all, are left aside by the device.
+    pub(crate) fn new(device: &Arc<Device>, bytes: &[u8]) -> Result<Self, String> {
+        // SAFETY: the device reads no more than the bytes given, and tells by their start
+        // whether they are its own.
+        let raw = unsafe { device.raw.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(bytes), None) }
+            .or_else(|_| unsafe { device.raw.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
+            .map_err(failed("nothing is kept of what is made of shaders"))?;
+        Ok(Self { device: device.clone(), raw })
+    }
+
+    /// The bytes to start a later run from.
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>, String> {
+        // SAFETY: nothing is being made with it meanwhile.
+        unsafe { self.device.raw.get_pipeline_cache_data(self.raw) }.map_err(failed("what is made of shaders is not given"))
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        // SAFETY: as for a picture.
+        unsafe { self.device.raw.destroy_pipeline_cache(self.raw, None) };
+    }
+}
+
 /// A shader with everything else that is settled before a triangle is drawn.
 pub(crate) struct Pipeline {
     device: Arc<Device>,
@@ -287,7 +321,14 @@ pub(crate) struct Pipeline {
 
 impl Pipeline {
     /// `inputs` is how many numbers of four parts a vertex has, one after the other.
-    pub(crate) fn new(shader: &Shader, target: &Target, inputs: u32, mix: Option<Mix>, write: [bool; 4]) -> Result<Self, String> {
+    pub(crate) fn new(
+        shader: &Shader,
+        target: &Target,
+        made: &Made,
+        inputs: u32,
+        mix: Option<Mix>,
+        write: [bool; 4],
+    ) -> Result<Self, String> {
         let device = &shader.device;
         let stages = [
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(shader.vertex.raw).name(c"vs_main"),
@@ -348,8 +389,8 @@ impl Pipeline {
             .render_pass(target.raw)
             .subpass(0);
         // SAFETY: every part of the description is whole and lives past the call.
-        let made = unsafe { device.raw.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
-        let raw = made.map_err(|(_, why)| format!("a shader is not taken: {why}"))?[0];
+        let taken = unsafe { device.raw.create_graphics_pipelines(made.raw, &[info], None) };
+        let raw = taken.map_err(|(_, why)| format!("a shader is not taken: {why}"))?[0];
         Ok(Self { device: device.clone(), raw })
     }
 }
@@ -361,8 +402,137 @@ impl Drop for Pipeline {
     }
 }
 
-/// How many times a painter can say what a shader reads before its commands are to be given.
+/// How many times it can be said what a shader reads, and how many textures those can name
+/// between them, before all that was said is to be let go of.
 const SETS: u32 = 2048;
+const READ: u32 = SETS * 4;
+/// The most textures a shader reads.
+const MOST: u32 = 16;
+
+/// What shaders read, each said once and kept for every shape drawn with the same shader and
+/// the same textures.
+pub(crate) struct Sets {
+    device: Arc<Device>,
+    pool: vk::DescriptorPool,
+    /// How many were said since the last time all were let go of, and how many textures they name.
+    said: u32,
+    read: u32,
+}
+
+impl Sets {
+    pub(crate) fn new(device: &Arc<Device>) -> Result<Self, String> {
+        let sizes = [
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(SETS * 2),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(READ),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(READ),
+        ];
+        // SAFETY: the description is whole.
+        let pool =
+            unsafe { device.raw.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes), None) }
+                .map_err(failed("no sets of what shaders read"))?;
+        Ok(Self { device: device.clone(), pool, said: 0, read: 0 })
+    }
+
+    /// Whether there is room to say once more what a shader reads, whatever the shader.
+    pub(crate) fn has_room(&self) -> bool {
+        self.said < SETS && self.read + MOST <= READ
+    }
+
+    /// Lets go of all that was said. The graphics processor is to be done with every shape
+    /// drawn with any of it.
+    pub(crate) fn forget(&mut self) -> Result<(), String> {
+        (self.said, self.read) = (0, 0);
+        // SAFETY: nothing of the pool is in use any more.
+        unsafe { self.device.raw.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty()) }.map_err(failed("sets stay"))
+    }
+
+    /// Says what a shader reads: the buffer its pixel's numbers are in and the one its vertex's
+    /// are in, each with how many bytes the numbers are, and its textures in the order it names
+    /// them, each with how it is read. There is to be room.
+    pub(crate) fn say(
+        &mut self,
+        shader: &Shader,
+        numbers: (&Buffer, usize),
+        place: Option<(&Buffer, usize)>,
+        textures: &[(vk::ImageView, vk::Sampler)],
+    ) -> Result<vk::DescriptorSet, String> {
+        assert_eq!(textures.len(), shader.textures.len(), "a shader has all of its textures");
+        assert_eq!(place.is_some(), shader.placed, "a vertex's shader has its numbers");
+        assert!(textures.len() <= MOST as usize, "a shader reads no more textures than there are");
+        let layouts = [shader.set];
+        let part = |(buffer, size): (&Buffer, usize)| [vk::DescriptorBufferInfo::default().buffer(buffer.raw).range(size as u64)];
+        let (buffer, placing) = (part(numbers), place.map(part));
+        let images: Vec<_> = textures
+            .iter()
+            .map(|(view, sampler)| {
+                [
+                    vk::DescriptorImageInfo::default().image_view(*view).image_layout(GENERAL),
+                    vk::DescriptorImageInfo::default().sampler(*sampler),
+                ]
+            })
+            .collect();
+        self.said += 1;
+        self.read += textures.len() as u32;
+        // SAFETY: the pool has room while `has_room` says so, and everything named is alive.
+        unsafe {
+            let raw = &self.device.raw;
+            let set = raw
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts))
+                .map_err(failed("no set of what a shader reads"))?[0];
+            let mut writes = vec![
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                    .buffer_info(&buffer),
+            ];
+            if let Some(placing) = &placing {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(PLACE)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                        .buffer_info(placing),
+                );
+            }
+            for (n, both) in images.iter().enumerate() {
+                let texture = shader.textures[n];
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(1 + 2 * texture)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&both[..1]),
+                );
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(2 + 2 * texture)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(&both[1..]),
+                );
+            }
+            raw.update_descriptor_sets(&writes, &[]);
+            Ok(set)
+        }
+    }
+}
+
+impl Drop for Sets {
+    fn drop(&mut self) {
+        // SAFETY: as for a picture.
+        unsafe { self.device.raw.destroy_descriptor_pool(self.pool, None) };
+    }
+}
+
+/// What a painter has set that the next shape may leave as it is.
+#[derive(Default)]
+struct Set {
+    pipeline: vk::Pipeline,
+    part: Option<[u32; 4]>,
+    constant: Option<[u32; 4]>,
+    indices: vk::Buffer,
+}
 
 /// A command buffer that draws and copies pictures, and whether the graphics processor is done
 /// with it.
@@ -371,9 +541,7 @@ pub(crate) struct Painter {
     pool: vk::CommandPool,
     raw: vk::CommandBuffer,
     fence: vk::Fence,
-    sets: vk::DescriptorPool,
-    /// How many sets were made of the pool since it was last emptied.
-    made: u32,
+    set: Set,
     given: bool,
 }
 
@@ -394,22 +562,13 @@ impl Painter {
                 pool,
                 raw: vk::CommandBuffer::null(),
                 fence: vk::Fence::null(),
-                sets: vk::DescriptorPool::null(),
-                made: 0,
+                set: Set::default(),
                 given: false,
             };
             made.raw = raw
                 .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
                 .map_err(failed("no command buffer"))?[0];
             made.fence = raw.create_fence(&vk::FenceCreateInfo::default(), None).map_err(failed("no fence"))?;
-            let sizes = [
-                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(SETS * 2),
-                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(SETS * 4),
-                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(SETS * 4),
-            ];
-            made.sets = raw
-                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes), None)
-                .map_err(failed("no sets of what shaders read"))?;
             Ok(made)
         }
     }
@@ -429,20 +588,14 @@ impl Painter {
     /// Starts over, once the graphics processor is done with the last commands.
     pub(crate) fn begin(&mut self) -> Result<(), String> {
         self.wait()?;
-        self.made = 0;
-        // SAFETY: nothing of the pools is in use any more.
+        self.set = Set::default();
+        // SAFETY: nothing of the pool is in use any more.
         unsafe {
             let raw = &self.device.raw;
             raw.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty()).map_err(failed("commands stay"))?;
-            raw.reset_descriptor_pool(self.sets, vk::DescriptorPoolResetFlags::empty()).map_err(failed("sets stay"))?;
             let once = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             raw.begin_command_buffer(self.raw, &once).map_err(failed("no commands are taken"))
         }
-    }
-
-    /// Whether there is room to say what a shader reads `textures` times over at the worst.
-    pub(crate) fn has_room(&self) -> bool {
-        self.made < SETS / 4
     }
 
     /// Makes a new picture one that may be drawn to, read and copied.
@@ -543,104 +696,45 @@ impl Painter {
         }
     }
 
-    /// Says what a shader reads: the pixel's numbers and the vertex's, each as a part of a
-    /// buffer, and its textures in the order it names them, each with how it is read.
-    pub(crate) fn bind(
-        &mut self,
-        shader: &Shader,
-        numbers: (&Buffer, usize, usize),
-        place: Option<(&Buffer, usize, usize)>,
-        textures: &[(vk::ImageView, vk::Sampler)],
-    ) -> Result<vk::DescriptorSet, String> {
-        assert_eq!(textures.len(), shader.textures.len(), "a shader has all of its textures");
-        assert_eq!(place.is_some(), shader.placed, "a vertex's shader has its numbers");
-        let layouts = [shader.set];
-        let part = |(buffer, at, size): (&Buffer, usize, usize)| {
-            [vk::DescriptorBufferInfo::default().buffer(buffer.raw).offset(at as u64).range(size as u64)]
-        };
-        let (buffer, placing) = (part(numbers), place.map(part));
-        let images: Vec<_> = textures
-            .iter()
-            .map(|(view, sampler)| {
-                [
-                    vk::DescriptorImageInfo::default().image_view(*view).image_layout(GENERAL),
-                    vk::DescriptorImageInfo::default().sampler(*sampler),
-                ]
-            })
-            .collect();
-        self.made += 1;
-        // SAFETY: the pool has room while `has_room` says so, and everything named is alive.
-        unsafe {
-            let raw = &self.device.raw;
-            let set = raw
-                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.sets).set_layouts(&layouts))
-                .map_err(failed("no set of what a shader reads"))?[0];
-            let mut writes = vec![
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&buffer),
-            ];
-            if let Some(placing) = &placing {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(PLACE)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .buffer_info(placing),
-                );
-            }
-            for (n, both) in images.iter().enumerate() {
-                let texture = shader.textures[n];
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(1 + 2 * texture)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&both[..1]),
-                );
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(2 + 2 * texture)
-                        .descriptor_type(vk::DescriptorType::SAMPLER)
-                        .image_info(&both[1..]),
-                );
-            }
-            raw.update_descriptor_sets(&writes, &[]);
-            Ok(set)
-        }
-    }
-
-    /// Draws triangles to the picture being drawn to, within a part of it: `count` numbers of
-    /// vertices, three a triangle, from `indices` on in a buffer that has the vertices from
-    /// `vertices` on.
+    /// Draws triangles to the picture being drawn to, within a part of it. What the shader
+    /// reads was said as `set`, and `numbers` are where in their buffers the pixel's numbers and
+    /// then the vertex's start. The vertices are from a byte on in a buffer, and the numbers of
+    /// the vertices, three a triangle, are so many of four bytes each from one of them on in
+    /// a buffer. What is as the shape before had it is not set again.
     #[allow(clippy::too_many_arguments, reason = "one call a shape, with all that differs between shapes")]
     pub(crate) fn draw(
         &mut self,
         pipeline: &Pipeline,
         shader: &Shader,
         set: vk::DescriptorSet,
-        buffer: &Buffer,
-        vertices: usize,
-        indices: usize,
-        count: u32,
+        numbers: &[u32],
+        vertices: (&Buffer, usize),
+        indices: (&Buffer, u32, u32),
         part: [u32; 4],
         constant: [f32; 4],
     ) {
+        let is = Set { pipeline: pipeline.raw, part: Some(part), constant: Some(constant.map(f32::to_bits)), indices: indices.0.raw };
         // SAFETY: drawing was started with a picture of the form the pipeline was made for, and
-        // the buffer has the vertices the indices name.
+        // the buffers have the vertices the indices name.
         unsafe {
             let raw = &self.device.raw;
-            raw.cmd_bind_pipeline(self.raw, vk::PipelineBindPoint::GRAPHICS, pipeline.raw);
-            raw.cmd_set_scissor(self.raw, 0, &[Self::rect(part)]);
-            raw.cmd_set_blend_constants(self.raw, &constant);
-            raw.cmd_bind_descriptor_sets(self.raw, vk::PipelineBindPoint::GRAPHICS, shader.layout, 0, &[set], &[]);
-            raw.cmd_bind_vertex_buffers(self.raw, 0, &[buffer.raw], &[vertices as u64]);
-            raw.cmd_bind_index_buffer(self.raw, buffer.raw, indices as u64, vk::IndexType::UINT32);
-            raw.cmd_draw_indexed(self.raw, count, 1, 0, 0, 0);
+            if is.pipeline != self.set.pipeline {
+                raw.cmd_bind_pipeline(self.raw, vk::PipelineBindPoint::GRAPHICS, pipeline.raw);
+            }
+            if is.part != self.set.part {
+                raw.cmd_set_scissor(self.raw, 0, &[Self::rect(part)]);
+            }
+            if is.constant != self.set.constant {
+                raw.cmd_set_blend_constants(self.raw, &constant);
+            }
+            if is.indices != self.set.indices {
+                raw.cmd_bind_index_buffer(self.raw, indices.0.raw, 0, vk::IndexType::UINT32);
+            }
+            raw.cmd_bind_descriptor_sets(self.raw, vk::PipelineBindPoint::GRAPHICS, shader.layout, 0, &[set], numbers);
+            raw.cmd_bind_vertex_buffers(self.raw, 0, &[vertices.0.raw], &[vertices.1 as u64]);
+            raw.cmd_draw_indexed(self.raw, indices.2, 1, indices.1, 0, 0);
         }
+        self.set = is;
     }
 
     /// Gives the commands to the graphics processor; the host may read what they copied once
@@ -679,7 +773,6 @@ impl Drop for Painter {
             if self.given {
                 let _ = raw.wait_for_fences(&[self.fence], true, u64::MAX);
             }
-            raw.destroy_descriptor_pool(self.sets, None);
             raw.destroy_fence(self.fence, None);
             raw.destroy_command_pool(self.pool, None);
         }
