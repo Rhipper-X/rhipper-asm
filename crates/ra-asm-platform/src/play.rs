@@ -18,6 +18,17 @@ pub trait Whole {
     /// until this says otherwise.
     fn look(&mut self, _looked: bool) {}
 
+    /// Shows the picture in a window of the host's, by its handle, from where the console keeps
+    /// it, and gives whether it did. A console whose pictures the host's graphics processor
+    /// holds shows them from there: its run asks for no [`Self::picture`], which would have
+    /// each brought back to the host only to be sent out again.
+    fn show(&mut self, _window: isize) -> bool {
+        false
+    }
+
+    /// The window [`Self::show`] was given is about to close.
+    fn leave(&mut self) {}
+
     /// The sound since the last time it was asked for, and how many samples of it a second has.
     fn sound(&mut self) -> (Vec<[i16; 2]>, u32);
 
@@ -108,18 +119,30 @@ pub fn windowed(console: &mut dyn Whole, title: &str) -> Result<(), String> {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use crate::host::{Audio, Input, Video};
+    use crate::host::{Audio, Input};
     use crate::window::{self, Shared, Window};
 
     window::windowed();
     let shared = Rc::new(RefCell::new(Window::open(title).ok_or("there is no desktop to open a window on")?));
     let mut host = Shared(shared.clone());
+    let handle = shared.borrow().handle();
     loop {
         let on = console.frame();
         let (sound, rate) = console.sound();
         host.play(&sound, rate);
-        if !host.present(&console.picture()) || !on {
-            return Ok(());
+        if !shared.borrow_mut().answer() {
+            break;
+        }
+        // A console that shows its picture itself is asked for none from then on; one that
+        // does not, or cannot this once, has the window draw the picture it gives.
+        let shown = console.show(handle);
+        if !shown {
+            shared.borrow_mut().draw(&console.picture());
+        }
+        console.look(!shown);
+        shared.borrow_mut().pace();
+        if !on {
+            break;
         }
         for port in 0..2 {
             let mut state = host.pad(port).unwrap_or_default();
@@ -139,6 +162,9 @@ pub fn windowed(console: &mut dyn Whole, title: &str) -> Result<(), String> {
             console.hold(port, state);
         }
     }
+    // What the console made to show in the window goes before the window does.
+    console.leave();
+    Ok(())
 }
 
 #[cfg(not(windows))]

@@ -269,7 +269,7 @@ fn amid(screen: &Rect) -> Rect {
 
 /// Where a picture of `frame` goes in an area of `area`: as large as fits in the shape it has on
 /// its console's screen (a television's 4 to 3, whatever its pixels; a handheld's own), amid it.
-fn fit(area: (i32, i32), frame: (u32, u32)) -> (i32, i32, i32, i32) {
+pub(crate) fn fit(area: (i32, i32), frame: (u32, u32)) -> (i32, i32, i32, i32) {
     let (across, down) = if frame == (480, 272) { (480, 272) } else { (4, 3) };
     let width = area.0.min(area.1 * across / down);
     let height = area.1.min(area.0 * down / across);
@@ -537,6 +537,31 @@ impl Video for Shared {
         if !window.pump() {
             return false;
         }
+        window.draw(frame);
+        window.pace();
+        true
+    }
+
+    fn idle(&mut self) -> bool {
+        let mut window = self.0.borrow_mut();
+        window.pumped.elapsed() < Duration::from_millis(30) || window.pump()
+    }
+}
+
+impl Window {
+    /// The window's handle, for what shows in it by other means than [`Self::draw`].
+    pub fn handle(&self) -> isize {
+        self.window
+    }
+
+    /// Reads the window's messages at a frame's end; `false` once the person closed it.
+    pub fn answer(&mut self) -> bool {
+        self.pump()
+    }
+
+    /// Puts a picture in the window, as large as fits in the shape its console's screen has.
+    pub fn draw(&mut self, frame: &Frame) {
+        let window = self;
         let info = BitmapInfo {
             size: size_of::<BitmapInfo>() as u32,
             width: frame.width.cast_signed(),
@@ -588,6 +613,11 @@ impl Video for Shared {
             );
             ReleaseDC(window.window, context);
         }
+    }
+
+    /// Ends a frame that was shown: waits for its time, and tells the graphs.
+    pub fn pace(&mut self) {
+        let window = self;
         // A run faster than the console waits for the frame's time.
         let due = window.shown + window.frame_time;
         let now = Instant::now();
@@ -603,12 +633,6 @@ impl Video for Shared {
             window.shown = due.max(now.checked_sub(window.frame_time * 3).unwrap_or(now));
         }
         crate::meter::frame(window.frame_time, waited);
-        true
-    }
-
-    fn idle(&mut self) -> bool {
-        let mut window = self.0.borrow_mut();
-        window.pumped.elapsed() < Duration::from_millis(30) || window.pump()
     }
 }
 
