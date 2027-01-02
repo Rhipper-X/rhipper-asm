@@ -307,6 +307,18 @@ impl Finish<'_> {
                 items[n] = None;
             }
         }
+        // A jump that follows a jump, with no label between that anything goes to, is never
+        // come to: the blocks that were only jumps, now that what went to them goes further.
+        let mut after_jump = false;
+        for item in &mut items {
+            match item {
+                Some(Item::Jump(_)) if after_jump => *item = None,
+                Some(Item::Jump(_)) => after_jump = true,
+                Some(Item::Label(label)) => after_jump &= blocks.contains(label) && !named.contains_key(label),
+                Some(_) => after_jump = false,
+                None => {}
+            }
+        }
         self.items = items.into_iter().flatten().collect();
     }
 

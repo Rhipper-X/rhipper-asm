@@ -280,10 +280,17 @@ impl Target for PowerPc64 {
         crate::lir::remove_dead(&mut func);
         crate::hoist::hoist(&mut func, 64, [[20, 14], [22, 14]], |op, n| {
             use crate::lir::Op::{And, Or, Xor};
-            i16::try_from(n).is_ok()
-                || u16::try_from(n).is_ok()
-                || op == Some(And)
-                || matches!(op, Some(Or | Xor)) && n.trailing_zeros() >= 16 && u32::try_from(n).is_ok_and(|n| n < 1 << 31)
+            // What the selector puts in the instruction itself: a mask of one run of bits,
+            // and of the logical operations only what has no sign to carry up.
+            match op {
+                Some(And) => u16::try_from(n).is_ok() || n == -1 || select::masked(n as u64).is_some(),
+                Some(Or | Xor) => {
+                    u16::try_from(n).is_ok()
+                        || n == -1 && op == Some(Xor)
+                        || n.trailing_zeros() >= 16 && u32::try_from(n).is_ok_and(|n| n < 1 << 31)
+                }
+                _ => i16::try_from(n).is_ok() || u16::try_from(n).is_ok(),
+            }
         });
         let func = &func;
         let selected = select::select(*self, func).map_err(named)?;
