@@ -1494,6 +1494,68 @@ impl Lower<'_> {
                 self.narrow.insert(dst, 7);
                 Val::I(dst)
             }
+            // Neighbours change places: bits, then pairs, and so on to the halves of the whole.
+            // A width between two powers of two is turned in the wider one and moved down.
+            ("bitreverse", _) if word == 64 && self.shape(ty)? == Shape::I => {
+                let bits = self.width(ty);
+                let whole = bits.next_power_of_two();
+                let mut x = self.int(ty, a, Ext::Zero)?;
+                let mut step = 1;
+                while step < whole {
+                    // The lower `step` bits of every `2 * step`.
+                    let lower = u64::MAX / ((1 << step) + 1) & (u64::MAX >> (64 - whole));
+                    let lower = self.constant(lower);
+                    let down = self.bin(Op::Lshr, x, Rhs::Imm(step));
+                    let (down, up) = (self.bin(Op::And, down, Rhs::V(lower)), self.bin(Op::And, x, Rhs::V(lower)));
+                    let up = self.bin(Op::Shl, up, Rhs::Imm(step));
+                    x = self.bin(Op::Or, down, Rhs::V(up));
+                    step *= 2;
+                }
+                Val::I(if whole == bits { x } else { self.bin(Op::Lshr, x, Rhs::Imm(whole - bits)) })
+            }
+            // The classes of a number are ranges of its bits read as an integer, so that those
+            // asked for are a few comparisons, and none of them is one of numbers.
+            ("is", Some(mask)) if name.starts_with("llvm.is.fpclass.") && word == 64 => {
+                let Value::Const(Const::Int(mask)) = mask else { return Ok(None) };
+                let (bits, fraction, number) = match self.val(ty, a)? {
+                    Val::F(v) => (32, 23, self.conv(Conv::Bits, Class::I, v)),
+                    Val::D(v) => (64, 52, self.conv(Conv::Bits, Class::I, v)),
+                    _ => return Ok(None),
+                };
+                let number = self.zext(number, bits);
+                let (sign, infinite) = (1u64 << (bits - 1), (1u64 << (bits - 1)) - (1 << fraction));
+                // Where each class starts from zero up, and its bit in the mask, positive and
+                // negative: zero, subnormal, normal, infinite, signalling and quiet.
+                let quiet = infinite + (1 << (fraction - 1));
+                let classes = [(0, 6, 5), (1, 7, 4), (1 << fraction, 8, 3), (infinite, 9, 2), (infinite + 1, 0, 0), (quiet, 1, 1)];
+                let starts: Vec<(u64, u32)> = classes.iter().map(|c| (c.0, c.1)).chain(classes.iter().map(|c| (c.0 + sign, c.2))).collect();
+                let asked = |at: usize| starts.get(at).is_some_and(|&(_, bit)| mask >> bit & 1 != 0);
+                let (mut found, mut at) = (None, 0);
+                while at < starts.len() {
+                    if !asked(at) {
+                        at += 1;
+                        continue;
+                    }
+                    let first = starts[at].0;
+                    while asked(at) {
+                        at += 1;
+                    }
+                    let last = starts.get(at).map_or(u64::MAX >> (64 - bits), |next| next.0 - 1);
+                    // Below the first, the difference wraps to more than any range is long.
+                    let (first_in, length) = (self.constant(first), self.constant(last - first));
+                    let past = self.bin(Op::Sub, number, Rhs::V(first_in));
+                    let inside = self.cmp(Cond::Ule, past, Rhs::V(length));
+                    found = Some(match found {
+                        None => inside,
+                        Some(before) => {
+                            let either = self.bin(Op::Or, before, Rhs::V(inside));
+                            self.flags.insert(either);
+                            either
+                        }
+                    });
+                }
+                Val::I(found.unwrap_or_else(|| self.constant(0)))
+            }
             // Two different values, one after the other: of 32 bits or fewer they are one
             // register together, and of 64 the one shifted out of is shifted by one first, so
             // that a count of none is no shift by the whole width.

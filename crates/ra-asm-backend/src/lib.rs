@@ -162,6 +162,7 @@
 //!   `llvm.fshl` and `llvm.fshr` of 8 to 64 bits by any count, `llvm.ucmp` and `llvm.scmp`,
 //!   `llvm.{uadd,usub,sadd,ssub}.sat`, and `llvm.{uadd,usub,umul,sadd,ssub,smul}.with.overflow`
 //!   of integers of one register (a product: of half of one, or of a whole one).
+//! - `llvm.bitreverse` of integers of one register, and `llvm.is.fpclass`.
 //! - Structs and arrays of up to 64 parts as values: `extractvalue`, `insertvalue`, `load`,
 //!   `store`, `phi`, `select`, `freeze`, and an argument, each part of which is an argument of
 //!   its own. A function's result is never one.

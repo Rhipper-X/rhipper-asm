@@ -339,6 +339,31 @@ impl Parser {
         Ok((ty, value))
     }
 
+    /// The newest printer's words for an infinity and for what is no number: `+inf`, `+qnan`, and
+    /// with the bits of the fraction below its highest one `+nan(0x5)` and, signalling,
+    /// `+snan(0x5)`.
+    fn no_number(&mut self, ty: &Type, word: &str, line: u32) -> Res<Const> {
+        let fraction = if *ty == Type::Float { 23 } else { 52 };
+        let quiet = 1u64 << (fraction - 1);
+        let (negative, kind) = (word.starts_with('-'), &word[1..]);
+        let refuse = || Error::at(line, format!("the constant `{word}` of this type"));
+        let mut low = 0;
+        if matches!(kind, "nan" | "snan") {
+            self.expect('(')?;
+            let Tok::Hex(bits) = self.next() else { return Err(refuse()) };
+            self.expect(')')?;
+            low = bits;
+        }
+        // A constant is kept as a double, and making one of a signalling single quiets it.
+        if low >= quiet || (kind == "snan" && (low == 0 || *ty == Type::Float)) {
+            return Err(refuse());
+        }
+        let low = if matches!(kind, "nan" | "qnan") { low | quiet } else { low };
+        // A double has the single's fraction at its top.
+        let bits = u64::from(negative) << 63 | 0x7ff << 52 | low << (52 - fraction);
+        Ok(Const::Float(f64::from_bits(bits)))
+    }
+
     fn constant(&mut self, ty: &Type) -> Res<Const> {
         let line = self.line();
         Ok(match self.next() {
@@ -374,6 +399,9 @@ impl Parser {
                 "null" => Const::Null,
                 "zeroinitializer" => Const::Zero,
                 "undef" | "poison" => Const::Undef,
+                "+inf" | "-inf" | "+qnan" | "-qnan" | "+nan" | "-nan" | "+snan" | "-snan" if matches!(ty, Type::Float | Type::Double) => {
+                    self.no_number(ty, &word, line)?
+                }
                 // The newer printer's form of a number it cannot write in decimal: the bits
                 // of the value in its own type, eight digits for a single and sixteen for a
                 // double.

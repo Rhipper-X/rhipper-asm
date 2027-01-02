@@ -417,11 +417,11 @@ What it covers:
   `load`, `store`, `phi`, `select`, `freeze`, `extractvalue`, `insertvalue`, and as an argument,
   where each part is an argument after the one before it.
 - `llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap` of 16, 32 and 64 bits, `llvm.fshl` and
-  `llvm.fshr` by any count, `llvm.ucmp` and `llvm.scmp`, the sums, differences and products
-  that say they are out of range (`llvm.uadd.with.overflow` and its kin), the sums and
-  differences that stop at the type's end (`llvm.usub.sat` and its kin), `llvm.trap`, and
-  `llvm.eh.dwarf.cfa` (the stack pointer the function was entered with, which the firmware's C
-  reads).
+  `llvm.fshr` by any count, `llvm.bitreverse`, `llvm.is.fpclass`, `llvm.ucmp` and `llvm.scmp`,
+  the sums, differences and products that say they are out of range (`llvm.uadd.with.overflow`
+  and its kin), the sums and differences that stop at the type's end (`llvm.usub.sat` and its
+  kin), `llvm.trap`, and `llvm.eh.dwarf.cfa` (the stack pointer the function was entered with,
+  which the firmware's C reads).
 - Inline assembly: the constraints `r`, `b`, `f`, `i`, a register by name (`{r3}`, `{f1}`), a
   result (`=`), one written early (`=&`), an operand tied to a result (`0`), several results,
   and the registers it destroys. The text goes to this project's assembler with the operands

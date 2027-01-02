@@ -1098,3 +1098,141 @@ define i64 @{way}by{bits}(i64 %a, i64 %b) {{
         check(&m, &format!("fshrby{bits}"), &[(&[x, y], right(x, y, 5))]);
     }
 }
+
+#[test]
+fn bits_the_other_way_round() {
+    let mut body = String::new();
+    for bits in [8, 16, 20, 32, 64] {
+        body += &format!(
+            "declare i{bits} @llvm.bitreverse.i{bits}(i{bits})
+define i64 @turn{bits}(i64 %a) {{
+  %x = {}  %r = call i{bits} @llvm.bitreverse.i{bits}(i{bits} %x)
+  %z = {}  ret i64 %z
+}}
+",
+            narrowed("a", bits),
+            widened(bits)
+        );
+    }
+    let m = module(&body);
+    for bits in [8u32, 16, 20, 32, 64] {
+        let values = [0u64, 1, u64::MAX, 0x8123_4567_89ab_cdef, 0x7edc_ba98_f654_3210];
+        let cases: Vec<(&[u64], u64)> = values.iter().map(|a| (std::slice::from_ref(a), (a << (64 - bits)).reverse_bits())).collect();
+        check(&m, &format!("turn{bits}"), &cases);
+    }
+}
+
+#[test]
+fn the_class_of_a_number() {
+    // Each class by itself, those of a real program, none and all.
+    let masks: Vec<u32> = (0..10).map(|bit| 1 << bit).chain([959, 3, 516, 264, 96, 0, 1023]).collect();
+    let mut body = String::from("declare i1 @llvm.is.fpclass.f32(float, i32)\ndeclare i1 @llvm.is.fpclass.f64(double, i32)\n");
+    for mask in &masks {
+        body += &format!(
+            "define i64 @single{mask}(i64 %a) {{
+  %w = trunc i64 %a to i32
+  %x = bitcast i32 %w to float
+  %c = call i1 @llvm.is.fpclass.f32(float %x, /* (words) */ i32 {mask})
+  %r = zext i1 %c to i64
+  ret i64 %r
+}}
+define i64 @double{mask}(i64 %a) {{
+  %x = bitcast i64 %a to double
+  %c = call i1 @llvm.is.fpclass.f64(double %x, i32 {mask})
+  %r = zext i1 %c to i64
+  ret i64 %r
+}}
+"
+        );
+    }
+    let m = module(&body);
+    // A number of each class, in the order of the mask's bits, and the ends of some. There is no
+    // signalling single: the processor's `lfs` keeps it so, and the interpreter's makes it quiet.
+    let singles = [
+        (0x7fc0_0000u64, 1),
+        (0xffff_ffff, 1),
+        (0xff80_0000, 2),
+        (0xff7f_ffff, 3),
+        (0x8080_0000, 3),
+        (0x807f_ffff, 4),
+        (0x8000_0001, 4),
+        (0x8000_0000, 5),
+        (0, 6),
+        (1, 7),
+        (0x007f_ffff, 7),
+        (0x0080_0000, 8),
+        (0x7f7f_ffff, 8),
+        (0x7f80_0000, 9),
+    ];
+    let doubles = [
+        (0x7ff0_0000_0000_0001u64, 0),
+        (0xfff7_ffff_ffff_ffff, 0),
+        (0x7ff8_0000_0000_0000, 1),
+        (u64::MAX, 1),
+        (0xfff0_0000_0000_0000, 2),
+        (0xbff0_0000_0000_0000, 3),
+        (0x800f_ffff_ffff_ffff, 4),
+        (1 << 63, 5),
+        (0, 6),
+        (0x000f_ffff_ffff_ffff, 7),
+        (0x0010_0000_0000_0000, 8),
+        (0x7ff0_0000_0000_0000, 9),
+    ];
+    for mask in &masks {
+        for (kind, numbers) in [("single", &singles[..]), ("double", &doubles[..])] {
+            let cases: Vec<(&[u64], u64)> =
+                numbers.iter().map(|(number, class)| (std::slice::from_ref(number), u64::from(mask >> class & 1))).collect();
+            check(&m, &format!("{kind}{mask}"), &cases);
+        }
+    }
+}
+
+#[test]
+fn constants_that_are_no_numbers() {
+    let doubles = [
+        ("+qnan", 0x7ff8_0000_0000_0000u64),
+        ("-qnan", 0xfff8_0000_0000_0000),
+        ("-nan(0x7FFFFFFFFFFFF)", u64::MAX),
+        ("+nan(0x5)", 0x7ff8_0000_0000_0005),
+        ("+snan(0x1)", 0x7ff0_0000_0000_0001),
+        ("-snan(0x7FFFFFFFFFFFF)", 0xfff7_ffff_ffff_ffff),
+        ("+inf", 0x7ff0_0000_0000_0000),
+        ("-inf", 0xfff0_0000_0000_0000),
+    ];
+    let singles = [
+        ("+qnan", 0x7fc0_0000u64),
+        ("-qnan", 0xffc0_0000),
+        ("-nan(0x3FFFFF)", 0xffff_ffff),
+        ("+nan(0x5)", 0x7fc0_0005),
+        ("+inf", 0x7f80_0000),
+        ("-inf", 0xff80_0000),
+    ];
+    let mut body = String::new();
+    for (ty, size, numbers) in [("double", 64, &doubles[..]), ("float", 32, &singles[..])] {
+        for (at, (word, _)) in numbers.iter().enumerate() {
+            let result = if size == 64 { "add i64 %b, 0" } else { "zext i32 %b to i64" };
+            body += &format!(
+                "@{ty}at{at} = global {ty} {word}, align 8
+define i64 @{ty}{at}() {{
+  %p = alloca {ty}, align 8
+  store {ty} {word}, ptr %p, align 8
+  %b = load i{size}, ptr %p, align 8
+  %g = load i{size}, ptr @{ty}at{at}, align 8
+  %d = icmp ne i{size} %b, %g
+  %r = {result}
+  %s = select i1 %d, i64 7, i64 %r
+  ret i64 %s
+}}
+"
+            );
+        }
+    }
+    let m = module(&body);
+    for (ty, numbers) in [("double", &doubles[..]), ("float", &singles[..])] {
+        for (at, (_, bits)) in numbers.iter().enumerate() {
+            check(&m, &format!("{ty}{at}"), &[(&[], *bits)]);
+        }
+    }
+    let error = refusal("define float @f() {\n  ret float +snan(0x1)\n}\n");
+    assert!(error.contains("`+snan` of this type"), "{error}");
+}
