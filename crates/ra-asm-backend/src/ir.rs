@@ -35,6 +35,8 @@ pub struct Layout {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Const {
     Int(u64),
+    /// A number of a type wider than 64 bits that 64 bits do not hold.
+    Wide(u128),
     Float(f64),
     Null,
     /// `zeroinitializer`.

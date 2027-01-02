@@ -497,6 +497,12 @@ impl Lower<'_> {
             }
             Value::Const(value) => value,
         };
+        if let Const::Wide(wide) = value {
+            return match shape {
+                Shape::Pair if self.caps.word == 64 => Ok(Val::Pair(self.constant(*wide as u64), self.constant((*wide >> 64) as u64))),
+                _ => self.err("a constant of more than 64 bits where a machine has no two words for it"),
+            };
+        }
         let bits = match value {
             Const::Int(value) => *value,
             Const::Float(value) if *ty == Type::Float => u64::from((*value as f32).to_bits()),

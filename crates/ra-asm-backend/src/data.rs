@@ -63,6 +63,12 @@ impl Data<'_> {
             return Ok(());
         }
         match (ty, value) {
+            (Type::Int(_), Const::Wide(value)) if size == 16 => {
+                let (high, low) = ((*value >> 64) as u64, *value as u64);
+                let (first, second) = if self.module.layout.big_endian { (high, low) } else { (low, high) };
+                self.number(first, 8);
+                self.number(second, 8);
+            }
             (Type::Int(_), Const::Int(value)) => self.number(*value, size),
             (Type::Float, Const::Float(value)) => self.number(u64::from((*value as f32).to_bits()), 4),
             (Type::Double, Const::Float(value)) => self.number(value.to_bits(), 8),

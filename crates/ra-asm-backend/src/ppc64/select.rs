@@ -58,6 +58,12 @@ struct Sel<'a> {
     /// The registers that only ever hold the low 32 bits of another that is written once, and
     /// that other, with whether the bits over them are the sign's.
     widened: HashMap<V, (V, bool)>,
+    /// The registers that only ever hold the sum of two others that are written once.
+    sums: HashMap<V, (V, V)>,
+    /// The registers that only ever hold how two others that are written once compare.
+    compared: HashMap<V, (Cond, V, Rhs)>,
+    /// Those of them that only choices read, which compare for themselves: they are not made.
+    fused: HashSet<V>,
 }
 
 /// The one instruction that leaves of a register the bits a mask has, if there is one.
@@ -334,6 +340,13 @@ impl Sel<'_> {
             let kind = Kind::Stack(StackOp::Access(name, fours), Place::Slot(slot, at + off));
             let regs = vec![(v(value), if load { Def } else { Use })];
             self.push(MI { kind, text: String::new(), regs, clobbers: 0, toc: None });
+            return;
+        }
+        if off == 0
+            && let Some(&(a, b)) = self.sums.get(&addr)
+        {
+            let regs = [(v(value), if load { Def } else { Use }), (v(a), Use), (v(b), Use)];
+            self.push(plain(format!("{name}x\t{{0}},{{1}},{{2}}"), &regs));
             return;
         }
         let regs = [(v(value), if load { Def } else { Use }), (v(addr), Use)];
@@ -652,6 +665,7 @@ impl Sel<'_> {
                 };
                 self.push(plain(text, &[(v(*dst), Def), (v(*src), Use)]));
             }
+            Inst::Cmp(_, d, ..) if self.fused.contains(d) => {}
             Inst::Cmp(cond, d, a, b) => {
                 let (test, on) = self.compare(*cond, *a, *b);
                 let text = format!("li\t{{0}},1\n{}\t{{U}}\nli\t{{0}},0\n{{U}}:", test.branch(on));
@@ -666,8 +680,14 @@ impl Sel<'_> {
             Inst::Select { dst, cond, a, b } => {
                 self.copy(*b, *dst);
                 let take = if self.class(*dst) == INT { "mr" } else { "fmr" };
-                let text = format!("cmpdi\t{{0}},0\nbeq\t{{U}}\n{take}\t{{2}},{{1}}\n{{U}}:");
-                self.push(plain(text, &[(v(*cond), Use), (v(*a), Use), (v(*dst), UseDef)]));
+                if let Some(&(held, x, y)) = self.compared.get(cond) {
+                    let (test, on) = self.compare(held, x, y);
+                    let text = format!("{}\t{{U}}\n{take}\t{{1}},{{0}}\n{{U}}:", test.branch(!on));
+                    self.push(plain(text, &[(v(*a), Use), (v(*dst), UseDef)]));
+                } else {
+                    let text = format!("cmpdi\t{{0}},0\nbeq\t{{U}}\n{take}\t{{2}},{{1}}\n{{U}}:");
+                    self.push(plain(text, &[(v(*cond), Use), (v(*a), Use), (v(*dst), UseDef)]));
+                }
             }
             Inst::Load { dst, addr, off, mem } => self.memory(true, *dst, *addr, *off, *mem),
             Inst::Store { src, addr, off, mem } => self.memory(false, *src, *addr, *off, *mem),
@@ -849,8 +869,58 @@ pub(super) fn select(target: PowerPc64, func: &Func) -> Result<Selected, Error> 
             widened.insert(d, (s, signed));
         }
     }
+    let (mut sums, mut compared) = (HashMap::new(), HashMap::new());
+    let (mut reads, mut chosen): (HashMap<V, u32>, HashMap<V, u32>) = (HashMap::new(), HashMap::new());
+    for block in &func.blocks {
+        for inst in &block.insts {
+            inst.regs(&mut |v| *reads.entry(v).or_default() += 1, &mut |_| {});
+            match *inst {
+                Inst::Bin(Op::Add, d, a, Rhs::V(b)) if once(d) && steady(a) && steady(b) => {
+                    if !numbers.contains_key(&a) && !numbers.contains_key(&b) {
+                        sums.insert(d, (a, b));
+                    }
+                }
+                Inst::Cmp(cond, d, a, b) if once(d) && steady(a) => {
+                    if match b {
+                        Rhs::V(b) => steady(b),
+                        Rhs::Imm(_) => true,
+                    } {
+                        compared.insert(d, (cond, a, b));
+                    }
+                }
+                Inst::Select { cond, a, b, .. } if a != cond && b != cond => *chosen.entry(cond).or_default() += 1,
+                _ => {}
+            }
+        }
+        let mut read = |v: V| *reads.entry(v).or_default() += 1;
+        match &block.term {
+            Term::Br(_, a, b, ..) => {
+                read(*a);
+                if let Rhs::V(b) = b {
+                    read(*b);
+                }
+            }
+            Term::Ret(Some(value)) => value.each(&mut read),
+            _ => {}
+        }
+    }
+    let fused: HashSet<V> = compared.keys().copied().filter(|d| chosen.contains_key(d) && reads.get(d) == chosen.get(d)).collect();
     let frame = Frame::default();
-    let mut sel = Sel { target, name: &func.name, out: Vec::new(), classes, frame, assemblies: 0, places, made, numbers, widened };
+    let mut sel = Sel {
+        target,
+        name: &func.name,
+        out: Vec::new(),
+        classes,
+        frame,
+        assemblies: 0,
+        places,
+        made,
+        numbers,
+        widened,
+        sums,
+        compared,
+        fused,
+    };
     // The place of each block in the layout.
     let mut place = vec![usize::MAX; func.blocks.len()];
     for (n, &block) in func.order.iter().enumerate() {

@@ -643,6 +643,58 @@ define i64 @f(i64 %a, i64 %b) {
 }
 
 #[test]
+fn a_constant_of_more_than_64_bits() {
+    // The number's upper word is 0x1fff_ffff_ffff_fff8 and its lower one zero; in memory it is one more.
+    let m = module(
+        "@big = constant i128 42535295865117307785347873339294613505, align 16
+define i64 @f(i64 %a, i64 %b) {
+  %lo = zext i64 %a to i128
+  %hi = zext i64 %b to i128
+  %up = shl i128 %hi, 64
+  %v = or i128 %up, %lo
+  %m = and i128 %v, 42535295865117307785347873339294613504
+  %high = lshr i128 %m, 64
+  %h = trunc i128 %high to i64
+  %l = trunc i128 %m to i64
+  %r = add i64 %h, %l
+  ret i64 %r
+}
+define i64 @g() {
+  %v = load i128, ptr @big, align 16
+  %high = lshr i128 %v, 64
+  %h = trunc i128 %high to i64
+  %l = trunc i128 %v to i64
+  %s = lshr i64 %h, 60
+  %r = add i64 %s, %l
+  ret i64 %r
+}
+",
+    );
+    check(&m, "f", &[(&[7, 0x3000_0000_0000_0000], 0x1000_0000_0000_0000), (&[7, 0x8000_0000_0000_0009], 8)]);
+    check(&m, "g", &[(&[], 2)]);
+}
+
+#[test]
+fn a_place_two_registers_name_and_a_choice_by_a_comparison() {
+    let m = module(
+        "define i64 @f(i64 %i, i64 %x) {
+  %buf = alloca [4 x i64], align 8
+  %at = getelementptr inbounds i64, ptr %buf, i64 %i
+  store i64 %x, ptr %at, align 8
+  %v = load i64, ptr %at, align 8
+  %less = icmp slt i64 %v, 10
+  %r = select i1 %less, i64 %v, i64 10
+  ret i64 %r
+}
+",
+    );
+    let text = assembly(&[&m]);
+    assert!(text.contains("stdx") && text.contains("ldx"), "{text}");
+    assert!(!text.contains("li\t3,1"), "the comparison is made where the choice is\n{text}");
+    check(&m, "f", &[(&[0, 10], 10), (&[2, 5], 5), (&[1, 50], 10), (&[3, 9], 9)]);
+}
+
+#[test]
 fn inline_assembly() {
     let m = module(
         "define i64 @toc() {

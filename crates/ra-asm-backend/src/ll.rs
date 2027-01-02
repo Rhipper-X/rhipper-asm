@@ -372,8 +372,10 @@ impl Parser {
                 #[allow(clippy::cast_precision_loss)]
                 Type::Float | Type::Double => Const::Float(value as f64),
                 Type::Int(bits) if *bits < 64 => Const::Int(value as u64 & ((1u64 << bits) - 1)),
-                // A constant keeps 64 bits: one of a wider type is taken where those hold it
-                // with nothing but zeros above.
+                // A constant keeps 64 bits where those hold it with nothing but zeros above.
+                Type::Int(bits @ 65..=128) if !(0..=i128::from(u64::MAX)).contains(&value) => {
+                    Const::Wide(value as u128 & (u128::MAX >> (128 - bits)))
+                }
                 Type::Int(bits) if *bits > 64 && !(0..=i128::from(u64::MAX)).contains(&value) => {
                     return Err(Error::at(line, format!("a constant of type i{bits} that 64 bits without a sign do not hold")));
                 }
