@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use ra_asm_sdk_ps3::{CALLS, HEADER, START, call, error};
+use ra_asm_sdk_ps3::{CALLS, HEADER, HEAP, MEMORY, RUNTIME, START, THREAD, call, error};
 
 /// The text of a source file of the repository; a checkout may have either line ending.
 fn source(path: &str) -> String {
@@ -78,9 +78,33 @@ fn the_header_declares_every_call_with_its_arguments() {
             assert!(arguments.contains(param.name), "{} has no `{}` in ({arguments})", call.name, param.name);
         }
     }
-    assert_eq!(HEADER.matches(");").count(), call::ALL.len() + 1, "the calls, and `main` in the comment");
+    let runtime = [THREAD, HEAP, MEMORY].map(functions).concat();
+    assert_eq!(runtime.len(), 8);
+    for name in &runtime {
+        assert!(HEADER.contains(&format!(" {name}(")) || HEADER.contains(&format!(" *{name}(")), "the header has no {name}");
+    }
+    assert_eq!(HEADER.matches(");").count(), call::ALL.len() + runtime.len() + 1, "the functions, and `main` in the comment");
     for (name, value) in error::ALL {
         assert!(HEADER.contains(&format!("#define RA_PS3_{name} {value:#010x}u")), "{name}");
     }
     assert_eq!(HEADER.matches("#define RA_PS3_E").count(), error::ALL.len());
+}
+
+/// The names a source lets others call.
+fn functions(source: &str) -> Vec<&str> {
+    source.lines().filter_map(|line| line.trim().strip_prefix(".global ")).flat_map(|names| names.split(", ")).collect()
+}
+
+#[test]
+fn the_runtime_makes_no_call_by_a_number_that_has_no_name() {
+    let mut count = 0;
+    for (file, source) in RUNTIME {
+        let lines: Vec<&str> = source.lines().map(|line| line.split('#').next().unwrap().trim()).collect();
+        for pair in lines.windows(2).filter(|pair| pair[1] == "sc") {
+            let number = pair[0].split_once("li      11, ").and_then(|(_, number)| number.parse().ok());
+            assert!(call::ALL.iter().any(|call| Some(call.number) == number), "{file}: {}", pair[0]);
+            count += 1;
+        }
+    }
+    assert_eq!(count, call::ALL.len() + 4, "the calls' own, two of the start code, two of the heap");
 }

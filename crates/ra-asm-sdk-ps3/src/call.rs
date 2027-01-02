@@ -105,6 +105,14 @@ calls! {
     /// Writes text to a channel of the terminal, and how many bytes were taken.
     fn sys_tty_write(channel: Word, text: Pointer, size: Word, written: Out32) = 403;
 
+    /// Loads a module by its path. What it gives is the module's id, or an error.
+    fn sys_prx_load_module(path: Text, flags: Word, options: Pointer) = 480;
+    /// Starts a loaded module, in two calls. `options` is the address of three doublewords: their
+    /// size, a command and an address. By command 1 the kernel writes the address of the
+    /// descriptor of the module's start there, all ones when it has none; the program calls that
+    /// and says by command 2 that it did.
+    fn sys_prx_start_module(module: Word, flags: Word, options: Pointer) = 481;
+
     /// Opens a file by its path (`/dev_hdd0/...`). In `flags` the low two bits say read (0),
     /// write (1) or both (2), 0o100 makes it, 0o1000 empties it, 0o2000 writes at its end.
     fn sys_fs_open(path: Text, flags: Word, file: Out32, mode: Word, argument: Pointer, size: Word) = 801;

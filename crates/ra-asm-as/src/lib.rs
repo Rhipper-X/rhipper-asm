@@ -16,13 +16,30 @@
 //! A source line is labels (`name:`), then a directive or an instruction, then a comment (`//` or
 //! `;` on both machines, `#` on MIPS, `!` on the SH). The directives:
 //!
-//! - `.text`, `.data`, `.rodata`, `.bss` and `.section name` choose the section;
-//! - `.global name` (or `.globl`) lets other objects see a label;
+//! - `.text`, `.data`, `.rodata`, `.bss` and `.section name` choose the section, and `.previous`
+//!   the one before; `.section name, "flags", @type` also says what the section is, which else
+//!   its name does. The flags are `a`, `w`, `x`, `M`, `S`, `T` and `R`; a group (`G`) is refused;
+//! - `.global name` (or `.globl`) lets other objects see a label, and `.weak name` lets another
+//!   object's take its place;
+//! - `.type name, @function` and `.size name, .-name` say what a label names, for the object's
+//!   table of symbols, and `.file "name"` gives the source's name there;
+//! - `.comm name, size, align` asks for zeroed storage a linker makes one of for all objects that
+//!   ask; `.lcomm`, or `.local name` with it, takes it in the object's own `.bss`;
 //! - `.byte`, `.half` (or `.short`), `.word` (or `.long`, `.int`) and `.quad` write numbers of one,
 //!   two, four and eight bytes in the machine's byte order; a `.word` may name a symbol;
 //! - `.ascii "text"` writes a string's bytes, `.asciz` (or `.string`) with a zero after them;
-//! - `.align n` pads to a multiple of two to the `n`, `.balign n` to a multiple of `n`;
-//! - `.space n` (or `.skip`) writes `n` bytes of zero, or of a second operand.
+//! - `.align n` (or `.p2align`) pads to a multiple of two to the `n`, `.balign n` to a multiple of
+//!   `n`; what it pads with and the most it may pad may follow. Code of a PowerPC is padded with
+//!   `nop`;
+//! - `.space n` (or `.skip`, `.zero`) writes `n` bytes of zero, or of a second operand;
+//! - `.ident`, `.machine`, `.loc`, `.addrsig` and the `.cfi_` lines a compiler writes are read, and
+//!   nothing comes of them: an object has no tables for a debugger or for unwinding.
+//!
+//! A number may be an expression (`4*(2+1)`, `end-start`, `.-start`): a distance between two
+//! labels of one section is a number, and on a PowerPC one from a label of the place's own section
+//! to any symbol is left to the linker. A label may be a number (`1:`), which `1b` names from
+//! after it and `1f` from before it, and `.` is the place a line is at. ARM's source text, which
+//! has a front of its own, takes neither in its instructions.
 //!
 //! The `PlayStation` 2's R5900 ([`Cpu::PS2`]) and the PSP's Allegrex ([`Cpu::PSP`]) have, beside
 //! their decoders' rows, forms of the assembler's own for what those rows do not spell out.
@@ -52,14 +69,15 @@
 //! registers but `xer`, `lr` and `ctr`, the machine state and segment registers, the caches, the
 //! translation buffer, `sync`, `isync`, `eieio`, `rfi`), the byte-reversed, string and reserving
 //! loads and stores, `fsqrt`, `fres`, `frsqrte` and the moves of the floating-point status are
-//! from the processors' public manuals and unchecked: no decoder here reads them back. Absent: a
-//! branch's `+` or `-`, the data stream touches and the 128-register vector unit of the Xbox 360.
+//! from the processors' public manuals and unchecked: no decoder here reads them back, and so are
+//! the bits of a branch's `+` or `-`. Absent: those on the 32-bit processors, the data stream
+//! touches and the 128-register vector unit of the Xbox 360.
 //!
 //! A source for the 64-bit PowerPC has what that machine's programs are made of beside code: a
 //! `.quad` may name a symbol, `.quad .TOC.@tocbase` is the base of the table of contents (the
 //! second doubleword of a function's descriptor in `.opd`), `.tc name[TC], value` is an entry of
 //! that table, and a 16-bit operand may be a distance from it (`name@toc`, `name@toc@ha`,
-//! `name@toc@l`). [`Object::to_elf64`] writes such an object as the 64-bit ELF file its linker
+//! `name@toc@l`) or from a thread's pointer to its own data (`name@tprel` and its halves). [`Object::to_elf64`] writes such an object as the 64-bit ELF file its linker
 //! reads.
 //!
 //! 32-bit ARM ([`Cpu::Arm`], little-endian: the ARM7TDMI, the ARM946E-S and the ARM11) has its
@@ -115,7 +133,7 @@ pub use ppc::Ppc;
 use ra_asm_mips::Mips;
 use ra_asm_sh::Sh4;
 pub use reloc::RelocKind;
-pub use source::{Object, Reloc, Section, SourceError, Symbol};
+pub use source::{Common, Object, Reloc, Section, SectionKind, SourceError, Symbol, SymbolKind};
 pub use thumb::thumb_text;
 
 /// The machine to assemble for, as the decoder that reads the result back: its byte order, and on

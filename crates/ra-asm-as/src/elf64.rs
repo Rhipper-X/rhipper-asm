@@ -4,30 +4,29 @@
 //! contents.
 
 use crate::reloc::RelocKind;
-use crate::source::{Object, Section, elf_kind, name};
+use crate::source::{Object, Section, TLS, elf_kind, name};
 use crate::{Cpu, Error};
 
 const PROGBITS: u64 = 1;
 const NOBITS: u64 = 8;
 const WRITE: u64 = 1;
 const ALLOC: u64 = 2;
-/// Storage each thread has its own copy of.
-const TLS: u64 = 0x400;
+const TLS_64: u64 = TLS as u64;
 
-/// A section's type and flags by its name. Beside what every machine's names say, the function
+/// A section's type and flags, as the source says them or by its name. Beside what every machine's names say, the function
 /// descriptors (`.opd`) and the table of contents (`.toc`, `.got`) are data that is written to,
 /// and `.tdata` and `.tbss` are each thread's own.
-fn kind(section: &Section) -> (u64, u64) {
+pub(crate) fn kind(section: &Section) -> (u64, u64) {
     let is = |names: &[&str]| {
         names.iter().any(|name| section.name.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
     };
-    if is(&[".opd", ".toc", ".got"]) {
+    if section.said.is_none() && is(&[".opd", ".toc", ".got"]) {
         (PROGBITS, ALLOC | WRITE)
-    } else if is(&[".tdata"]) {
-        (PROGBITS, ALLOC | WRITE | TLS)
-    } else if is(&[".tbss"]) {
+    } else if section.said.is_none() && is(&[".tdata"]) {
+        (PROGBITS, ALLOC | WRITE | TLS_64)
+    } else if section.said.is_none() && is(&[".tbss"]) {
         let empty = section.relocs.is_empty() && section.bytes.iter().all(|&byte| byte == 0);
-        (if empty { NOBITS } else { PROGBITS }, ALLOC | WRITE | TLS)
+        (if empty { NOBITS } else { PROGBITS }, ALLOC | WRITE | TLS_64)
     } else {
         let (kind, flags) = elf_kind(section);
         (u64::from(kind), u64::from(flags))
@@ -47,7 +46,9 @@ fn number(kind: RelocKind) -> Option<(u64, u64)> {
         RelocKind::PpcAbs14 => (7, 0),
         RelocKind::PpcRel24 => (10, 0),
         RelocKind::PpcRel14 => (11, 0),
+        RelocKind::PpcRel32 => (26, 0),
         RelocKind::Abs64 => (38, 0),
+        RelocKind::PpcRel64 => (44, 0),
         RelocKind::PpcToc16 => (47, 2),
         RelocKind::PpcTocLo16 => (48, 2),
         RelocKind::PpcTocHa16 => (50, 2),
@@ -55,6 +56,11 @@ fn number(kind: RelocKind) -> Option<(u64, u64)> {
         RelocKind::PpcLo16Ds => (57, 2),
         RelocKind::PpcToc16Ds => (63, 2),
         RelocKind::PpcTocLo16Ds => (64, 2),
+        RelocKind::PpcThread16 => (69, 2),
+        RelocKind::PpcThreadLo16 => (70, 2),
+        RelocKind::PpcThreadHa16 => (72, 2),
+        RelocKind::PpcThread16Ds => (95, 2),
+        RelocKind::PpcThreadLo16Ds => (96, 2),
         _ => return None,
     })
 }
@@ -73,9 +79,10 @@ impl Object {
     /// [`Object::to_elf`] writes them, in the wide records of the format.
     ///
     /// The relocation numbers are the 64-bit ABI's: `R_PPC64_ADDR32`, `_ADDR24`, `_ADDR16_LO`,
-    /// `_ADDR16_HI`, `_ADDR16_HA`, `_ADDR14`, `_REL24`, `_REL14`, `_ADDR64`, `_TOC16`,
-    /// `_TOC16_LO`, `_TOC16_HA`, `_TOC`, `_ADDR16_LO_DS`, `_TOC16_DS` and `_TOC16_LO_DS`. A record
-    /// for a half of an address names the two bytes that hold it, not the instruction's first.
+    /// `_ADDR16_HI`, `_ADDR16_HA`, `_ADDR14`, `_REL24`, `_REL14`, `_REL32`, `_ADDR64`, `_REL64`,
+    /// `_TOC16`, `_TOC16_LO`, `_TOC16_HA`, `_TOC`, `_ADDR16_LO_DS`, `_TOC16_DS`, `_TOC16_LO_DS`,
+    /// `_TPREL16`, `_TPREL16_LO`, `_TPREL16_HA`, `_TPREL16_DS` and `_TPREL16_LO_DS`. A record for a
+    /// half of an address names the two bytes that hold it, not the instruction's first.
     ///
     /// Refused when the object is of another machine.
     pub fn to_elf64(&self) -> Result<Vec<u8>, Error> {
@@ -86,41 +93,27 @@ impl Object {
         let put32 = |out: &mut Vec<u8>, value: u32| out.extend_from_slice(&value.to_be_bytes());
         let put64 = |out: &mut Vec<u8>, value: u64| out.extend_from_slice(&value.to_be_bytes());
 
-        // The symbols: the empty one, the local labels, the global ones, the names left undefined.
+        let (entries, locals, index) = self.entries(|section| kind(section).1 as u32);
         let mut strings = vec![0];
         let mut symbols = vec![0; 24];
-        let mut index = vec![0u64; self.symbols.len()];
-        let (mut count, mut locals) = (1, 1);
-        for global in [false, true] {
-            for (at, symbol) in self.symbols.iter().enumerate().filter(|(_, symbol)| symbol.global == global) {
-                put32(&mut symbols, name(&mut strings, &symbol.name));
-                symbols.extend_from_slice(&[u8::from(global) << 4, 0]);
-                put16(&mut symbols, symbol.section as u16 + 1);
-                put64(&mut symbols, symbol.offset);
-                put64(&mut symbols, 0);
-                index[at] = count;
-                count += 1;
-            }
-            if !global {
-                locals = count;
-            }
+        for entry in &entries {
+            put32(&mut symbols, name(&mut strings, entry.name));
+            symbols.extend_from_slice(&[entry.info, 0]);
+            put16(&mut symbols, entry.place);
+            put64(&mut symbols, entry.value);
+            put64(&mut symbols, entry.size);
         }
-        let undefined = self.undefined();
-        for &symbol in &undefined {
-            put32(&mut symbols, name(&mut strings, symbol));
-            symbols.extend_from_slice(&[1 << 4, 0, 0, 0]);
-            symbols.extend_from_slice(&[0; 16]);
-        }
-        let symbol_of = |named: &str| match self.symbols.iter().position(|symbol| symbol.name == named) {
-            Some(at) => index[at],
-            None => count + undefined.iter().position(|&name| name == named).unwrap_or(0) as u64,
-        };
 
         let mut all: Vec<Part> = Vec::new();
         for section in &self.sections {
             let (kind, flags) = kind(section);
+            let entry = u64::from(section.said.map_or(0, |said| said.entry));
             let bytes = if kind == NOBITS { Vec::new() } else { section.bytes.clone() };
-            all.push(Part { name: section.name.clone(), header: [kind, flags, section.bytes.len() as u64, 0, 0, section.align, 0], bytes });
+            all.push(Part {
+                name: section.name.clone(),
+                header: [kind, flags, section.bytes.len() as u64, 0, 0, section.align, entry],
+                bytes,
+            });
         }
         let with_relocs = self.sections.iter().filter(|section| !section.relocs.is_empty()).count();
         let symtab = (1 + self.sections.len() + with_relocs) as u64;
@@ -130,14 +123,18 @@ impl Object {
                 let (number, within) = number(reloc.kind)
                     .ok_or_else(|| Error::Operands(format!("a relocation of the kind {:?}, which is not of this machine", reloc.kind)))?;
                 put64(&mut records, reloc.offset + within);
-                put64(&mut records, (symbol_of(&reloc.symbol) << 32) | number);
+                put64(&mut records, (u64::from(index[reloc.symbol.as_str()]) << 32) | number);
                 put64(&mut records, reloc.addend.cast_unsigned());
             }
             // With addends, and the flag that says the header names the section they are of.
             let header = [4, 0x40, records.len() as u64, symtab, at as u64 + 1, 8, 24];
             all.push(Part { name: format!(".rela{}", section.name), header, bytes: records });
         }
-        all.push(Part { name: ".symtab".to_owned(), header: [2, 0, symbols.len() as u64, symtab + 1, locals, 8, 24], bytes: symbols });
+        all.push(Part {
+            name: ".symtab".to_owned(),
+            header: [2, 0, symbols.len() as u64, symtab + 1, u64::from(locals), 8, 24],
+            bytes: symbols,
+        });
         all.push(Part { name: ".strtab".to_owned(), header: [3, 0, strings.len() as u64, 0, 0, 1, 0], bytes: strings });
         let mut titles = vec![0];
         let mut title_of: Vec<u32> = all.iter().map(|part| name(&mut titles, &part.name)).collect();

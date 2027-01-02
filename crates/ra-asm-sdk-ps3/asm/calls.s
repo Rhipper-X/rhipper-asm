@@ -10,6 +10,7 @@
         .global sys_timer_usleep, sys_timer_sleep, sys_time_get_current_time, sys_time_get_timebase_frequency
         .global sys_memory_allocate, sys_memory_free
         .global sys_tty_write
+        .global sys_prx_load_module, sys_prx_start_module
         .global sys_fs_open, sys_fs_read, sys_fs_write, sys_fs_close
 sys_process_getpid:              .quad .sys_process_getpid, .TOC.@tocbase, 0
 sys_process_exit:                .quad .sys_process_exit, .TOC.@tocbase, 0
@@ -33,6 +34,8 @@ sys_time_get_timebase_frequency: .quad .sys_time_get_timebase_frequency, .TOC.@t
 sys_memory_allocate:             .quad .sys_memory_allocate, .TOC.@tocbase, 0
 sys_memory_free:                 .quad .sys_memory_free, .TOC.@tocbase, 0
 sys_tty_write:                   .quad .sys_tty_write, .TOC.@tocbase, 0
+sys_prx_load_module:             .quad .sys_prx_load_module, .TOC.@tocbase, 0
+sys_prx_start_module:            .quad .sys_prx_start_module, .TOC.@tocbase, 0
 sys_fs_open:                     .quad .sys_fs_open, .TOC.@tocbase, 0
 sys_fs_read:                     .quad .sys_fs_read, .TOC.@tocbase, 0
 sys_fs_write:                    .quad .sys_fs_write, .TOC.@tocbase, 0
@@ -125,6 +128,14 @@ sys_fs_close:                    .quad .sys_fs_close, .TOC.@tocbase, 0
         blr
 .sys_tty_write:
         li      11, 403
+        sc
+        blr
+.sys_prx_load_module:
+        li      11, 480
+        sc
+        blr
+.sys_prx_start_module:
+        li      11, 481
         sc
         blr
 .sys_fs_open:

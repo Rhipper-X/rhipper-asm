@@ -426,27 +426,44 @@ What it has:
 - The start code (`asm/start.s`): entered with the registers the kernel gives a program (the
   arguments in `r3` and `r4`, the environment in `r5` and `r6`, the first thread's id in `r7`, a
   thread's own data in `r8` to `r10`, the start's descriptor in `r11`, the heap's page size in
-  `r12`), it sets the table of contents, gives the first thread its own data, calls `main` and
-  ends the process with what `main` gave.
-- A function for each of 26 of the kernel's calls (`asm/calls.s`): the process's id and end,
-  threads, mutexes, time, memory, the terminal, and a file's open, read, write and close. The
-  same calls are data in `src/call.rs`, and declared for C in `include/ra_ps3.h`.
+  `r12`), it sets the table of contents, gives the first thread its own data, runs the functions
+  of `.init_array`, calls `main` and ends the process with what `main` gave.
+- A function for each of 28 of the kernel's calls (`asm/calls.s`): the process's id and end,
+  threads, mutexes, time, memory, the terminal, a module's load and start, and a file's open,
+  read, write and close. The same calls are data in `src/call.rs`.
+- Threads (`asm/thread.s`): `ra_thread_create` makes and starts a thread with data of its own,
+  made from the program's image of it, whose function may return; `ra_thread_exit` ends one from
+  anywhere in it. Either way its block goes back to the heap.
+- A heap (`asm/heap.s`): `ra_malloc` and `ra_free`, first fit over the kernel's memory in pages of
+  64 kilobytes, for any thread. A block given back twice stops the program at a trap.
+- `memcpy`, `memset`, `memcmp` and `strlen` (`asm/memory.s`).
+- All of it declared for C in `include/ra_ps3.h`.
 - The kernel's error codes (`src/error.rs`).
 - A sample (`asm/hello.s`) that writes a line to the terminal and ends with a code.
 
 The tools it is built with:
 
 - `ra-asm-as` assembles 64-bit PowerPC source with function descriptors (`.opd`), a table of
-  contents (`.tc`, `name@toc` and its halves, `.TOC.@tocbase`) and doublewords that name a
-  symbol, and writes the object as a relocatable 64-bit ELF file (`Object::to_elf64`).
+  contents (`.tc`, `name@toc` and its halves, `.TOC.@tocbase`), a thread's own data
+  (`name@tprel` and its halves) and the directives a C compiler writes: common storage, weak
+  names, sections with their flags, sizes and kinds of symbols, numbered labels and distances
+  between labels. It writes the object as a relocatable 64-bit ELF file (`Object::to_elf64`).
 - `ra-asm-link` links such objects into a program (`ra_asm_link::ps3`): descriptors in the
   console's form of two words, one table of contents, a stub for each function of another
-  module with the table the loader fills, and the segments of parameters. What comes out is the
-  ELF file `ras info` and the repository's own kernel read.
+  module with the table the loader fills, a descriptor of the program's own where such a
+  function's address is taken, variables imported and exported, common storage, a thread's own
+  data, the lists of functions to run before and after the program, and the segments of
+  parameters. It leaves out what nothing reaches when asked. What comes out is the ELF file
+  `ras info` and the repository's own kernel read.
+- The same linker makes a module (`Program::module`, a `.sprx` but for its seal): two segments
+  the loader puts where there is room, the relocations it does when it has, the module's
+  information, and its start and stop as exports.
 
-The crate's tests build the sample and two more programs (a call of another module's function
-through its stub, and a thread with a mutex) with those tools and run them on the repository's
-kernel. That kernel enters a program through the firmware's own library, which is in no test: a
+The crate's tests build the sample and a program for each part (a call of another module's
+function through its stub, a thread with a mutex, threads that return, threads that share the
+heap, the heap, the functions on memory, the functions to run before `main`, and a module that is
+loaded, started, called and has its variable read) with those tools and run them on the
+repository's kernel. That kernel enters a program through the firmware's own library, which is in no test: a
 stand-in of three instructions, built by the same tools, is in its place.
 
 What it has not:
@@ -455,12 +472,13 @@ What it has not:
   start them, and this project does not get around that.** They run on this repository's kernel.
 - Any module of the firmware: graphics, sound, the controller, the network, the kernel's own
   library. The linker makes stubs and tables for what a program imports; the SDK names no
-  library's functions.
-- A C library, a heap, constructors, and a compiler: the C header is for the day this project's
-  back end writes 64-bit PowerPC objects. Stock compilers for that processor write descriptors
+  function of the firmware's libraries, so who wants one gives the linker its library and number.
+- A C library past those four functions, the run of `.fini_array` at a program's end, and a
+  compiler: the C header is for the day this project's back end writes 64-bit PowerPC objects.
+  Stock compilers for that processor write descriptors
   of three doublewords and addresses of 64 bits, which the linker narrows for descriptors only.
-- Modules (the relocatable kind), archives, a thread's own data past the first thread, and the
-  packaging of a program for the console's menu.
+- Archives, a second table of contents, a thread's own data in a module, and the packaging of a
+  program for the console's menu.
 
 ## Carriers
 

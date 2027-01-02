@@ -10,14 +10,20 @@
 //! What is here:
 //!
 //! - [`START`]: the start code. It is entered by the kernel with the registers [`entry`] names,
-//!   sets the table of contents, gives the first thread its own data, calls `main` with the
-//!   arguments and the environment, and ends the process with what `main` gave.
+//!   sets the table of contents, gives the first thread its own data, runs the functions of
+//!   `.init_array`, calls `main` with the arguments and the environment, and ends the process
+//!   with what `main` gave.
 //! - [`CALLS`]: a function for each of the kernel's calls in [`call::ALL`]: the process's end
-//!   and id, threads, mutexes, time, memory, files and the terminal. Each is the call's number
+//!   and id, threads, mutexes, time, memory, modules, files and the terminal. Each is the call's number
 //!   and `sc`, behind a descriptor, so that C calls it as any function.
 //! - [`call`]: those calls as data: the name, the number and what each takes.
 //! - [`error`]: the kernel's error codes.
-//! - `include/ra_ps3.h` ([`HEADER`]): the same calls declared for C.
+//! - [`THREAD`]: `ra_thread_create`, which makes and starts a thread whose function may return and
+//!   that has its own data, and `ra_thread_exit`. It needs the three others of [`RUNTIME`].
+//! - [`HEAP`]: `ra_malloc` and `ra_free`, first fit over the kernel's memory in pages of 64
+//!   kilobytes, for any thread.
+//! - [`MEMORY`]: `memcpy`, `memset`, `memcmp` and `strlen`.
+//! - `include/ra_ps3.h` ([`HEADER`]): all of those declared for C.
 //! - [`HELLO`]: a first program, which writes a line to the terminal and ends with a code.
 //!
 //! What is not here:
@@ -28,25 +34,27 @@
 //!   own kernel.
 //! - The kernel's library that a console enters a program through, and every other module of
 //!   the firmware: graphics, sound, the controller, the network. The linker makes the stubs
-//!   and the tables for functions of other modules, and this crate names none.
-//! - A C library, a heap, and the start and end of C++ objects.
-//! - A thread's own data for any thread but the first, and a thread's end when its function
-//!   returns: a thread made with `sys_ppu_thread_create` ends itself with `sys_ppu_thread_exit`.
+//!   and the tables for functions of other modules, and this crate names none of the firmware's.
+//! - A C library past those four functions, and the end of C++ objects: what is in `.fini_array`
+//!   is not run.
+//! - Memory given back to the kernel: the heap keeps what it asked for.
 //! - The console trait of `ra-asm-sdk` that the other consoles' crates implement: it is Rust,
 //!   and nothing here compiles Rust for this processor.
-//! - The calls past those listed: semaphores, flags, conditions, queues, timers, modules.
+//! - The calls past those listed: semaphores, flags, conditions, queues, timers, a
+//!   module's stop.
 //!
 //! What was checked against this repository, by the tests: every call's number and name
 //! against the table of the repository's own kernel (`ra-asm-platform`), the error codes
-//! against the same, the wrappers and the header against [`call::ALL`], and the sample by
-//! building it with this project's assembler and linker and running it on that kernel, where it
-//! writes its line and ends with its code. That kernel starts a program through the firmware's
+//! against the same, the wrappers and the header against [`call::ALL`], and the sample and a
+//! program for each part of the runtime by building them with this project's assembler and linker
+//! and running them on that kernel, where each ends with its code. So is a module, which a program
+//! loads, starts and calls. That kernel starts a program through the firmware's
 //! own library, which is in no test: the test puts a stand-in of three instructions in its
 //! place, built by the same tools, which goes on to the program as that library does.
 //!
 //! What is from public documentation and unchecked: that `r13` is 0x7030 past the start of
 //! the block a thread's own data is in, the flag that asks for memory in pages of 64 kilobytes,
-//! the arguments of the calls the sample and the start code do not make, and the layout of the
+//! the arguments of the calls no test makes, and the layout of the
 //! attributes `sys_mutex_create` takes.
 
 #![no_std]
@@ -58,9 +66,20 @@ pub mod error;
 pub const START: &str = include_str!("../asm/start.s");
 /// The functions that make the kernel's calls, as source for this project's assembler.
 pub const CALLS: &str = include_str!("../asm/calls.s");
+/// Threads with their own data, whose function may return, as source for this project's assembler.
+pub const THREAD: &str = include_str!("../asm/thread.s");
+/// The heap, as source for this project's assembler.
+pub const HEAP: &str = include_str!("../asm/heap.s");
+/// The functions on memory and text, as source for this project's assembler.
+pub const MEMORY: &str = include_str!("../asm/memory.s");
+/// Everything a program is linked with, by the name of its object. With the linker's
+/// `drop_unreached` only what the program uses of it is in the program, as far as sections go: each
+/// of these has one section of code.
+pub const RUNTIME: [(&str, &str); 5] =
+    [("start.o", START), ("calls.o", CALLS), ("thread.o", THREAD), ("heap.o", HEAP), ("memory.o", MEMORY)];
 /// The sample program, as source for this project's assembler.
 pub const HELLO: &str = include_str!("../asm/hello.s");
-/// The header that declares the calls for C.
+/// The header that declares all of it for C.
 pub const HEADER: &str = include_str!("../include/ra_ps3.h");
 
 /// The registers a program is entered with, by what each holds.
