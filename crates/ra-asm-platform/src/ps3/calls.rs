@@ -13,8 +13,6 @@ use super::kernel::{ENTER, ENTERS, Kernel, State, TIME_BASE, Wait, failed};
 use super::memory::PAGE;
 use super::objects::{Object, kind};
 
-/// The seconds from 1970 to the day the console's clock starts at, the first of 2007.
-const CLOCK_STARTS: u64 = 1_167_609_600;
 /// The memory a process may ask for.
 const USER_MEMORY: u64 = 0x0d50_0000;
 /// The key of shared memory that is not shared by a key.
@@ -296,14 +294,14 @@ impl Kernel {
                 }
             }
             145 => {
-                self.memory.set_u64(a[0] as u32, CLOCK_STARTS + self.time / 1_000_000_000);
+                self.memory.set_u64(a[0] as u32, self.clock + self.time / 1_000_000_000);
                 self.memory.set_u64(a[1] as u32, self.time % 1_000_000_000);
                 Some(0)
             }
             147 => Some(TIME_BASE),
             // The clock the battery keeps, which counts its seconds from the first of 2000.
             119 => {
-                self.memory.set_u64(a[0] as u32, CLOCK_STARTS - 946_684_800 + self.time / 1_000_000_000);
+                self.memory.set_u64(a[0] as u32, self.clock.saturating_sub(946_684_800) + self.time / 1_000_000_000);
                 Some(0)
             }
             // The clock is the world's, with no summer time; setting either is taken and dropped.
@@ -792,7 +790,7 @@ impl Kernel {
                 0x3001 if a[2] != 0x20 => Some(0x8001_0500_u64 | 0xffff_ffff_0000_0000),
                 0x3002 if a[1] > 1 => Some(0x8001_0500_u64 | 0xffff_ffff_0000_0000),
                 0x3002 => {
-                    self.memory.set_u64(a[2] as u32, CLOCK_STARTS + self.time / 1_000_000_000);
+                    self.memory.set_u64(a[2] as u32, self.clock + self.time / 1_000_000_000);
                     self.memory.set_u64(a[3] as u32, 0);
                     Some(0)
                 }

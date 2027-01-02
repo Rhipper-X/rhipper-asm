@@ -60,6 +60,9 @@ pub(super) const EACH: u64 = 2;
 const SLICE: u64 = 50_000;
 /// The time base's ticks in a second.
 pub const TIME_BASE: u64 = 79_800_000;
+/// The seconds from 1970 to the first of 2007, when a console's clock starts that is told no
+/// other time: the same for every run, so that one run is the next.
+pub const CLOCK_STARTS: u64 = 1_167_609_600;
 
 /// Where a process keeps what: the program and its modules, what it asks for, its threads'
 /// stacks, and the kernel's own few instructions.
@@ -370,6 +373,8 @@ pub struct Kernel {
     pub tty: Vec<u8>,
     /// Says each call a thread makes, on the standard error.
     pub trace: bool,
+    /// The seconds from 1970 to when the console was switched on: what its clocks count from.
+    pub clock: u64,
     /// A page taken away once a time has come, so that the run stops at whatever uses it next
     /// and says where that is.
     pub pull: Option<(u32, u64)>,
@@ -448,6 +453,7 @@ impl Kernel {
             random: 0x9e37_79b9_7f4a_7c15,
             tty: Vec::new(),
             trace: false,
+            clock: CLOCK_STARTS,
             counts: BTreeMap::new(),
             exit: None,
             compiler: None,

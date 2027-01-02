@@ -46,6 +46,14 @@ pub struct Draw {
     /// Only every so many pictures are drawn, when this is more than one: the rest keep what
     /// was in their buffers. For getting through a run, not for looking at one.
     pub every: u64,
+    /// The picture, by how many were shown before it, whose shapes are said one by one as they
+    /// are drawn, and a folder the picture each is drawn to is written to after it.
+    pub told: Option<(u64, Option<std::path::PathBuf>)>,
+    /// The shapes of every picture that are left out, by their numbers within it: from one up
+    /// to another.
+    pub left: Vec<(u64, u64)>,
+    /// How many shapes were drawn since a picture was last asked to be shown.
+    nth: u64,
     /// The host's graphics processor, when it draws in place of the host.
     pub gpu: Option<Gpu>,
     /// How many times commands were read: what the memory has does not change within one.
@@ -142,6 +150,9 @@ impl Default for Draw {
             shapes: 0,
             slow: None,
             every: 0,
+            told: None,
+            left: Vec::new(),
+            nth: 0,
             gpu: None,
             turn: 0,
             spent: [std::time::Duration::ZERO; 3],
@@ -156,11 +167,11 @@ impl Default for Draw {
 
 /// One array of a vertex's inputs: where it is, how far apart its entries are, and their form.
 #[derive(Clone, Copy)]
-struct Array {
-    at: u32,
-    stride: u32,
-    size: u32,
-    form: u32,
+pub(super) struct Array {
+    pub(super) at: u32,
+    pub(super) stride: u32,
+    pub(super) size: u32,
+    pub(super) form: u32,
 }
 
 /// A texture as a pixel's program reads it.
@@ -253,7 +264,7 @@ impl Array {
     }
 
     /// An entry from its bytes, as four parts. A form that is not known is kept.
-    fn decode(&self, bytes: &[u8], unknown: &mut Option<u32>) -> Four {
+    pub(super) fn decode(&self, bytes: &[u8], unknown: &mut Option<u32>) -> Four {
         let mut value = [0.0, 0.0, 0.0, 1.0];
         let short = |part: usize| u16::from_be_bytes([bytes[part * 2], bytes[part * 2 + 1]]);
         for part in 0..self.size.min(4) as usize {
@@ -261,7 +272,7 @@ impl Array {
                 1 => f32::from(short(part) as i16) / 32767.0,
                 2 => f32::from_be_bytes([bytes[part * 4], bytes[part * 4 + 1], bytes[part * 4 + 2], bytes[part * 4 + 3]]),
                 3 => half(short(part)),
-                4 if self.size == 4 => f32::from(bytes[3 - part]) / 255.0,
+                // Bytes have no order to turn: four of them are the four parts as they lie.
                 4 => f32::from(bytes[part]) / 255.0,
                 5 => f32::from(short(part) as i16),
                 7 => f32::from(bytes[part]),
@@ -423,7 +434,8 @@ pub(super) fn transform(program: &[u32], start: usize, constants: &[Four], branc
         results[0] = match vector {
             0x01 | 0x0d => Some(a),
             0x02 => Some(each(a, b, |a, b| a * b)),
-            0x03 => Some(each(a, b, |a, b| a + b)),
+            // A sum is of the first operand and the third: the second is only multiplied by.
+            0x03 => Some(each(a, c, |a, c| a + c)),
             0x04 => Some([a[0] * b[0] + c[0], a[1] * b[1] + c[1], a[2] * b[2] + c[2], a[3] * b[3] + c[3]]),
             0x05 => Some([dot(a, b, 3); 4]),
             0x06 => Some([dot(a, b, 3) + b[3]; 4]),
@@ -954,6 +966,14 @@ fn factor(how: u32, new: Four, old: Four, constant: Four) -> Four {
     }
 }
 
+/// Where one of the pixels written from the commands goes, across and down: they are one row
+/// from the point the commands gave, as wide as they said. The commands come in pairs, so a row
+/// of an odd number of pixels is followed by a word that is no pixel: nothing is written for a
+/// word past the row's width, which would be in what lies a row further on.
+pub(super) fn written(point: u32, size: u32, nth: u32) -> Option<[u32; 2]> {
+    (nth < size & 0xffff).then_some([(point & 0xffff) + nth, point >> 16])
+}
+
 /// The forms of a picture that is drawn to: sixteen bits a pixel, eight bits a part, and a
 /// number of sixteen or thirty-two bits a part that may be past one.
 pub(super) const SMALL: u32 = 3;
@@ -1241,9 +1261,8 @@ impl Kernel {
                 let n = (command - 0xa400) >> 2;
                 let (point, size) = (self.rsx_register(0xa304), self.rsx_register(0xa308));
                 let (form, pitch) = (self.rsx_register(0x6300), self.rsx_register(0x6304) >> 16);
+                let Some([x, y]) = written(point, size, n) else { return };
                 let Some(base) = self.rsx_place(self.rsx_register(0x6188) == MAIN, self.rsx_register(0x630c)) else { return };
-                let wide = (size & 0xffff).max(1);
-                let (x, y) = ((point & 0xffff) + n % wide, (point >> 16) + n / wide);
                 match form {
                     0xa | 0xb => {
                         self.draw_by_hand(base + y * pitch + x * 4, 4);
@@ -1370,6 +1389,7 @@ impl Kernel {
 
     /// A picture is asked to be shown: the graphics processor is given what was drawn of it.
     pub(super) fn draw_asked(&mut self) {
+        self.rsx.draw.nth = 0;
         self.draw_there(|gpu, _| gpu.asked());
     }
 
@@ -1406,6 +1426,9 @@ impl Kernel {
         let colour = self.rsx_register(0x1d90);
         let parts = [16, 8, 0, 24].map(|shift| (colour >> shift & 0xff) as f32 / 255.0);
         let extent = self.draw_extent();
+        if self.rsx.draw.told.as_ref().is_some_and(|(picture, _)| *picture == self.rsx.flips) {
+            eprintln!("cleared: {at:#x} of form {small} within {:?} to {parts:?}", [left, top, right, bottom]);
+        }
         if self.draw_there(|gpu, memory| gpu.clear(memory, (at, pitch, small, [left, top, right, bottom]), extent, parts)) {
             return;
         }
@@ -1690,6 +1713,15 @@ impl Kernel {
         };
         let begun = std::time::Instant::now();
         let Some(pass) = self.draw_pass() else { return };
+        let nth = self.rsx.draw.nth;
+        self.rsx.draw.nth += 1;
+        if self.rsx.draw.left.iter().any(|(from, to)| (*from..*to).contains(&nth)) {
+            return;
+        }
+        let told = self.rsx.draw.told.as_ref().is_some_and(|(picture, _)| *picture == self.rsx.flips);
+        if told {
+            self.draw_tell(nth, primitive, count, &indices, &pass);
+        }
         let started = self.rsx.draw.slow.map(|_| std::time::Instant::now());
         self.rsx.draw.triangles += count as u64;
         self.rsx.draw.shapes += 1;
@@ -1740,6 +1772,9 @@ impl Kernel {
             }
         }
         self.rsx.draw.spent[1] += begun.elapsed();
+        if told {
+            self.draw_kept(nth, &pass);
+        }
         if let (Some(least), Some(started)) = (self.rsx.draw.slow, started) {
             let took = started.elapsed().as_millis();
             if took >= least {
@@ -1758,6 +1793,182 @@ impl Kernel {
                 );
             }
         }
+    }
+
+    /// Says a shape as it is about to be drawn: where to, how it is mixed and tested, its first
+    /// vertices as their program places them, the textures its pixels' program reads and that
+    /// program's instructions. For finding which shape of a picture is drawn wrongly, and why.
+    fn draw_tell(&mut self, nth: u64, primitive: u32, count: usize, indices: &[u32], pass: &Pass) {
+        let register = |command| self.rsx_register(command);
+        eprintln!(
+            "shape {nth}: kind {primitive}, {count} triangles of {} vertices, to {:#x} of form {} ({:#x}) rows of {} within {:?}, {} more",
+            indices.len(),
+            pass.at,
+            pass.form,
+            register(0x0208),
+            pass.pitch,
+            pass.clip,
+            pass.more.len()
+        );
+        eprintln!(
+            "  mixed {} by {:x?} as {:x?} with {:?}; alpha tested {:?}; written {:?}; depth tested {} as {:#x} written {}; stencil {}; faces dropped {} {:#x} front {:#x}",
+            pass.blend,
+            pass.factors,
+            pass.equation,
+            pass.constant,
+            pass.alpha,
+            pass.write,
+            register(0x0a74),
+            register(0x0a6c),
+            register(0x0a70),
+            register(0x0328),
+            register(0x183c),
+            register(0x1830),
+            register(0x1834)
+        );
+        eprintln!(
+            "  scale {:?} offset {:?}; control {:#x}, shading {:#x}, two sides {}, outputs {:#x}, fog {:#x}, program {:#x}",
+            pass.scale,
+            pass.offset,
+            register(0x1d60),
+            register(0x0368),
+            register(0x142c),
+            register(0x1ff4),
+            register(0x08cc),
+            register(0x08e4)
+        );
+        // The vertices' own numbers: the arrays they are read from, and what stands in for the rest.
+        let arrays: Vec<String> = self
+            .draw_arrays()
+            .iter()
+            .enumerate()
+            .filter_map(|(n, array)| {
+                array.map(|array| format!("{n}: {} of form {} every {} at {:#x}", array.size, array.form, array.stride, array.at))
+            })
+            .collect();
+        eprintln!("  arrays {}; the rest {:?}", arrays.join(", "), self.rsx.draw.defaults);
+        // The program that places them: each instruction's words, its two operations, where the
+        // vector one's value goes, and what its three operands read.
+        let mut at = self.rsx_register(0x1ea0) as usize;
+        while let Some(&[d0, d1, d2, d3]) = self.rsx.draw.program.get(at * 4..at * 4 + 4) {
+            let reads: Vec<String> = [(d1 & 0xff) << 9 | d2 >> 23, (d2 >> 6) & 0x1_ffff, (d2 & 0x3f) << 11 | d3 >> 21]
+                .iter()
+                .map(|bits| {
+                    let what = match bits & 3 {
+                        1 => format!("r{}", bits >> 2 & 0x3f),
+                        2 => format!("in{}", d1 >> 8 & 0xf),
+                        3 => {
+                            let index = (d1 >> 12 & 0x3ff) as usize;
+                            format!("c{index}{:?}", self.rsx.draw.constants.get(index & 511).copied().unwrap_or_default())
+                        }
+                        _ => "-".to_owned(),
+                    };
+                    let parts: String = [14, 12, 10, 8].iter().map(|shift| ['x', 'y', 'z', 'w'][(bits >> shift & 3) as usize]).collect();
+                    format!("{}{what}.{parts}", if bits >> 16 & 1 != 0 { "-" } else { "" })
+                })
+                .collect();
+            eprintln!(
+                "  v{at}: {d0:08x} {d1:08x} {d2:08x} {d3:08x}: vector {:#x} scalar {:#x} to out {} kept r{} <- {}",
+                d1 >> 22 & 0x1f,
+                d1 >> 27 & 0x1f,
+                d3 >> 2 & 0x1f,
+                d0 >> 15 & 0x3f,
+                reads.join(", ")
+            );
+            at += 1;
+            if d3 & 1 != 0 || at >= 512 {
+                break;
+            }
+        }
+        // The first vertices, and of a shape of many a few more from among all of them.
+        let mut first = indices[..indices.len().min(4)].to_vec();
+        if indices.len() > 64 {
+            first.extend(indices.iter().step_by(indices.len() / 24).skip(1));
+        }
+        for (index, vertex) in first.iter().zip(self.draw_placed(&first)) {
+            let used: Vec<String> = (0..16)
+                .filter(|n| *n == 0 || (1..14).any(|input| pass.used >> input & 1 != 0 && given(input) == *n))
+                .map(|n| format!("{n}: {:?}", vertex[n]))
+                .collect();
+            eprintln!("  vertex {index}: {}", used.join(", "));
+        }
+        // The textures the program reads, each with its texels at the corners and in the middle.
+        for unit in shade::textures(&pass.steps) {
+            let (unit, texture) = (unit as usize, &pass.samplers[unit as usize]);
+            let at = 0x1a00 + 0x20 * unit as u32;
+            let registers: Vec<String> = (0..8).map(|n| format!("{:08x}", self.rsx_register(at + 4 * n))).collect();
+            self.draw_settle(texture.at, texture.pitch.max(texture.width * 16).saturating_mul(texture.height));
+            let (right, down) = (texture.width.max(1) as i32 - 1, texture.height.max(1) as i32 - 1);
+            let texels: Vec<String> = [(0, 0), (right, 0), (right / 2, down / 2), (0, down), (right, down)]
+                .iter()
+                .map(|(x, y)| format!("{:?}", texel(&self.memory, texture, *x, *y)))
+                .collect();
+            eprintln!("  texels of {unit}: {}", texels.join(" "));
+            eprintln!(
+                "  texture {unit}: at {:#x} of form {:#x}, {} by {}, rows of {}, in rows {}, whole places {}, wrapped {:?}, smooth {}, order {:#x}: {}",
+                texture.at,
+                texture.form,
+                texture.width,
+                texture.height,
+                texture.pitch,
+                texture.rows,
+                texture.whole,
+                texture.wrap,
+                texture.smooth,
+                texture.remap,
+                registers.join(" ")
+            );
+        }
+        for (n, step) in pass.steps.iter().enumerate() {
+            let from: Vec<String> = step
+                .from
+                .iter()
+                .map(|operand| {
+                    let what = match operand.kind {
+                        0 if operand.half => format!("h{}", operand.index),
+                        0 => format!("r{}", operand.index),
+                        1 => format!("in{}", step.input),
+                        _ => format!("{:?}", operand.constant),
+                    };
+                    let parts: String = operand.swizzle.iter().map(|part| ['x', 'y', 'z', 'w'][*part]).collect();
+                    format!("{}{}{what}.{parts}", if operand.negate { "-" } else { "" }, if operand.absolute { "|" } else { "" })
+                })
+                .collect();
+            let mask: String = step.mask.iter().zip(['x', 'y', 'z', 'w']).filter(|(on, _)| **on).map(|(_, part)| part).collect();
+            eprintln!(
+                "  {n}: {:#04x} {}{}{}.{mask}{} texture {} scale {} when {} <- {}",
+                step.op,
+                if step.nowhere { "nowhere " } else { "" },
+                if step.to_half { "h" } else { "r" },
+                step.to,
+                if step.saturate { " bounded" } else { "" },
+                step.texture,
+                step.scale,
+                step.when,
+                from.join(", ")
+            );
+        }
+    }
+
+    /// Writes the picture a shape was drawn to into the folder for them, by the shape's number.
+    fn draw_kept(&mut self, nth: u64, pass: &Pass) {
+        let Some((_, Some(folder))) = self.rsx.draw.told.clone() else { return };
+        let [width, height] = self.draw_extent();
+        if pass.form != BYTES || width == 0 || width > 4096 || height > 4096 {
+            return;
+        }
+        self.draw_settle(pass.at, pass.pitch.saturating_mul(height));
+        let mut frame = Frame::new(width, height);
+        let mut row = vec![0u8; width as usize * 4];
+        for y in 0..height {
+            if !self.memory.read(pass.at + y * pass.pitch, &mut row) {
+                break;
+            }
+            for (x, pixel) in row.chunks_exact(4).enumerate() {
+                frame.pixels[(y * width) as usize + x] = u32::from(pixel[1]) << 16 | u32::from(pixel[2]) << 8 | u32::from(pixel[3]);
+            }
+        }
+        let _ = std::fs::write(folder.join(format!("{nth:03}.png")), crate::png::encode(&frame));
     }
 
     /// The picture the display shows now, if a program has shown one.

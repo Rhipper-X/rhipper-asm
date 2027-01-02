@@ -82,6 +82,52 @@ fn a_vertexs_program_that_goes_straight_through_makes_a_shader() {
 }
 
 #[test]
+fn a_vertexs_sum_is_of_its_first_operand_and_its_third() {
+    // A sum whose first two operands are the vertex's own number 0 and whose third is the
+    // number read by name 5: the second is not part of it.
+    let mut sum = placing(3, 0, None, None, true);
+    let named = 0x1b03;
+    sum[1] |= 5 << 12;
+    sum[2] = sum[2] & !0x3f | named >> 11;
+    sum[3] = sum[3] & 0x1f_ffff | (named & 0x7ff) << 21;
+    let words = program(&[sum]);
+    let mut numbers = vec![[0.0; 4]; 8];
+    numbers[5] = [10.0, 20.0, 30.0, 40.0];
+    let mut input = [[0.0, 0.0, 0.0, 1.0]; 16];
+    input[0] = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(draw::transform(&words, 0, &numbers, 0, &input)[0], [11.0, 22.0, 33.0, 44.0]);
+    // The shader the graphics processor places vertices with says the same.
+    let text = place::write(&place::read(&words, 0));
+    assert!(text.contains("let v = a + c;"), "{text}");
+    shade::compile(&text).expect("the shader is taken");
+}
+
+#[test]
+fn a_vertexs_bytes_are_its_parts_in_the_order_they_lie_in() {
+    // Four bytes to a vertex, each a part of one at most: red, green, blue, then alpha.
+    let colour = draw::Array { at: 0, stride: 4, size: 4, form: 4 };
+    let mut unknown = None;
+    assert_eq!(colour.decode(&[255, 0, 51, 102], &mut unknown), [1.0, 0.0, 0.2, 0.4]);
+    // Fewer than four leave the rest as a vertex has them with no array.
+    let two = draw::Array { size: 2, ..colour };
+    assert_eq!(two.decode(&[255, 51, 9, 9], &mut unknown), [1.0, 0.2, 0.0, 1.0]);
+    assert_eq!(unknown, None);
+}
+
+#[test]
+fn pixels_written_from_the_commands_are_one_row_and_no_wider() {
+    // A row of three from 4 across and 2 down: the commands come in pairs, so a fourth word
+    // follows that is no pixel.
+    let (point, size) = (2 << 16 | 4, 1 << 16 | 3);
+    assert_eq!(draw::written(point, size, 0), Some([4, 2]));
+    assert_eq!(draw::written(point, size, 2), Some([6, 2]));
+    assert_eq!(draw::written(point, size, 3), None);
+    // A row of one has one pixel, whatever is sent after it.
+    assert_eq!(draw::written(point, 1 << 16 | 1, 0), Some([4, 2]));
+    assert_eq!(draw::written(point, 1 << 16 | 1, 1), None);
+}
+
+#[test]
 fn a_vertexs_program_that_jumps_calls_and_returns_makes_a_shader_in_pieces() {
     // A jump over an instruction, a call of the last two, and the return from them.
     let words = program(&[

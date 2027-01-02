@@ -18,7 +18,7 @@ use super::draw::{Four, Operand, Step};
 pub(super) const GIVEN: std::ops::Range<usize> = 1..13;
 
 /// Which writer of shaders this is: a shader kept by another is not this one's.
-const WRITER: u32 = 3;
+const WRITER: u32 = 4;
 
 /// The name of the file a shader is kept in: whose it is, a vertex's or a pixel's, and the shape
 /// of the program it was made of.

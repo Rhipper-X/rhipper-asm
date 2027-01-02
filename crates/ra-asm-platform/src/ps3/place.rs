@@ -188,7 +188,7 @@ impl Writer {
         let first = match vector(words) {
             0x01 | 0x0d => Some("a"),
             0x02 => Some("a * b"),
-            0x03 => Some("a + b"),
+            0x03 => Some("a + c"),
             0x04 => Some("a * b + c"),
             0x05 => Some("vec4f(dot(a.xyz, b.xyz))"),
             0x06 => Some("vec4f(dot(a.xyz, b.xyz) + b.w)"),
