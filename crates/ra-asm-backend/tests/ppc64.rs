@@ -1,11 +1,14 @@
 //! The 64-bit PowerPC: small modules compiled, and run on the repository's interpreter or read
 //! back as a listing.
 
+#[path = "support/loops.rs"]
+mod loops;
 #[path = "support/ppc64.rs"]
 mod support;
 
 use std::fmt::Write;
 
+use loops::LOOPS;
 use support::{assembly, check, check_in, listing, refusal};
 
 const HEAD: &str = "target datalayout = \"E-m:e-Fi64-i64:64-n32:64-S128\"\n";
@@ -1424,4 +1427,76 @@ define i64 @{ty}{at}() {{
     }
     let error = refusal("define float @f() {\n  ret float +snan(0x1)\n}\n");
     assert!(error.contains("`+snan` of this type"), "{error}");
+}
+
+/// The branches of a listing, calls and returns apart: where each one is, where it goes, and
+/// whether it is the `b` that always goes.
+fn branches(lines: &[String]) -> Vec<(u64, u64, bool)> {
+    let branch = |(n, line): (usize, &String)| {
+        let (name, operands) = line.split_once(' ')?;
+        let to = operands.rsplit(' ').next()?.strip_prefix("0x")?;
+        let jumps = name.starts_with('b') && !matches!(name, "bl" | "bla");
+        jumps.then(|| (4 * n as u64, u64::from_str_radix(to, 16).expect("a branch names where it goes"), name == "b"))
+    };
+    lines.iter().enumerate().filter_map(branch).collect()
+}
+
+#[test]
+fn a_loop_tests_where_it_turns_back() {
+    let m = module(LOOPS);
+    // The test is above the body in the source: the body is written first and the test ends
+    // it, so a pass is the one branch, and a `b` goes in to the test once.
+    check(&m, "sum", &[(&[0], 0), (&[1], 0), (&[2], 1), (&[10], 45), (&[1000], 499_500)]);
+    let found = branches(&listing(&m, "sum"));
+    let back: Vec<_> = found.iter().filter(|(at, to, _)| to <= at).collect();
+    assert!(matches!(back[..], [(_, _, false)]), "one branch back, and not a `b`: {found:x?}");
+    let (bottom, top) = (back[0].0, back[0].1);
+    assert!(!found.iter().any(|&(at, ..)| top <= at && at < bottom), "no other branch in a pass: {found:x?}");
+    assert_eq!(found.iter().filter(|(.., always)| *always).count(), 1, "the way in: {found:x?}");
+    // The test is at the bottom in the source, and the moves of the way back were in a block
+    // of their own: they are above the branch, and nothing jumps.
+    check(&m, "count", &[(&[0], 0), (&[1], 0), (&[10], 45)]);
+    let found = branches(&listing(&m, "count"));
+    assert!(matches!(found[..], [(at, to, false)] if to <= at), "{found:x?}");
+    // What the way out reads is not written by a move put above the branch.
+    check(&m, "past", &[(&[0], 0), (&[1], 0), (&[10], 9)]);
+}
+
+#[test]
+fn loops_of_other_shapes_and_blocks_that_only_moved() {
+    let m = module(LOOPS);
+    let none = (-1i64) as u64;
+    check(&m, "first", &[(&[0, 5], none), (&[3, 50], none), (&[10, 50], 8), (&[10, 0], 1), (&[1, 0], none)]);
+    let found = branches(&listing(&m, "first"));
+    assert_eq!(found.iter().filter(|(at, to, always)| to <= at && !always).count(), 1, "the test ends the loop: {found:x?}");
+    check(&m, "grid", &[(&[0, 5], 0), (&[5, 0], 0), (&[1, 1], 0), (&[4, 5], 60), (&[10, 10], 2025), (&[2, 3], 3)]);
+    let found = branches(&listing(&m, "grid"));
+    assert!(!found.iter().any(|&(at, to, always)| to <= at && always), "each loop turns back by its test: {found:x?}");
+    // A ring entered in two places is left as it is.
+    let middle = |a: u64, n: u64| {
+        let (mut i, mut s, mut at_x) = if a == 0 { (0u64, 0u64, true) } else { (100, 5, false) };
+        loop {
+            if at_x {
+                i += 1;
+                s += i;
+            }
+            i += 2;
+            s += i;
+            if i >= n {
+                return s;
+            }
+            at_x = true;
+        }
+    };
+    let cases: Vec<([u64; 2], u64)> =
+        [(0, 0), (0, 1), (0, 4), (0, 50), (1, 0), (1, 103), (1, 120)].into_iter().map(|(a, n)| ([a, n], middle(a, n))).collect();
+    let cases: Vec<(&[u64], u64)> = cases.iter().map(|(args, result)| (&args[..], *result)).collect();
+    check(&m, "middle", &cases);
+    check(&m, "kinds", &[(&[0], 0), (&[1], 1), (&[4], 1111), (&[6], 1122), (&[40], 11_110)]);
+    // Two ways that each only moved a value to where they meet: one move is above the
+    // branch, and neither way jumps.
+    check(&m, "either", &[(&[1, 5], 3), (&[5, 1], 3), (&[2, 9], 6), (&[9, 2], 6), (&[4, 4], 12)]);
+    let found = branches(&listing(&m, "either"));
+    assert!(!found.iter().any(|&(.., always)| always), "{found:x?}");
+    check(&m, "pick", &[(&[1, 5], 9), (&[5, 1], 6), (&[3, 3], 6)]);
 }

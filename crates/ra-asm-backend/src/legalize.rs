@@ -2344,5 +2344,6 @@ pub fn lower(module: &Module, function: &Function, caps: Caps) -> Result<Func, E
     let mut func = lower.func;
     crate::lir::join_moves(&mut func);
     remove_dead(&mut func);
+    crate::layout::lay_out(&mut func);
     Ok(func)
 }
