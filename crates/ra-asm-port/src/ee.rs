@@ -60,7 +60,7 @@ impl Beside {
     /// the bar of what is compiled over the program's window.
     pub fn shown(dir: &Path) -> anyhow::Result<[Self; 2]> {
         let (tell, news) = channel();
-        crate::overlay::start(news)?;
+        crate::overlay::start(news, crate::overlay::CODE)?;
         Self::both(dir, &tell)
     }
 

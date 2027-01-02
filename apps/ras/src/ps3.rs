@@ -324,6 +324,13 @@ pub(crate) fn run(folder: &Path, options: &Run) -> Result<()> {
         }
     }
     kernel.start(&format!("/{}", MENU.replace('\\', "/"))).map_err(anyhow::Error::msg)?;
+    // A run in a window has the graphs of its frames and of the console's parts over it, and a
+    // bar while shaders are compiled. `RAS_PS3_OVERLAY=none` runs without, to see what they cost.
+    #[cfg(windows)]
+    if options.play.frames.is_none() && !std::env::var("RAS_PS3_OVERLAY").is_ok_and(|overlay| overlay == "none") {
+        ra_asm_platform::meter::console(ra_asm_platform::ps3::meters::CONSOLE);
+        ra_asm_port::overlay::start(ra_asm_platform::notice::listen(), ra_asm_port::overlay::SHADERS)?;
+    }
     let mut console = Console::new(kernel);
     let played = crate::psp::play(&mut console, "PlayStation 3", &options.play);
     let Console { mut kernel, stopped, ended, .. } = console;

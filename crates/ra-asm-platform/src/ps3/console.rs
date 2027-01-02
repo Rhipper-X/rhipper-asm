@@ -40,6 +40,7 @@ impl Whole for Console {
                 return false;
             }
         }
+        super::meters::frame(&self.kernel);
         if let Some(picture) = self.kernel.rsx_picture() {
             self.shown = picture;
         }
