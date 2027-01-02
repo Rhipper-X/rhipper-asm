@@ -690,10 +690,15 @@ kept as DLLs in `FOLDER.compiled` beside the firmware, with the bytes of each st
 what is there, and compiles behind itself what its threads meet besides, a batch of functions at a
 time with clang below the run's priority: the bar says so in a port's words (`Compiling new code`),
 and the shaders' in their own. `ras port FOLDER` compiles ahead every function of the code earlier
-runs loaded. A run without a window says at its end how many functions ran compiled, how many
-places were met with none, and how many instructions the interpreter ran. The interpreter runs
-everything only to debug: under `RAS_PS3_FOLLOW` and `RAS_PS3_WATCH`, which look at a thread an
-instruction at a time, and under `RAS_PS3_INTERPRETED`, to hold a compiled run against.
+runs loaded: those the code calls by an address, and the places runs came to with no function,
+which a run writes beside the code so that one that ends before its compiler is done loses
+nothing. A run without a window says at its end how many functions ran compiled, how many
+places were met with none, how many instructions the interpreter ran, and how long this machine
+took over the threads' turns. `RAS_PS3_TURNS` has a run say every turn a thread is given, which
+is how a compiled run is held against an interpreted one: the two say the same lines. The
+interpreter runs everything only to debug: under `RAS_PS3_FOLLOW` and `RAS_PS3_WATCH`, which look
+at a thread an instruction at a time, and under `RAS_PS3_INTERPRETED`, to hold a compiled run
+against.
 `RAS_PS3_COMPILES` says each batch compiled and how long it took, and `RAS_PS3_KEEP_LIFT` keeps
 what was written for clang.
 

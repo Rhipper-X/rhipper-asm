@@ -39,7 +39,7 @@ use ra_asm_ppc::lift64::counted;
 /// to the processor's record, makes the functions made before of no use.
 const VERSION: u64 = 1;
 /// The most instructions one function is made of.
-const MOST: usize = 20_000;
+const MOST: usize = 3000;
 /// The most parts a module is compiled in behind a run, and ahead of one.
 const BEHIND: usize = 8;
 const AHEAD: usize = 16;
@@ -497,6 +497,13 @@ impl Compiler for Host {
     }
 
     fn met(&mut self, key: u64, places: &[u32]) {
+        // The places are kept beside the code: a run that ends before they are compiled leaves
+        // them for `ras port`, which finds by itself only what the code calls by an address.
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(format!("{key:016x}.met"))) {
+            let bytes: Vec<u8> = places.iter().flat_map(|place| place.to_le_bytes()).collect();
+            let _ = file.write_all(&bytes);
+        }
         let _ = self.jobs.send(Job::Met(key, places.to_vec()));
     }
 
@@ -534,6 +541,7 @@ pub(crate) fn ahead(firmware: &Path) -> Result<()> {
     codes.sort_by_key(|(key, _)| *key);
     let mut left = BTreeMap::new();
     let (mut made, mut kept) = (0, 0);
+    let mut mets = Vec::new();
     let (mut module_now, mut listed) = (module(), Vec::new());
     let started = std::time::Instant::now();
     let flush = |module_now: &mut Module, listed: &mut Vec<Listed>, made: &mut usize| -> Result<()> {
@@ -549,7 +557,14 @@ pub(crate) fn ahead(firmware: &Path) -> Result<()> {
     for (key, code) in &codes {
         let mut have: HashSet<u32> = known.get(key).into_iter().flatten().flat_map(|function| function.heads.iter().copied()).collect();
         kept += known.get(key).map_or(0, Vec::len);
-        let starts: Vec<u32> = code.starts.iter().copied().collect();
+        // The functions the code calls by their addresses, and the places runs came to besides:
+        // those are dropped once they are compiled.
+        let met = dir.join(format!("{key:016x}.met"));
+        let places = std::fs::read(&met).unwrap_or_default();
+        let places: BTreeSet<u32> =
+            places.chunks_exact(4).map(|place| u32::from_le_bytes([place[0], place[1], place[2], place[3]])).collect();
+        let starts: Vec<u32> = code.starts.iter().copied().chain(places).collect();
+        mets.push(met);
         for some in starts.chunks(64) {
             lift(code, *key, some, &mut have, &mut module_now, &mut listed, &mut left);
             if listed.len() >= BATCH {
@@ -558,6 +573,9 @@ pub(crate) fn ahead(firmware: &Path) -> Result<()> {
         }
     }
     flush(&mut module_now, &mut listed, &mut made)?;
+    for met in mets {
+        let _ = std::fs::remove_file(met);
+    }
     println!("{}: {made} functions compiled of {} stretches of code, {kept} there already", dir.display(), codes.len());
     let mut most: Vec<(usize, u32)> = left.into_iter().map(|(word, times)| (times, word)).collect();
     most.sort_unstable_by(|a, b| b.cmp(a));

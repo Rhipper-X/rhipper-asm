@@ -380,6 +380,7 @@ pub(crate) fn run(folder: &Path, options: &Run) -> Result<()> {
             }
             #[cfg(not(windows))]
             eprintln!("code: all {} instructions interpreted", kernel.ran.all);
+            eprintln!("the main processor: {:.1} s over its threads' {} turns", kernel.ran.spent.as_secs_f32(), kernel.ran.turns);
             if let Some([put, get, reference]) = kernel.rsx_control() {
                 let commands = kernel.rsx.commands;
                 eprintln!("the graphics chip: {commands} commands read, written to {put:#x}, read to {get:#x}, asked for {reference:#x}");

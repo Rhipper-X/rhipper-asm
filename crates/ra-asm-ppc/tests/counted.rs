@@ -227,7 +227,7 @@ fn held(word: u32, seeds: std::ops::Range<u64>, set: &dyn Fn(&mut Ppu, &mut Memo
         let mut data = vec![0; 0x1_0000];
         memory.read(DATA, &mut data);
         // The lifted instruction.
-        let (mut other, mut other_memory) = start();
+        let (mut other, other_memory) = start();
         other.limit = other.steps + 1;
         other.pages = TABLE as usize;
         let mut vmem = Vmem::new();

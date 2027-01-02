@@ -388,6 +388,8 @@ pub struct Kernel {
     /// The places in code that something was written to after it was loaded: an import bound
     /// late. What was compiled of code there is of other bytes.
     touched: Vec<u32>,
+    /// Whether the run says each turn.
+    says_turns: bool,
 }
 
 impl Kernel {
@@ -451,6 +453,7 @@ impl Kernel {
             compiler: None,
             ran: Ran::default(),
             touched: Vec::new(),
+            says_turns: std::env::var_os("RAS_PS3_TURNS").is_some(),
         }
     }
 
@@ -999,6 +1002,7 @@ impl Kernel {
             let followed = self.follow.is_some_and(|(id, from, to)| (id == 0 || id == running.id) && (from..to).contains(&self.time));
             // Compiled functions run it where there are any; following a thread reads each of
             // its instructions, which only the interpreter shows.
+            let began = std::time::Instant::now();
             let stop = if followed {
                 self.run_followed(thread, budget)
             } else if self.compiler.is_some() {
@@ -1006,10 +1010,19 @@ impl Kernel {
             } else {
                 running.ppu.run(&mut self.memory, budget)
             };
+            self.ran.spent += began.elapsed();
+            self.ran.turns += 1;
             if !self.ran.places.is_empty() {
                 self.code_met();
             }
             let steps = self.threads[thread].ppu.steps - before;
+            // `RAS_PS3_TURNS` has a run say every turn a thread is given: the thread, the
+            // instructions it ran, where it is after them and why it stopped. Two runs that
+            // part do so at the first line that differs.
+            if self.says_turns {
+                let running = &self.threads[thread];
+                eprintln!("turn: {:x} {steps} of {budget} at {:x} {stop:?}", running.id, running.ppu.pc);
+            }
             self.time += steps * EACH;
             self.ran.all += steps;
             self.left = self.left.saturating_sub(steps);
