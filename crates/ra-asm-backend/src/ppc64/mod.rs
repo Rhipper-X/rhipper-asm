@@ -175,6 +175,10 @@ impl Machine<MI> for PowerPc64 {
         true
     }
 
+    fn kept(&self) -> u64 {
+        CALLEE_SAVED
+    }
+
     fn store(&self, slot: u32, class: u8, from: Reg) -> MI {
         MI {
             kind: Kind::Stack(StackOp::Store(class), Place::Spill(slot)),

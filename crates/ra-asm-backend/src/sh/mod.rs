@@ -132,6 +132,11 @@ impl Machine<MI> for SuperH {
         if class == INT { &[1, 2, 3, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14] } else { &[17, 18, 19, 20, 21, 16, 22, 23] }
     }
 
+    /// `r8` to `r14`, and the units of `fr12` to `fr15`.
+    fn kept(&self) -> u64 {
+        0x7f00 | 0xc0_0000
+    }
+
     fn load(&self, slot: u32, class: u8, to: Reg) -> MI {
         MI {
             kind: Kind::Stack(StackOp::Load(class), Place::Spill(slot)),
