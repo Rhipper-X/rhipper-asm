@@ -351,9 +351,12 @@ other either way.
   had. A compiler reads a function's descriptor before the C has written it. Such a call is made
   in a frame of its own: what is called may write its arguments into the room its caller's
   frame has for them, and the compiler leaves that room only for the calls it knows of.
-- A call with arguments in memory is made by the instructions too (`CALLS`), which copy those
-  arguments into the frame the call is made in. A compiler that sees the function called
-  would make the call its own way, with the arguments where that function's C has them.
+- A call with arguments in memory is made by the instructions too (`CALLS`, and `CALLRS` through
+  a pointer), which copy those arguments into the frame the call is made in. A compiler that
+  sees the function called would make the call its own way, with the arguments where that
+  function's C has them. Which words those are is known from the stores before the call, by a
+  displacement or by two registers of which one has the stack pointer and the other a number the
+  code says, which is how a vector gets there.
 - A call of the kernel (`SC`) leaves in all eight registers of the arguments what the kernel
   left there: some calls give more than one result.
 - A function that reads or writes its caller's frame is never made part of another by the
@@ -384,8 +387,8 @@ other either way.
   register alone only because the compiler has no use for it.
 - A function stays machine code, and `functions.txt` says why, when it has an instruction the
   writer has no words for (the kernel's own registers), is entered in its middle from another
-  function, reads a register as a call left it (of the vector unit's, any but the result's), or
-  calls through a pointer with arguments in memory. So does one that moves its stack pointer by
+  function, or reads a register as a call left it (of the vector unit's, any but the result's).
+  So does one that moves its stack pointer by
   what a register holds: its frame in C is a buffer of a size known when it is compiled, and
   memory taken from the compiler's stack instead would be given back only when the function
   returns, while the code gives its own back, and takes it again, as often as it loops. Stubs
@@ -406,13 +409,14 @@ environment variable `RAS_PS3_COMPILER` is `own`; otherwise (not set, or `clang`
 compiler does everything, as above. With `own`:
 
 - `clang` only reads the C and optimizes it: the same flags, with `-emit-llvm -S` and without the
-  two passes that make vectors, write `module.ll` beside `module.c`. One module at a time. IR
-  newer than its C is not made again.
+  two passes that make vectors, write `module.ll` beside `module.c` (`part-0.ll` and on for a
+  module cut in parts). IR newer than its C is not made again.
 - This project's back end and assembler make `module.o` of it, in the same process, every time.
   The functions are then put back as from any object.
 - There is no second try: a module with one construct the back end refuses has no object, all its
-  functions stay machine code, and `module.log` says the line of the IR and the construct. One line
-  at the end counts the modules compiled, refused, and not read by `clang`.
+  functions stay machine code, and `module.log` says the line of the IR and the construct. The
+  same holds for each part of a module cut in parts. One line at the end counts what was
+  compiled, refused, and not read by `clang`.
 - Going back to `clang` removes what the other way made, so the two are never mixed.
 
 So `clang` still parses the C and does every optimization of the IR, and its back end still makes
@@ -472,7 +476,9 @@ A function that reads a global has relocations against the table of contents, wh
 step that puts functions back does not take; the same is true of `clang`'s objects.
 
 A module of much C is cut between its functions and compiled in parts of two megabytes, six at a
-time or as many as `RAS_PS3_JOBS` says: whole, the largest take more memory than there is.
+time or as many as `RAS_PS3_JOBS` says: whole, the largest take more memory than there is. What
+`ras decompile` writes over an older folder it writes only where it differs, and the cuts stay
+where they were when a function's C becomes longer, so that only what changed is compiled again.
 
 `RAS_PS3_ONLY` (parts of paths, with commas) decompiles only some of a firmware's modules.
 `RAS_PS3_BACK` (parts of folder names) and `RAS_PS3_FUNCTIONS` (a file of function names) put
