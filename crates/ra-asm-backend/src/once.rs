@@ -121,6 +121,8 @@ struct Pass<'a> {
     escaped: Vec<bool>,
     /// No access of the function is `volatile`.
     memory: bool,
+    /// The registers a move reads.
+    moved: Vec<bool>,
 }
 
 fn bits(mem: Mem) -> u32 {
@@ -148,6 +150,22 @@ fn costly(key: Key) -> bool {
 /// be one the allocator is short of.
 fn leaf(key: Key) -> bool {
     matches!(key, Key::Const(_) | Key::Frame(..) | Key::EntrySp)
+}
+
+/// Whether one instruction makes a value from nothing: an address of the frame, and a number
+/// that is sixteen bits with their sign carried up, or such bits above sixteen zeros. It is
+/// not taken from another register where a move reads either of the two: a move to a register
+/// written again would stay and tie the registers together, where the instruction itself
+/// would have written that register, and it is no more than the move.
+fn single(key: Key) -> bool {
+    match key {
+        Key::Const(value) => {
+            let value = value as i64;
+            value == i64::from(value as i32) && (value == i64::from(value as i16) || value & 0xffff == 0)
+        }
+        Key::Frame(..) | Key::EntrySp => true,
+        _ => false,
+    }
 }
 
 impl Pass<'_> {
@@ -392,6 +410,10 @@ impl Pass<'_> {
         };
         match Self::holder(n, local) {
             Some(r) if r == d => return,
+            Some(r) if single(key) && (self.moved[d as usize] || self.moved[r as usize]) => {
+                out.push(inst);
+                self.define(d, n, local);
+            }
             // A move between two registers written once is no instruction in the end; any other
             // move is one, and must cost less than what it is there for.
             Some(r)
@@ -693,6 +715,12 @@ pub(crate) fn once(func: &mut Func, caps: Caps) {
         written.push(defs);
         effects.push(block.insts.iter().any(|inst| matches!(inst, Inst::Store { .. } | Inst::Call { .. } | Inst::Asm { .. })));
     }
+    let mut moved = vec![false; count];
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        if let Inst::Copy(_, s) = *inst {
+            moved[s as usize] = true;
+        }
+    }
     let classes = std::mem::take(&mut func.classes);
     let mut pass = Pass {
         caps,
@@ -709,6 +737,7 @@ pub(crate) fn once(func: &mut Func, caps: Caps) {
         origins: HashMap::new(),
         symbols: HashMap::new(),
         memory: !func.volatile,
+        moved,
     };
     // A parameter no instruction writes holds what the caller gave, everywhere.
     for param in &func.params {
