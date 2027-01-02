@@ -16,6 +16,7 @@ mod files;
 pub mod gpu;
 pub mod kernel;
 pub mod memory;
+pub mod meters;
 mod net;
 mod objects;
 pub mod pad;

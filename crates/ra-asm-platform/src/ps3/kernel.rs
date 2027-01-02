@@ -55,7 +55,7 @@ pub fn failed(code: u32) -> u64 {
 
 /// The time an instruction takes, in nanoseconds, and the most a thread runs before the next is
 /// looked for.
-const EACH: u64 = 2;
+pub(super) const EACH: u64 = 2;
 const SLICE: u64 = 50_000;
 /// The time base's ticks in a second.
 pub const TIME_BASE: u64 = 79_800_000;

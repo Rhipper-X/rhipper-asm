@@ -657,6 +657,17 @@ and its GPU's cycles used out of a frame's, and what the other parts did. The GP
 waiting in, so they are a little high: a loop is known for a wait after a few rounds, and one that
 only counts is work. A console with no counts of its own has the frames' graph.
 
+A PlayStation 3's firmware run in a window (`ras run FOLDER`) has the same graphs and the same key:
+`ps3/meters.rs` counts once a frame, from the totals the parts keep anyway, the instructions the
+main processor's threads ran out of those a frame has time for, those of the other processors, the
+graphics chip's commands, shapes and triangles with what drawing them cost this machine, and the
+sound output's blocks. The bar at the window's top is up while a shader is made of a program of the
+graphics chip, or while the host's graphics processor compiles one for a look it draws for the
+first time, with the count of those made in the run; it goes a moment after the last. Whoever makes
+one says so through `ra_asm_platform::notice`, a channel that nothing is sent on while nobody
+listens, and the bar is drawn on the overlay's own thread. A run without a window has neither, and
+`RAS_PS3_OVERLAY=none` runs in a window without them.
+
 The run looks at its machine every 256 instructions the compiled code counts, at once after a
 store to a device's register (so the write is the device's before the next read of it), and an
 interrupt is taken at the next block's start, not between two instructions of one.

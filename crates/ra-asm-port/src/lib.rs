@@ -25,7 +25,7 @@ pub mod ee;
 mod late;
 mod options;
 #[cfg(windows)]
-mod overlay;
+pub mod overlay;
 mod shared;
 
 /// A compiled function with the address the program has it at; the table ends at one of no
@@ -320,7 +320,7 @@ fn run(port: &Port, args: &[String]) -> anyhow::Result<i32> {
     let (sender, news) = std::sync::mpsc::channel();
     #[cfg(windows)]
     if !headless {
-        overlay::start(news)?;
+        overlay::start(news, overlay::CODE)?;
     }
     shared::add_imports(imports);
     if !headless && std::env::var_os(ra_asm_platform::psx::RENDERER).is_none() {

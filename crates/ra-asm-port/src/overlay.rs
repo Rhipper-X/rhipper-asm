@@ -1,5 +1,6 @@
-//! What is shown over a port's window: the bar at its top that says code was found and is being
-//! compiled, and how much of the program is; and at its corner the graphs of the frames and of the
+//! What is shown over a run's window, a port's or a whole console's: the bar at its top that says
+//! code was found and is being compiled, and how much of the program is (or of a console's
+//! shaders, in the words of [`Says`]); and at its corner the graphs of the frames and of the
 //! console's parts ([`meters`]), which F9 goes through. Each is a window of its own, layered over
 //! the game's and moved with it, which takes no click and no key: egui lays it out and tessellates
 //! it on a thread behind the run, and the triangles are drawn here into the picture Windows
@@ -14,7 +15,7 @@ use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
 
 use ra_asm_platform::meter::{self, Mode};
 
-use crate::late::News;
+use ra_asm_platform::notice::News;
 
 mod meters;
 
@@ -40,9 +41,30 @@ const FRAME: Duration = Duration::from_millis(33);
 const GRAPHS: Duration = Duration::from_millis(66);
 const CORNER: f32 = 8.0;
 
+/// The bar's words for what a run compiles: while some of it is with the compiler, when the last
+/// did not compile, and when all there was is compiled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Says {
+    pub busy: &'static str,
+    pub failed: &'static str,
+    pub done: &'static str,
+}
+
+/// Of a port, whose compiler makes functions of the programs the run finds loaded.
+pub const CODE: Says = Says { busy: "Compiling new code", failed: "Not compiled, still interpreted", done: "New code runs natively" };
+/// Of a console whose graphics chip's programs are made into shaders of the host's as it draws.
+pub const SHADERS: Says = Says { busy: "Compiling shaders", failed: "A shader did not compile", done: "Shaders compiled" };
+
+impl Default for Says {
+    fn default() -> Self {
+        CODE
+    }
+}
+
 /// What the bar says.
 #[derive(Default)]
 struct Card {
+    says: Says,
     /// The finds with the compiler or waiting for it.
     waiting: usize,
     /// The functions known of the program being compiled, and those that are compiled.
@@ -83,11 +105,11 @@ impl Card {
     fn words(&self) -> (&'static str, String, Color32) {
         let count = format!("{} / {}", grouped(self.compiled), grouped(self.functions));
         if self.waiting > 0 {
-            ("Compiling new code", count, ACCENT)
+            (self.says.busy, count, ACCENT)
         } else if self.failed {
-            ("Not compiled, still interpreted", count, WARN)
+            (self.says.failed, count, WARN)
         } else {
-            ("New code runs natively", count, ONLINE)
+            (self.says.done, count, ONLINE)
         }
     }
 
@@ -279,14 +301,15 @@ impl Painter {
     }
 }
 
-/// Shows what `news` brings over the port's window, on a thread of its own, until the run ends.
-pub(crate) fn start(news: Receiver<News>) -> std::io::Result<()> {
+/// Shows what `news` brings over the run's window, in the words of `says`, on a thread of its own
+/// until the run ends.
+pub fn start(news: Receiver<News>, says: Says) -> std::io::Result<()> {
     meter::watch();
-    std::thread::Builder::new().name("overlay".into()).spawn(move || run(&news)).map(|_| ())
+    std::thread::Builder::new().name("overlay".into()).spawn(move || run(&news, says)).map(|_| ())
 }
 
-fn run(news: &Receiver<News>) {
-    let (mut bar, mut graphs) = (Bar::new(), Graphs::new());
+fn run(news: &Receiver<News>, says: Says) {
+    let (mut bar, mut graphs) = (Bar::new(says), Graphs::new());
     let mut compiles = true;
     loop {
         // A run that compiles nothing has only the graphs.
@@ -306,6 +329,7 @@ fn run(news: &Receiver<News>) {
 
 /// The bar while it is there: from the first find to a moment after the last is done with.
 struct Bar {
+    says: Says,
     painter: Painter,
     began: Instant,
     stepped: Instant,
@@ -316,15 +340,15 @@ struct Bar {
 }
 
 impl Bar {
-    fn new() -> Self {
+    fn new(says: Says) -> Self {
         let now = Instant::now();
-        Self { painter: Painter::new(), began: now, stepped: now, idle: now, shown: 0.0, on: None }
+        Self { says, painter: Painter::new(), began: now, stepped: now, idle: now, shown: 0.0, on: None }
     }
 
     fn hear(&mut self, news: News) {
         if self.on.is_none() {
             self.shown = 0.0;
-            self.on = system::Layer::open().map(|layer| (Card::default(), layer));
+            self.on = system::Layer::open().map(|layer| (Card { says: self.says, ..Card::default() }, layer));
         }
         if let Some((card, _)) = &mut self.on {
             card.hear(news);
@@ -644,7 +668,7 @@ mod tests {
     use ra_asm_platform::meter::{Mode, Reading, Row};
 
     use super::meters::Meters;
-    use super::{Card, News, Painter, Picture, SIZE};
+    use super::{Card, News, Painter, Picture, SHADERS, SIZE};
 
     /// With `var=<file>` in the environment, the pictures' words are written there.
     fn keep(var: &str, pictures: &[&[u32]]) {
@@ -700,6 +724,50 @@ mod tests {
         assert_eq!(card.words().0, "Compiling new code", "the second is not over");
         card.hear(News::Over);
         assert_eq!((card.words().0, card.words().1.as_str()), ("New code runs natively", "2,064 / 2,064"));
+    }
+
+    /// A console that compiles shaders as it draws has the bar in its own words, with the count of
+    /// those made in the run, and its parts' rows under the frames' graph.
+    #[test]
+    fn a_console_that_makes_shaders_has_the_bar_in_its_words_and_its_parts_graphed() {
+        use ra_asm_platform::ps3::meters;
+        let mut card = Card { says: SHADERS, ..Card::default() };
+        card.hear(News::Found);
+        assert!(!card.speaks(), "nothing is counted yet");
+        card.hear(News::Program { compiled: 4, all: 5 });
+        assert!(card.speaks());
+        assert_eq!((card.words().0, card.words().1.as_str()), ("Compiling shaders", "4 / 5"));
+        card.hear(News::Program { compiled: 5, all: 5 });
+        card.hear(News::Over);
+        assert_eq!((card.words().0, card.words().1.as_str()), ("Shaders compiled", "5 / 5"));
+        card.hear(News::Found);
+        card.hear(News::Failed);
+        assert_eq!(card.words().0, "A shader did not compile");
+        let mut painter = Painter::new();
+        card.step();
+        let bar = painter.picture(SIZE, 1.0, |painter| card.paint(painter, 1.0, 0.5));
+        let (middle, bar) = (bar.height / 2 * bar.width + bar.width / 2, bar.words());
+        assert!(bar[middle] >> 24 > 230 && bar.iter().any(|w| (w >> 8) & 0xff > 180), "the bar or its text is not drawn");
+
+        let mut reading = Reading { every: 16.7, took: 12.0, had: 16.7, flipped: true, ..Reading::default() };
+        (reading.counts[meters::ROOM], reading.counts[meters::PPU_RAN]) = (8_333_333, 5_000_000);
+        (reading.counts[meters::TRIANGLES], reading.counts[meters::PERIODS]) = (12_400, 6);
+        let readings = vec![reading; 200];
+        let rows = (meters::CONSOLE.rows)(&readings);
+        assert_eq!(rows.iter().map(|row| row.name).collect::<Vec<_>>(), ["PPU", "RSX", "SPU", "Sound"]);
+        let mut sizes = Vec::new();
+        for mode in [Mode::Graphs, Mode::Detailed] {
+            let graphs = Meters { mode, readings: readings.clone(), rows: rows.clone() };
+            let size = graphs.size();
+            let picture = painter.picture(size, 1.0, |painter| graphs.paint(painter));
+            assert_eq!((picture.width, picture.height), (size.x as usize, size.y as usize));
+            let words = picture.words();
+            assert!(words.iter().filter(|&&w| w >> 24 > 200).count() > words.len() * 3 / 4, "{mode:?}");
+            // The main processor's graph is at three fifths, in the accent's red.
+            assert!(words.iter().filter(|&&w| (w >> 16) & 0xff > 200 && (w >> 8) & 0xff < 80).count() > 100, "{mode:?}");
+            sizes.push(size.y);
+        }
+        assert!(sizes[0] < sizes[1], "the details take more room: {sizes:?}");
     }
 
     /// The graphs in both modes: they fill the size they say, and a late frame stands out.
