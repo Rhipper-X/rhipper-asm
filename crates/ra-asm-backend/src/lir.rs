@@ -293,6 +293,9 @@ pub struct Func {
     pub classes: Vec<Class>,
     /// The slots of the frame: the size and the alignment of each, in bytes.
     pub slots: Vec<(u32, u32)>,
+    /// Whether a load or a store of the source was `volatile`: every load of the function is
+    /// then made, however lately its place was read or written.
+    pub volatile: bool,
 }
 
 impl Func {
@@ -773,6 +776,7 @@ mod tests {
             order: Vec::new(),
             classes: vec![Class::I; 4],
             slots: Vec::new(),
+            volatile: false,
         };
         let insts = sequence(&mut func, moves.to_vec());
         let mut values: Vec<u32> = (0..8).map(|n| 100 + n).collect();

@@ -274,6 +274,7 @@ impl Target for PowerPc64 {
         let fours = |mem: Mem| mem == Mem::I64;
         crate::lir::forward_copies(&mut func);
         crate::lir::fold_addresses(&mut func, |off, mem| i16::try_from(off).is_ok() && (!fours(mem) || off % 4 == 0));
+        crate::once::once(&mut func, self.caps());
         crate::lir::remove_dead(&mut func);
         let func = &func;
         let selected = select::select(*self, func).map_err(named)?;

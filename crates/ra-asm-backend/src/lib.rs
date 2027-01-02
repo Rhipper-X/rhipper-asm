@@ -171,6 +171,9 @@
 //!   is handed to the assembler with the operands written in. The constraints are `r`, `b`,
 //!   `f`, `i`, a register by name, `=` and `=&` before one of those, a number that ties an
 //!   operand to a result, and `~{...}` for what is destroyed.
+//! - A value is computed once where it can be: a load of a place that was read or written just
+//!   before, with nothing between that may have changed it, is not made. Every store is made,
+//!   and in a function with a `volatile` load or store so is every load.
 //!
 //! The calling convention is the first ABI's: a function's name is its descriptor in `.opd`,
 //! `r2` is the table of contents, through which every address of a global is read, arguments
@@ -197,6 +200,7 @@ mod lex;
 mod lifetimes;
 pub mod lir;
 mod ll;
+mod once;
 mod ppc64;
 pub mod regalloc;
 mod sh;

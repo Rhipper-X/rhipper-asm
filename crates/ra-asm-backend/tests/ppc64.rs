@@ -680,11 +680,12 @@ define i64 @g() {
 #[test]
 fn a_place_two_registers_name_and_a_choice_by_a_comparison() {
     let m = module(
-        "define i64 @f(i64 %i, i64 %x) {
+        "define i64 @f(i64 %i, i64 %x, i64 %j) {
   %buf = alloca [4 x i64], align 8
   %at = getelementptr inbounds i64, ptr %buf, i64 %i
   store i64 %x, ptr %at, align 8
-  %v = load i64, ptr %at, align 8
+  %from = getelementptr inbounds i64, ptr %buf, i64 %j
+  %v = load i64, ptr %from, align 8
   %less = icmp slt i64 %v, 10
   %r = select i1 %less, i64 %v, i64 10
   ret i64 %r
@@ -697,7 +698,249 @@ fn a_place_two_registers_name_and_a_choice_by_a_comparison() {
         !text.lines().any(|line| line.starts_with("\tli\t") && line.ends_with(",1")),
         "the comparison is made where the choice is\n{text}"
     );
-    check(&m, "f", &[(&[0, 10], 10), (&[2, 5], 5), (&[1, 50], 10), (&[3, 9], 9)]);
+    check(&m, "f", &[(&[0, 10, 0], 10), (&[2, 5, 2], 5), (&[1, 50, 1], 10), (&[3, 9, 3], 9)]);
+}
+
+/// The lines of one function in the assembly of a module.
+fn body(module: &str, function: &str) -> String {
+    let text = assembly(&[module]);
+    let start = text.find(&format!(".L.{function}:\n")).unwrap_or_else(|| panic!("no function {function}\n{text}"));
+    let rest = &text[start..];
+    rest[..rest.find("\t.section").unwrap_or(rest.len())].to_owned()
+}
+
+/// How many instructions of a name the lines have.
+fn times(body: &str, name: &str) -> usize {
+    body.lines().filter(|line| line.strip_prefix('\t').and_then(|line| line.split('\t').next()) == Some(name)).count()
+}
+
+#[test]
+fn what_a_block_has_made_it_does_not_make_again() {
+    let m = module(
+        "@t = global [4 x i32] [i32 10, i32 20, i32 30, i32 40], align 4
+@u = global [4 x i32] [i32 1, i32 2, i32 3, i32 4], align 4
+@g = global i64 6, align 8
+@h = global i16 -2, align 2
+
+define i64 @index(i64 %i) {
+  %x = getelementptr inbounds [4 x i32], ptr @t, i64 0, i64 %i
+  %y = getelementptr inbounds [4 x i32], ptr @u, i64 0, i64 %i
+  %a = load i32, ptr %x, align 4
+  %b = load i32, ptr %y, align 4
+  %za = zext i32 %a to i64
+  %zb = zext i32 %b to i64
+  %s = add i64 %za, %zb
+  ret i64 %s
+}
+define i64 @again(i64 %k) {
+  %a = load i64, ptr @g, align 8
+  %m = mul i64 %a, %k
+  %b = load i64, ptr @g, align 8
+  %n = mul i64 %b, %k
+  %s = add i64 %m, %n
+  ret i64 %s
+}
+define i64 @back(i64 %x, i64 %i) {
+  %buf = alloca [4 x i64], align 8
+  %at = getelementptr inbounds i64, ptr %buf, i64 %i
+  store i64 %x, ptr %at, align 8
+  %v = load i64, ptr %at, align 8
+  %r = add i64 %v, 1
+  ret i64 %r
+}
+define i64 @low(i64 %x) {
+  %slot = alloca i64, align 8
+  %w = trunc i64 %x to i32
+  store i32 %w, ptr %slot, align 8
+  %v = load i32, ptr %slot, align 8
+  %b = trunc i64 %x to i8
+  %q = getelementptr inbounds i8, ptr %slot, i64 7
+  store i8 %b, ptr %q, align 1
+  %c = load i8, ptr %q, align 1
+  %zv = zext i32 %v to i64
+  %zc = zext i8 %c to i64
+  %s = shl i64 %zc, 40
+  %r = or i64 %zv, %s
+  ret i64 %r
+}
+define i64 @bits(i32 %a) {
+  %f = bitcast i32 %a to float
+  %d = fadd float %f, %f
+  %one = bitcast float %d to i32
+  %two = bitcast float %d to i32
+  %z = zext i32 %one to i64
+  %y = zext i32 %two to i64
+  %h = shl i64 %y, 32
+  %r = or i64 %z, %h
+  ret i64 %r
+}
+define i64 @narrow() {
+  %a = load i16, ptr @h, align 2
+  %z = zext i16 %a to i64
+  %m = and i64 %z, 65535
+  %w = and i64 %m, 4294967295
+  ret i64 %w
+}
+define i64 @numbers(i64 %a, i64 %b) {
+  %x = and i64 %a, 81985529216486895
+  %y = and i64 %b, 81985529216486895
+  %r = xor i64 %x, %y
+  ret i64 %r
+}
+define i64 @joined(i64 %a, i64 %b, i64 %c) {
+entry:
+  %m = mul i64 %a, %b
+  %t = icmp eq i64 %c, 0
+  br i1 %t, label %one, label %two
+one:
+  br label %join
+two:
+  br label %join
+join:
+  %p = phi i64 [ 1, %one ], [ 2, %two ]
+  %n = mul i64 %a, %b
+  %s = add i64 %m, %n
+  %r = add i64 %s, %p
+  ret i64 %r
+}
+",
+    );
+    let index = body(&m, "index");
+    assert_eq!(times(&index, "sldi"), 1, "one shift is the place in both tables\n{index}");
+    check(&m, "index", &[(&[0], 11), (&[3], 44)]);
+    let again = body(&m, "again");
+    assert_eq!((times(&again, "mulld"), times(&again, "ld")), (1, 2), "one load past the address, and one product\n{again}");
+    check(&m, "again", &[(&[5], 60)]);
+    let back = body(&m, "back");
+    assert_eq!((times(&back, "stdx"), times(&back, "ldx")), (1, 0), "what was stored is not read back\n{back}");
+    check(&m, "back", &[(&[41, 2], 42)]);
+    let low = body(&m, "low");
+    assert_eq!((times(&low, "lwz"), times(&low, "lbz")), (0, 0), "{low}");
+    check(&m, "low", &[(&[0xffee_ddcc_bbaa_9988], 0x8800_bbaa_9988), (&[7], 0x0700_0000_0007)]);
+    let bits = body(&m, "bits");
+    assert_eq!((times(&bits, "stfs"), times(&bits, "clrldi")), (1, 0), "the bits come over once, with nothing above them\n{bits}");
+    check(&m, "bits", &[(&[0x3f80_0000], 0x4000_0000_4000_0000), (&[0xbf00_0000], 0xbf80_0000_bf80_0000)]);
+    let narrow = body(&m, "narrow");
+    assert_eq!((times(&narrow, "clrldi"), times(&narrow, "andi.")), (0, 0), "a load of sixteen bits has no more\n{narrow}");
+    check(&m, "narrow", &[(&[], 0xfffe)]);
+    let numbers = body(&m, "numbers");
+    assert_eq!(times(&numbers, "lis"), 1, "the number is made once\n{numbers}");
+    let f = |a: u64, b: u64| (a ^ b) & 0x0123_4567_89ab_cdef;
+    check(&m, "numbers", &[(&[u64::MAX, 0], f(u64::MAX, 0)), (&[0x1111, 0xffff_0000_ffff_0000], f(0x1111, 0xffff_0000_ffff_0000))]);
+    let joined = body(&m, "joined");
+    assert_eq!(times(&joined, "mulld"), 1, "the product is there whichever way the block is come to\n{joined}");
+    check(&m, "joined", &[(&[3, 5, 0], 31), (&[3, 5, 1], 32)]);
+}
+
+#[test]
+fn what_may_have_changed_is_made_again() {
+    let m = module(
+        "@g = global i64 5, align 8
+@where = global ptr @g, align 8
+@v = global i64 100, align 8
+
+define void @set(i64 %x) {
+  store i64 %x, ptr @g, align 8
+  ret void
+}
+define void @put(ptr %p, i64 %x) {
+  store i64 %x, ptr %p, align 8
+  ret void
+}
+define i64 @other(i64 %x) {
+  %p = load ptr, ptr @where, align 8
+  %a = load i64, ptr @g, align 8
+  store i64 %x, ptr %p, align 8
+  %b = load i64, ptr @g, align 8
+  %s = shl i64 %a, 8
+  %r = add i64 %s, %b
+  ret i64 %r
+}
+define i64 @called(i64 %x) {
+  %a = load i64, ptr @g, align 8
+  call void @set(i64 %x)
+  %b = load i64, ptr @g, align 8
+  %s = shl i64 %a, 8
+  %r = add i64 %s, %b
+  ret i64 %r
+}
+define i64 @given(i64 %x) {
+  %slot = alloca i64, align 8
+  store i64 1, ptr %slot, align 8
+  call void @put(ptr %slot, i64 %x)
+  %r = load i64, ptr %slot, align 8
+  ret i64 %r
+}
+define i64 @kept(i64 %x) {
+  %slot = alloca i64, align 8
+  store i64 %x, ptr %slot, align 8
+  call void @set(i64 3)
+  %r = load i64, ptr %slot, align 8
+  ret i64 %r
+}
+define i64 @part(i64 %x) {
+  %slot = alloca i64, align 8
+  store i64 %x, ptr %slot, align 8
+  %q = getelementptr inbounds i8, ptr %slot, i64 3
+  store i8 -1, ptr %q, align 1
+  %whole = load i64, ptr %slot, align 8
+  %half = load i32, ptr %slot, align 8
+  %z = zext i32 %half to i64
+  %r = xor i64 %whole, %z
+  ret i64 %r
+}
+define i64 @each() {
+  %a = load volatile i64, ptr @v, align 8
+  %b = load volatile i64, ptr @v, align 8
+  %r = add i64 %a, %b
+  ret i64 %r
+}
+define i64 @steps(i64 %a, i64 %n) {
+entry:
+  %first = mul i64 %a, %a
+  br label %head
+head:
+  %i = phi i64 [ %a, %entry ], [ %next, %head ]
+  %sum = phi i64 [ %first, %entry ], [ %more, %head ]
+  %k = phi i64 [ 0, %entry ], [ %l, %head ]
+  %square = mul i64 %i, %i
+  %more = add i64 %sum, %square
+  %next = add i64 %i, 1
+  %l = add i64 %k, 1
+  %on = icmp ult i64 %l, %n
+  br i1 %on, label %head, label %done
+done:
+  %last = mul i64 %i, %i
+  %r = add i64 %more, %last
+  ret i64 %r
+}
+define i64 @ways(i64 %a, i64 %c) {
+entry:
+  %slot = alloca i64, align 8
+  store i64 %a, ptr %slot, align 8
+  %t = icmp eq i64 %c, 0
+  br i1 %t, label %one, label %join
+one:
+  store i64 9, ptr %slot, align 8
+  br label %join
+join:
+  %r = load i64, ptr %slot, align 8
+  ret i64 %r
+}
+",
+    );
+    check(&m, "other", &[(&[7], 0x507), (&[1], 0x701)]);
+    check(&m, "called", &[(&[7], 0x507), (&[1], 0x701)]);
+    check(&m, "given", &[(&[7], 7)]);
+    check(&m, "kept", &[(&[7], 7)]);
+    let x = 0x0102_0304_0506_0708u64;
+    check(&m, "part", &[(&[x], 0x0102_03ff_0506_0708 ^ 0x0102_03ff)]);
+    let each = body(&m, "each");
+    assert_eq!(times(&each, "ld"), 3, "each load of what may change by itself is made\n{each}");
+    check(&m, "each", &[(&[], 200)]);
+    // 9 first, then 9, 16 and 25 in the loop, and 25 again after it.
+    check(&m, "steps", &[(&[3, 3], 9 + 9 + 16 + 25 + 25), (&[2, 1], 4 + 4 + 4)]);
+    check(&m, "ways", &[(&[4, 0], 9), (&[4, 1], 4)]);
 }
 
 #[test]

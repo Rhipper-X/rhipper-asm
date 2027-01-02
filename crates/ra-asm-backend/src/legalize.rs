@@ -2246,6 +2246,7 @@ pub fn lower(module: &Module, function: &Function, caps: Caps) -> Result<Func, E
         order: (0..count).collect(),
         classes: Vec::new(),
         slots: Vec::new(),
+        volatile: function.volatile,
     };
     let locals = function.locals.len();
     let mut lower = Lower {
